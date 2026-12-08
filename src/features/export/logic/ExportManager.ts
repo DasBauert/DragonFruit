@@ -5,6 +5,7 @@ import type { ModelMeshModifiers } from '@/features/mesh-modifiers/types';
 import type { MeshHealthReport } from '@/utils/meshRepair';
 import { reportAddressesTriangleSoup } from '@/features/scene/voxl/classification';
 import { resolveModelMeshModifiers } from '@/features/mesh-modifiers/meshModifierStore';
+import { scheduleMemoryReport } from '@/utils/memoryReport';
 import { KNOWN_SOURCE_EXTENSION_STRIP_RE } from '@/features/plugins/pluginFileTypeExtensions';
 import { getProfileStoreSnapshot } from '@/features/profiles/profileStore';
 import { buildSupportExportFromStores, serializeVoxlDocumentV2, serializeVoxlDocumentV2Streaming, VoxlSizeLimitError, VoxlUnchangedError, type PrecompressedChunk, type VoxlChunkCache, type VoxlChunkReportEntry, type VoxlPrinterBundle } from '@/features/scene/voxl';
@@ -1070,6 +1071,7 @@ export class ExportManager {
         const soup = this.rawGeometrySoup(exportObjects);
         const format = options.format === '3mf' ? '3mf' : 'stl';
         await exportSoupToMeshFile(soup, prePickedNativePath, format);
+        scheduleMemoryReport('export written');
         return prePickedNativePath;
       } catch (err) {
         console.warn('[ExportManager] Rust export failed, falling back to JS serializer.', err);

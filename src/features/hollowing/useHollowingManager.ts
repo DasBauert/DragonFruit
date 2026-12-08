@@ -41,6 +41,7 @@ import { serializeHollowingModifier } from '@/features/hollowing/hollowingSerial
 import { HOLLOWING_BLOCKERS_EDIT } from '@/features/hollowing/history/actionTypes';
 import { pushHollowingHistory, registerHollowingHistoryHandler } from '@/features/hollowing/history/history';
 import { accelerateGeometry } from '@/utils/bvh';
+import { largeStringsIn, registerMemoryProvider, scheduleMemoryReport } from '@/utils/memoryReport';
 import {
   buildGeometryVersionKey,
   createGeometryFromPreviewPositions,
@@ -188,6 +189,43 @@ export function useHollowingManager({
     setCavityGeometryByModelId(() => new Map(cavityGeometryByModelIdRef.current));
   }, []);
   const bakedHollowingBeforeDraftRef = React.useRef<Map<string, ModelHollowingModifier>>(new Map());
+
+  const hollowPreviewForReportRef = React.useRef(hollowPreview);
+  React.useEffect(() => {
+    hollowPreviewForReportRef.current = hollowPreview;
+    if (hollowPreview) scheduleMemoryReport('hollow preview ready');
+  }, [hollowPreview]);
+  React.useEffect(() => registerMemoryProvider('hollowing', 40, () => {
+    const preview = hollowPreviewForReportRef.current;
+    const cacheEntries = [...hollowPreviewResultCacheRef.current.values()];
+    return [
+      {
+        label: `source copies (${hollowingSourceByModelIdRef.current.size})`,
+        geometries: [...hollowingSourceByModelIdRef.current.values()].map((entry) => entry.geometry),
+      },
+      {
+        label: `cavity meshes (${cavityGeometryByModelIdRef.current.size})`,
+        geometries: [...cavityGeometryByModelIdRef.current.values()].map((entry) => entry.geometry),
+      },
+      {
+        label: 'preview on screen',
+        geometries: preview ? [preview.geometry, preview.infillGeometry] : [],
+        arrays: preview ? [preview.removedVoxelCenters, preview.removedVoxelIndices, preview.blockedVoxelCenters] : [],
+      },
+      {
+        label: `preview result cache (${cacheEntries.length})`,
+        geometries: cacheEntries.flatMap((entry) => [entry.previewGeometry, entry.infillGeometry]),
+        arrays: cacheEntries.flatMap((entry) => [
+          entry.positions, entry.infillPositions, entry.removedVoxelCenters, entry.removedVoxelIndices,
+          entry.blockedVoxelCenters, entry.blockedVoxelIndices,
+        ]),
+      },
+      {
+        label: `baked hollowing kept for drafts (${bakedHollowingBeforeDraftRef.current.size})`,
+        strings: [...bakedHollowingBeforeDraftRef.current.values()].flatMap((hollowing) => largeStringsIn(hollowing)),
+      },
+    ];
+  }), []);
 
   const rememberBakedHollowing = React.useCallback((model: NonNullable<SceneManager['activeModel']>) => {
     const hollowing = model.meshModifiers?.hollowing;

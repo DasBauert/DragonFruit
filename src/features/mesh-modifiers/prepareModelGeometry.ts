@@ -15,6 +15,7 @@ import {
 import { hollowFromGeometry, type HollowOptions } from '@/utils/meshHollowing';
 import { punchFromGeometry, type PunchOptions } from '@/utils/meshPunching';
 import { splitClassifiedSupportGeometry } from '@/features/scene/splitClassifiedSupports';
+import { registerMemoryProvider } from '@/utils/memoryReport';
 
 export type PreparedModelGeometry = {
   model: LoadedModel;
@@ -30,6 +31,11 @@ export type PreparedLoadedModelsForOutput = {
 
 const PREPARED_GEOMETRY_CACHE_LIMIT = 8;
 const preparedGeometryCache = new Map<string, Float32Array>();
+
+registerMemoryProvider('slice/export prep', 50, () => [{
+  label: `prepared geometry cache (${preparedGeometryCache.size} entries)`,
+  arrays: preparedGeometryCache.values(),
+}]);
 
 export function clearPreparedGeometryCacheForModel(modelId: string): void {
   const prefix = `${modelId}:`;

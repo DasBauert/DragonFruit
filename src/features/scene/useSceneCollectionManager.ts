@@ -52,6 +52,7 @@ import type { ModelTransform } from '@/hooks/useModelTransform';
 import { forgetCenteredPositions } from '@/utils/modelBounds';
 import { releasePrepareMergedSupportsFor } from '@/supports/prepare/mergedSupportCache';
 import { releaseGeometryStorage as releaseGeometryStorageBase } from '@/utils/releaseGeometry';
+import { largeStringsIn, registerMemoryProvider, scheduleMemoryReport } from '@/utils/memoryReport';
 import { disposeSpilledSceneSnapshot, hasSpilledSceneSnapshot, modelGeometries, pruneSpilledSceneSnapshots, rehydrateSceneSnapshotPair, spillSceneSnapshotPair, spilledSceneSnapshotBytes } from './sceneSnapshotSpill';
 import type { DragonfruitImportFormat, SupportMode, SupportState } from '@/supports/types';
 import { getBuiltinComplexPluginDefinitions } from '@/features/plugins/builtinComplexPlugins';
@@ -672,6 +673,30 @@ function estimateGeometryBytes(geometry: THREE.BufferGeometry): number {
 
 let liveModelsProvider: (() => LoadedModel[]) | null = null;
 let extraRetainedGeometriesProvider: (() => Iterable<THREE.BufferGeometry>) | null = null;
+
+registerMemoryProvider('scene', 10, () => (liveModelsProvider?.() ?? []).map((model) => ({
+  label: `model "${model.name}"`,
+  geometries: modelGeometries(model),
+})));
+
+registerMemoryProvider('undo history', 30, () => {
+  const geometries: THREE.BufferGeometry[] = [];
+  const strings: string[] = [];
+  let spilledPairs = 0;
+  for (const [key, pair] of sceneSnapshotRegistry) {
+    if (hasSpilledSceneSnapshot(key)) spilledPairs += 1;
+    for (const snapshot of [pair.before, pair.after]) {
+      snapshot.models.forEach((model) => geometries.push(...modelGeometries(model)));
+      if (snapshot.modifierRecord) strings.push(...largeStringsIn(snapshot.modifierRecord.modifiers));
+    }
+  }
+  const steps = `${sceneSnapshotRegistry.size} steps, ${spilledPairs} spilled`;
+  return [
+    { label: `geometry in RAM (${steps})`, geometries },
+    { label: 'modifier payloads', strings },
+    { label: 'spilled to scratch files', externalBytes: spilledSceneSnapshotBytes() },
+  ];
+});
 
 function installLiveModelsProvider(provider: (() => LoadedModel[]) | null): void {
   liveModelsProvider = provider;
@@ -1911,6 +1936,12 @@ export function useSceneCollectionManager(options?: {
     installLiveModelsProvider(() => modelsRef.current);
     return () => installLiveModelsProvider(null);
   }, []);
+  // Diagnostic: a memory report whenever a model's mesh changes (import, hollow,
+  // punch, reset, delete); a move or a selection leaves the key as it was.
+  const geometryKey = models.map((model) => model.geometry.geometry.uuid).join(',');
+  useEffect(() => {
+    scheduleMemoryReport(`scene meshes changed (${geometryKey ? geometryKey.split(',').length : 0} models)`);
+  }, [geometryKey]);
   useEffect(() => {
     void pruneSpilledSceneSnapshots(new Set(sceneSnapshotRegistry.keys()));
   }, []);

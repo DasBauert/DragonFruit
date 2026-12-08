@@ -1,4 +1,5 @@
 import type { ModelMeshModifiers } from './types';
+import { largeStringsIn, registerMemoryProvider } from '@/utils/memoryReport';
 
 // Mesh modifiers (which can carry very large payloads, e.g. hollowing
 // sourcePositionsBase64 from LYS imports) are kept in this module-level Map
@@ -16,6 +17,11 @@ import type { ModelMeshModifiers } from './types';
 const meshModifierStoreRef: { current: Map<string, ModelMeshModifiers> } = {
   current: new Map(),
 };
+
+registerMemoryProvider('mesh modifiers', 20, () => [...meshModifierStoreRef.current].map(([modelId, modifiers]) => ({
+  label: `model ${modelId.slice(0, 8)} payloads`,
+  strings: largeStringsIn(modifiers),
+})));
 
 export function storeModelMeshModifiers(
   modelId: string,
