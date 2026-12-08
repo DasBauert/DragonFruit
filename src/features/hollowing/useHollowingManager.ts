@@ -46,6 +46,10 @@ import {
   createGeometryFromPreviewPositions,
   disposeHollowPreviewCacheEntry,
   disposeHollowPreviewGeometryIfUncached,
+  HOLLOW_PREVIEW_CACHE_MAX_BYTES,
+  HOLLOW_PREVIEW_CACHE_MAX_ENTRIES,
+  HOLLOW_PREVIEW_WARMUP_MAX_TRIANGLES,
+  hollowPreviewCacheBytes,
 } from '@/features/hollowing/hollowingPreviewCache';
 import type {
   HollowPreviewState,
@@ -480,6 +484,19 @@ export function useHollowingManager({
           ));
           depsRef.current.setHolePunchPlacements(nextHolePunchPlacements);
           clearHollowPreview();
+          // Applied: the preview results and the copy of the source are not needed
+          // again. Going back to the original (reset, remove, re-hollow with other
+          // settings) rebuilds the source from the hollowing snapshot just persisted.
+          for (const [cacheKey, entry] of hollowPreviewResultCacheRef.current) {
+            if (entry.modelId !== activeModel.id) continue;
+            disposeHollowPreviewCacheEntry(entry);
+            hollowPreviewResultCacheRef.current.delete(cacheKey);
+          }
+          const appliedSource = hollowingSourceByModelIdRef.current.get(activeModel.id);
+          if (appliedSource) {
+            appliedSource.geometry.dispose();
+            hollowingSourceByModelIdRef.current.delete(activeModel.id);
+          }
 
           if (shouldAutoReapplyHolePunches) {
             depsRef.current.setPendingHolePunchAutoApplyModelId(activeModel.id);
@@ -1066,15 +1083,21 @@ export function useHollowingManager({
       infillGeometry: null,
     });
 
-    if (hollowPreviewResultCacheRef.current.size > 6) {
-      const oldest = hollowPreviewResultCacheRef.current.keys().next().value;
-      if (oldest != null) {
-        const evicted = hollowPreviewResultCacheRef.current.get(oldest);
-        if (evicted) {
-          disposeHollowPreviewCacheEntry(evicted);
-        }
-        hollowPreviewResultCacheRef.current.delete(oldest);
+    // Oldest first, until the cache is within both its count and its byte budget; the
+    // newest entry always stays. A small model keeps several results to flip between,
+    // the reduced preview of a huge import (~400 MB a result) keeps only the current one.
+    const cache = hollowPreviewResultCacheRef.current;
+    while (
+      cache.size > 1
+      && (cache.size > HOLLOW_PREVIEW_CACHE_MAX_ENTRIES || hollowPreviewCacheBytes(cache.values()) > HOLLOW_PREVIEW_CACHE_MAX_BYTES)
+    ) {
+      const oldest = cache.keys().next().value;
+      if (oldest == null) break;
+      const evicted = cache.get(oldest);
+      if (evicted) {
+        disposeHollowPreviewCacheEntry(evicted);
       }
+      cache.delete(oldest);
     }
 
     return cachedPositions;
@@ -1683,6 +1706,13 @@ export function useHollowingManager({
     // stage-capture-readback for every model the selection passed through,
     // including the one the file opens on.
     if (!persistedHollowing?.enabled && !persistedHollowing?.bakedIntoGeometry) {
+      return;
+    }
+    // On a huge mesh the warm-up is a full hollow run nobody asked for: decoding the
+    // source snapshot, voxelizing it natively and caching a preview of hundreds of MB,
+    // right after a scene load. Such a model computes its preview when the panel opens.
+    const positionCount = activeModel.geometry.geometry.getAttribute('position')?.count ?? 0;
+    if (positionCount / 3 > HOLLOW_PREVIEW_WARMUP_MAX_TRIANGLES) {
       return;
     }
     const warmupState: HollowingPanelState = persistedHollowing?.enabled

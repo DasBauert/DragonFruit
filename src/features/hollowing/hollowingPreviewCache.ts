@@ -26,6 +26,26 @@ export function createGeometryFromPreviewPositions(positions: Float32Array): THR
   return geometry;
 }
 
+export const HOLLOW_PREVIEW_CACHE_MAX_ENTRIES = 6;
+/** Above this many triangles a model gets no speculative preview warm-up. */
+export const HOLLOW_PREVIEW_WARMUP_MAX_TRIANGLES = 1_000_000;
+/** Above this the oldest results go; one result of a 4M-triangle preview is ~400 MB. */
+export const HOLLOW_PREVIEW_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+
+/** Bytes the cached results hold: their arrays, which the preview geometries share. */
+export function hollowPreviewCacheBytes(entries: Iterable<HollowPreviewCacheEntry>): number {
+  let total = 0;
+  for (const entry of entries) {
+    for (const array of [
+      entry.positions, entry.infillPositions, entry.removedVoxelCenters, entry.removedVoxelIndices,
+      entry.blockedVoxelCenters, entry.blockedVoxelIndices,
+    ]) {
+      total += array?.byteLength ?? 0;
+    }
+  }
+  return total;
+}
+
 export function disposeHollowPreviewCacheEntry(entry: HollowPreviewCacheEntry): void {
   entry.previewGeometry?.dispose();
   entry.infillGeometry?.dispose();
