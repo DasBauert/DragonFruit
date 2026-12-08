@@ -32,6 +32,8 @@ import {
   type MeshRepairProgressSink,
 } from '@/utils/meshRepair';
 import { reportAddressesTriangleSoup } from '@/features/scene/voxl/classification';
+import type { FullResolutionSource } from '@/features/mesh-modifiers/fullResolutionSource';
+import type { MeshSourcePunch } from '@/features/slicing/tauri/nativeSlicerBridge';
 
 export type MeshDefects = {
   /** Whether any non-finite vertex position values were found */
@@ -87,7 +89,29 @@ export type GeometryWithBounds = {
   nativePreview?: {
     originalTriangleCount: number;
     previewTriangleCount: number;
+    /**
+     * The translation the load applied to the preview's positions (its plate
+     * centring), so an export can place the source file's full-resolution
+     * triangles exactly where the preview sits. Set only by a fresh STL import.
+     */
+    sourceOffset?: [number, number, number];
+    /** The geometry (and its `position.version`) this link was stamped for: a
+     *  swapped or edited geometry no longer stands for the source file. */
+    sourceGeometryUuid?: string;
+    sourcePositionVersion?: number;
+    /** The geometry is the preview hollowed: outer shell plus an applied cavity. */
+    withCavity?: boolean;
+    /** The bbox centre the applied cavity was persisted around (see the hollow apply). */
+    cavityCenter?: [number, number, number];
+    /** Holes baked into the geometry, to replay on the full-resolution mesh. */
+    punches?: MeshSourcePunch[];
   };
+  /**
+   * Set only on a model prepared for slicing: the native side adds this source
+   * file's triangles to `geometry` (then just the cavity, if any). The preview it
+   * stands in for still gives the slice its bounds.
+   */
+  fullResolutionSource?: FullResolutionSource & { previewGeometry: THREE.BufferGeometry };
 };
 
 /**
@@ -1178,6 +1202,13 @@ export async function loadStlGeometry(fileUrl: string, options: ProcessGeometryO
     // than staging the mesh back for the same answer.
     const nativeResult = await loadStlViaTauri(options.filePath, wantsLoaderClassification(options));
     if (nativeResult) {
+      // Where the preview sat before prep re-centred it: the difference is the offset
+      // an export applies to the source file to stand in for the preview.
+      let previewMinBeforePrep: THREE.Vector3 | null = null;
+      if (nativeResult.isPreview) {
+        nativeResult.geometry.computeBoundingBox();
+        previewMinBeforePrep = nativeResult.geometry.boundingBox?.min.clone() ?? null;
+      }
       // Normals are already computed — skip computeVertexNormals in processGeometry
       const processed = await processGeometry(nativeResult.geometry, {
         ...options,
@@ -1195,9 +1226,21 @@ export async function loadStlGeometry(fileUrl: string, options: ProcessGeometryO
         ...(nativeResult.isPreview ? { nativeProcessingMode: 'none' as const } : {}),
       });
       if (nativeResult.isPreview) {
+        // A source whose preview carries a support section would need that split
+        // redone on the full mesh, so only a model-only source is linked to its file.
+        const linksSourceFile = previewMinBeforePrep !== null
+          && (nativeResult.modelTriangleCount == null
+            || nativeResult.modelTriangleCount >= nativeResult.previewTriangleCount);
         processed.nativePreview = {
           originalTriangleCount: nativeResult.originalTriangleCount,
           previewTriangleCount: nativeResult.previewTriangleCount,
+          ...(linksSourceFile && previewMinBeforePrep
+            ? {
+                sourceOffset: processed.bbox.min.clone().sub(previewMinBeforePrep).toArray(),
+                sourceGeometryUuid: processed.geometry.uuid,
+                sourcePositionVersion: (processed.geometry.getAttribute('position') as THREE.BufferAttribute).version,
+              }
+            : {}),
         };
       }
       return processed;

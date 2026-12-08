@@ -50,6 +50,8 @@ export type NativeSolidSliceJobEnvelope = {
   tankCount?: number;
   /** Tank per triangle, aligned with `trianglesXYZ`. */
   triangleTankIndex?: Uint32Array | number[];
+  /** Source files the native side adds to the model section (full-resolution imports). */
+  fullResolutionSources?: NativeSliceMeshSource[];
   containerCompressionLevel?: number;
   buildWidthMm: number;
   buildDepthMm: number;
@@ -108,6 +110,8 @@ type NativeSolidSliceMetadataPayload = {
   /** Present only for a multi-tank job; absent keeps a single-material payload byte-identical. */
   tank_count?: number;
   triangle_tank_index?: number[];
+  /** Absent unless a model is written from its source file; entries keep camelCase keys. */
+  full_resolution_sources?: NativeSliceMeshSource[];
   container_compression_level: number;
   build_width_mm: number;
   build_depth_mm: number;
@@ -216,6 +220,9 @@ export function toNativeMetadataPayload(job: NativeSolidSliceJobEnvelope): Nativ
         triangle_tank_index: job.triangleTankIndex ? Array.from(job.triangleTankIndex) : [],
         aa_preserve_material_boundaries: job.aaPreserveMaterialBoundaries ?? true,
       }
+      : {}),
+    ...(job.fullResolutionSources && job.fullResolutionSources.length > 0
+      ? { full_resolution_sources: job.fullResolutionSources }
       : {}),
     container_compression_level: clampSliceJobNumber('containerCompressionLevel', job.containerCompressionLevel),
     build_width_mm: job.buildWidthMm,
@@ -895,6 +902,22 @@ export async function writeFileAtomicToNativePath(
 /** Chunk size for uploading an export's soup to the native mesh store. */
 const EXPORT_UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
 
+/** A source file the native exporter reads in place of a model's reduced preview. */
+export type ExportMeshSource = {
+  path: string;
+  /** Column-major 4×4 placement (three.js `Matrix4.elements`). */
+  matrix: number[];
+  triangleCount: number;
+};
+
+/** A source file the native slicer adds to the model section of a slice. */
+export type NativeSliceMeshSource = ExportMeshSource & {
+  /** Reverse each triangle's winding (a mirrored model). */
+  flipWinding: boolean;
+  /** The resin tank the source prints from. */
+  tank: number;
+};
+
 /**
  * Writes a triangle soup (9 × f32 LE per triangle: v0xyz, v1xyz, v2xyz) to a mesh file
  * (STL / 3MF) at `destPath`.
@@ -904,12 +927,17 @@ const EXPORT_UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
  * with DEFLATE compression: XML text compresses ~10–20×, so the output is compact (often
  * smaller than STL).
  *
+ * `sources` are binary STL files Rust reads from disk and appends to the soup, each
+ * placed by its column-major 4×4 `matrix`. The export fails if a file no longer holds
+ * `triangleCount` triangles, so a changed source is never written in a preview's place.
+ *
  * @returns The destination path on success.
  */
 export async function exportSoupToMeshFile(
   soup: Uint8Array,
   destPath: string,
   format: 'stl' | '3mf',
+  sources: ExportMeshSource[] = [],
 ): Promise<string> {
   const core = await loadMeshStoreCore();
   if (!core) {
@@ -925,12 +953,63 @@ export async function exportSoupToMeshFile(
       meshId: upload.meshId,
       destPath,
       format,
+      sources,
     });
   } finally {
     // The export takes the entry; this only lets go of one left by a failure before it.
     await dropNativeMeshes(core, [upload.meshId]).catch((error: unknown) => {
       console.warn('[nativeSlicerBridge] Failed dropping an export upload.', error);
     });
+  }
+}
+
+/** A hole replayed on a full-resolution source: cylinder start in the geometry frame (mm). */
+export type MeshSourcePunch = {
+  start: [number, number, number];
+  radiusMm: number;
+  radiusYMm?: number;
+  direction: [number, number, number];
+  lengthMm: number;
+};
+
+/**
+ * Builds the full-resolution mesh of a hole-punched preview natively — the source file
+ * placed by `source.matrix`, plus `cavity` (geometry frame), cut by `punches` — and
+ * writes it to a temp binary STL in the model's geometry frame. `replacesPath`, an
+ * earlier such file, is deleted. Rejects when the boolean cannot cut the mesh.
+ */
+export async function materializeMeshFileSource(
+  source: ExportMeshSource,
+  cavity: Float32Array | null,
+  punches: MeshSourcePunch[],
+  replacesPath: string | null,
+): Promise<{ path: string; triangleCount: number }> {
+  const core = await loadMeshStoreCore();
+  if (!core) {
+    throw new Error('materializeMeshFileSource is only available in DragonFruit Desktop (Tauri runtime).');
+  }
+  let cavityMeshId: string | null = null;
+  try {
+    if (cavity && cavity.length > 0) {
+      const bytes = new Uint8Array(cavity.buffer, cavity.byteOffset, cavity.byteLength);
+      const upload = await beginNativeUpload(core, bytes.byteLength);
+      cavityMeshId = upload.meshId;
+      for (let offset = 0; offset < bytes.byteLength; offset += EXPORT_UPLOAD_CHUNK_BYTES) {
+        await upload.append(bytes.subarray(offset, Math.min(offset + EXPORT_UPLOAD_CHUNK_BYTES, bytes.byteLength)));
+      }
+      await upload.finish();
+    }
+    return await core.invoke<{ path: string; triangleCount: number }>('materialize_mesh_file_source', {
+      source,
+      cavityMeshId,
+      punches,
+      replacesPath,
+    });
+  } finally {
+    if (cavityMeshId) {
+      // The command takes the cavity; this only lets go of one left by a failure before it.
+      await dropNativeMeshes(core, [cavityMeshId]).catch(() => {});
+    }
   }
 }
 

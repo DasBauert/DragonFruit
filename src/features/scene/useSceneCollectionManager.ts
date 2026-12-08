@@ -4337,6 +4337,11 @@ export function useSceneCollectionManager(options?: {
        * lands with the mesh, so no frame draws the model without its AO.
        */
       displayGeometry?: THREE.BufferGeometry;
+      /**
+       * Keeps the link to an oversized import's source file, for a mesh derived from
+       * its reduced preview (hollowing), stamped for `nextBufferGeometry`.
+       */
+      nativePreview?: GeometryWithBounds['nativePreview'];
     },
   ) => {
     const currentModels = modelsRef.current;
@@ -4366,6 +4371,7 @@ export function useSceneCollectionManager(options?: {
       size,
       flatteningPlanes: target.geometry.flatteningPlanes,
       ...(nextEdgeGeometry ? { edgeGeometry: nextEdgeGeometry } : {}),
+      ...(options?.nativePreview ? { nativePreview: options.nativePreview } : {}),
     };
     if (options?.displayGeometry) {
       settleDisplayGeometry(nextBufferGeometry, options.displayGeometry);

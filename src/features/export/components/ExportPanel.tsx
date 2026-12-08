@@ -313,6 +313,7 @@ export function ExportPanel({
     const centerOffset = model.geometry.center;
     const mesh = new THREE.Mesh(model.geometry.geometry);
     mesh.position.set(-centerOffset.x, -centerOffset.y, -centerOffset.z);
+    ExportManager.tagFullResolutionSource(mesh, model);
 
     group.add(mesh);
     group.updateMatrixWorld(true);

@@ -5,6 +5,7 @@ import type { ModelMeshModifiers } from '@/features/mesh-modifiers/types';
 import type { MeshHealthReport } from '@/utils/meshRepair';
 import { reportAddressesTriangleSoup } from '@/features/scene/voxl/classification';
 import { resolveModelMeshModifiers } from '@/features/mesh-modifiers/meshModifierStore';
+import { appliedCavityPositions, describeFullResolutionLink, isFullResolutionOutputEnabled, logFullResolution, resolveFullResolutionSource, sourceForOutput, type FullResolutionSource } from '@/features/mesh-modifiers/fullResolutionSource';
 import { KNOWN_SOURCE_EXTENSION_STRIP_RE } from '@/features/plugins/pluginFileTypeExtensions';
 import { getProfileStoreSnapshot } from '@/features/profiles/profileStore';
 import { buildSupportExportFromStores, serializeVoxlDocumentV2, serializeVoxlDocumentV2Streaming, VoxlSizeLimitError, VoxlUnchangedError, type PrecompressedChunk, type VoxlChunkCache, type VoxlChunkReportEntry, type VoxlPrinterBundle } from '@/features/scene/voxl';
@@ -12,7 +13,7 @@ import { type BakedChunk, meshChunkStore } from '@/features/scene/voxl/meshChunk
 import { buildScopedSupportExportDocument, buildScopedSupportGeometryGroup } from '@/features/export/logic/supportExportReconstruction';
 import { VOXL_PLATE_ORDERING_EXTENSION, VOXL_PLATE_ORIGIN_EXTENSION, type PlateOrdering } from '@/features/scene/plates/plateCascade';
 import type { PlateOriginMode } from '@/features/scene/plates/plateLayout';
-import { exportSoupToMeshFile, pickSavePathWithNativeDialog, writeChunkedToNativePath, writeFileAtomicToNativePath, writeFileAtomicStreamedToNativePath } from '@/features/slicing/tauri/nativeSlicerBridge';
+import { exportSoupToMeshFile, type ExportMeshSource, pickSavePathWithNativeDialog, writeChunkedToNativePath, writeFileAtomicToNativePath, writeFileAtomicStreamedToNativePath } from '@/features/slicing/tauri/nativeSlicerBridge';
 import { info as logInfo } from '@tauri-apps/plugin-log';
 import { getSnapshot } from '@/supports/state';
 import { SUPPORT_COLLECTION_KEYS } from '@/supports/supportTypeRegistry';
@@ -24,6 +25,19 @@ import { filterLineRaftEdges, generateUnionedLineRaftMesh } from '@/supports/Raf
 import { generateChamferedBeam } from '@/supports/Rafts/Crenelated/geometry/generateChamferedBeam';
 import { buildLineRaftEdgePairs } from '@/supports/Rafts/Crenelated/geometry/buildLineRaftEdgePairs';
 import { SupportBaseCircle } from '@/supports/Rafts/Crenelated/RaftTypes';
+
+/**
+ * `userData` key on an export mesh whose geometry is a reduced preview of an
+ * on-disk STL. The native exporter reads that file instead of the preview.
+ */
+const FULL_RESOLUTION_SOURCE_KEY = 'dfFullResolutionSource';
+/** `userData` key on an export mesh whose model may resolve to such a source. */
+const FULL_RESOLUTION_MODEL_KEY = 'dfFullResolutionModel';
+
+type FullResolutionSourceTag = FullResolutionSource & {
+  /** For a hollowed preview: the cavity, written alongside the source file. */
+  cavity: THREE.BufferGeometry | null;
+};
 
 export interface ExportOptions {
   filename: string;
@@ -360,8 +374,59 @@ export class ExportManager {
     return mat.transparent && mat.opacity === 0;
   }
 
-  /** Counts export triangles across Mesh and InstancedMesh nodes, skipping hitboxes. */
-  private static countExportTriangles(objects: THREE.Object3D[]): number {
+  /**
+   * Marks `mesh` for the native exporter to replace with the model's source file when
+   * the model is still derived from the reduced preview of an oversized STL import
+   * only by hollowing and/or hole punching. `resolveFullResolutionSources` turns the
+   * mark into the file to read just before the write. A model edited any other way
+   * (repair, open face…) keeps exporting what is on screen, and so does every model
+   * while the `full-resolution-output` experiment is off.
+   */
+  public static tagFullResolutionSource(mesh: THREE.Mesh, model: LoadedModel): void {
+    if (!isFullResolutionOutputEnabled()) return;
+    if (resolveFullResolutionSource(model)) mesh.userData[FULL_RESOLUTION_MODEL_KEY] = model;
+    if (model.geometry.nativePreview) {
+      logFullResolution(`export "${model.name}": ${describeFullResolutionLink(model)}`);
+    }
+  }
+
+  /**
+   * Resolves each marked mesh to the file the native side reads (for a punched model,
+   * the full-resolution mesh cut natively, which can take a while) and its cavity.
+   * A mesh whose source cannot be used keeps exporting its preview.
+   */
+  private static async resolveFullResolutionSources(objects: THREE.Object3D[]): Promise<void> {
+    const marked: THREE.Object3D[] = [];
+    for (const obj of objects) {
+      obj.traverse((node) => {
+        if (node.userData[FULL_RESOLUTION_MODEL_KEY]) marked.push(node);
+      });
+    }
+    for (const node of marked) {
+      const model = node.userData[FULL_RESOLUTION_MODEL_KEY] as LoadedModel;
+      delete node.userData[FULL_RESOLUTION_MODEL_KEY];
+      const resolved = resolveFullResolutionSource(model);
+      const output = resolved ? await sourceForOutput(model, resolved) : null;
+      if (!output) continue;
+      let cavity: THREE.BufferGeometry | null = null;
+      if (output.withCavity) {
+        const positions = appliedCavityPositions(model);
+        if (!positions) continue;
+        cavity = new THREE.BufferGeometry();
+        cavity.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      }
+      const tag: FullResolutionSourceTag = { ...output.source, cavity };
+      node.userData[FULL_RESOLUTION_SOURCE_KEY] = tag;
+    }
+  }
+
+  private static fullResolutionSourceOf(node: THREE.Object3D): FullResolutionSourceTag | null {
+    return (node.userData[FULL_RESOLUTION_SOURCE_KEY] as FullResolutionSourceTag | undefined) ?? null;
+  }
+
+  /** Counts export triangles across Mesh and InstancedMesh nodes, skipping hitboxes
+   *  and, with `skipFullResolutionSources`, the meshes the native exporter reads from disk. */
+  private static countExportTriangles(objects: THREE.Object3D[], skipFullResolutionSources = false): number {
     let count = 0;
     const perGeo = (geo: THREE.BufferGeometry) => {
       const idx = geo.getIndex();
@@ -378,6 +443,12 @@ export class ExportManager {
         }
         if (!(node instanceof THREE.Mesh) || !(node.geometry instanceof THREE.BufferGeometry)) return;
         if (this.isMaterialHitbox(node.material)) return;
+        const source = skipFullResolutionSources ? this.fullResolutionSourceOf(node) : null;
+        if (source) {
+          // Only the cavity of a hollowed preview is written from memory.
+          if (source.cavity) count += perGeo(source.cavity);
+          return;
+        }
         count += perGeo(node.geometry);
       });
     }
@@ -395,10 +466,16 @@ export class ExportManager {
    * The buffer is pre-allocated at `triCount × 36` bytes.  For ~2M
    * triangles that's ~72 MB — well within JS heap limits (the old 3MF XML
    * pre-allocation was 4–6× larger and was the OOM source).
+   *
+   * With `fullResolutionSources`, a mesh tagged by `tagFullResolutionSource` is left
+   * out of the soup and pushed there instead, as its file and placement matrix.
    */
-  private static rawGeometrySoup(objects: THREE.Object3D[]): Uint8Array {
-    const triCount = this.countExportTriangles(objects);
-    if (triCount === 0) throw new Error('Cannot export: no triangle geometry found.');
+  private static rawGeometrySoup(
+    objects: THREE.Object3D[],
+    fullResolutionSources?: ExportMeshSource[],
+  ): Uint8Array {
+    const triCount = this.countExportTriangles(objects, !!fullResolutionSources);
+    const sourceMat = new THREE.Matrix4();
 
     // 9 floats per triangle, 4 bytes each = 36 bytes/tri
     const buf = new Float32Array(triCount * 9);
@@ -441,10 +518,26 @@ export class ExportManager {
         }
         if (!(node instanceof THREE.Mesh) || !(node.geometry instanceof THREE.BufferGeometry)) return;
         if (this.isMaterialHitbox(node.material)) return;
+        const source = fullResolutionSources ? this.fullResolutionSourceOf(node) : null;
+        if (source && fullResolutionSources) {
+          // The file's coordinates are the preview's before prep moved it by `offset`.
+          sourceMat.makeTranslation(source.offset[0], source.offset[1], source.offset[2]);
+          sourceMat.premultiply(node.matrixWorld);
+          fullResolutionSources.push({
+            path: source.path,
+            matrix: sourceMat.toArray(),
+            triangleCount: source.triangleCount,
+          });
+          if (source.cavity) processGeo(source.cavity, node.matrixWorld);
+          return;
+        }
         processGeo(node.geometry, node.matrixWorld);
       });
     }
 
+    if (off === 0 && (fullResolutionSources?.length ?? 0) === 0) {
+      throw new Error('Cannot export: no triangle geometry found.');
+    }
     return new Uint8Array(buf.buffer, 0, off * 4);
   }
 
@@ -1067,9 +1160,19 @@ export class ExportManager {
     // ── Tauri path: upload raw geometry → Rust writes STL / compressed 3MF ──
     if (prePickedNativePath && useNativeWrite) {
       try {
-        const soup = this.rawGeometrySoup(exportObjects);
         const format = options.format === '3mf' ? '3mf' : 'stl';
-        await exportSoupToMeshFile(soup, prePickedNativePath, format);
+        // Models shown as a reduced preview are written from their source file at full
+        // resolution. If that file is gone or changed, export the preview as before.
+        await this.resolveFullResolutionSources(exportObjects);
+        const sources: ExportMeshSource[] = [];
+        const soup = this.rawGeometrySoup(exportObjects, sources);
+        try {
+          await exportSoupToMeshFile(soup, prePickedNativePath, format, sources);
+        } catch (err) {
+          if (sources.length === 0) throw err;
+          console.warn('[ExportManager] Full-resolution source export failed; exporting the reduced preview instead.', err);
+          await exportSoupToMeshFile(this.rawGeometrySoup(exportObjects), prePickedNativePath, format);
+        }
         return prePickedNativePath;
       } catch (err) {
         console.warn('[ExportManager] Rust export failed, falling back to JS serializer.', err);

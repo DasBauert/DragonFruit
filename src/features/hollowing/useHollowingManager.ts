@@ -41,6 +41,7 @@ import { serializeHollowingModifier } from '@/features/hollowing/hollowingSerial
 import { HOLLOWING_BLOCKERS_EDIT } from '@/features/hollowing/history/actionTypes';
 import { pushHollowingHistory, registerHollowingHistoryHandler } from '@/features/hollowing/history/history';
 import { accelerateGeometry } from '@/utils/bvh';
+import { describeFullResolutionLink, logFullResolution, rememberSnapshotLink, restoredSnapshotLink, snapshotLink, stampNativePreviewFor } from '@/features/mesh-modifiers/fullResolutionSource';
 import {
   buildGeometryVersionKey,
   createGeometryFromPreviewPositions,
@@ -276,6 +277,30 @@ export function useHollowingManager({
       } else {
         sourceGeometry = existingSource.geometry;
       }
+      // Until a hollow is applied the model still shows its source, whichever path
+      // (fresh clone, draft snapshot or cached preview source) picked it above, so
+      // the current link is the source's link.
+      if (!persistedHollowing?.bakedIntoGeometry) {
+        rememberSnapshotLink(activeModel, 'hollow-source');
+      }
+
+      // Hollowing the reduced preview of an oversized import keeps its outer shell,
+      // so output can still write the source file's full resolution around the
+      // cavity. An open face cuts that shell, which the source file would not show.
+      // Holes punched before hollowing are a different order than output replays.
+      const hollowSourceLink = hollowingState.mode !== 'shell_open_face'
+        ? snapshotLink(activeModel.id, 'hollow-source')
+        : undefined;
+      const fullResolutionPreview = hollowSourceLink && !hollowSourceLink.punches?.length
+        ? hollowSourceLink
+        : undefined;
+      if (activeModel.geometry.nativePreview) {
+        logFullResolution(
+          `hollow "${activeModel.name}": model ${describeFullResolutionLink(activeModel)}; `
+          + `new source=${needsNewSource}, mode=${hollowingState.mode}, `
+          + `source link=${hollowSourceLink ? 'yes' : 'no'}, keeps link=${fullResolutionPreview ? 'yes' : 'no'}`,
+        );
+      }
 
       setIsApplyingHollowing(true);
       return withCleanupAsync(async () => {
@@ -457,7 +482,13 @@ export function useHollowingManager({
             activeModel.id,
             nextGeometry,
             modeLabel,
-            { meshModifiersBefore: beforeModifiers, meshModifiersAfter: nextModifiers },
+            {
+              meshModifiersBefore: beforeModifiers,
+              meshModifiersAfter: nextModifiers,
+              ...(fullResolutionPreview && cavityPositionsBase64
+                ? { nativePreview: stampNativePreviewFor(nextGeometry, fullResolutionPreview, { withCavity: true }) }
+                : {}),
+            },
           );
           if (!replaced) {
             nextGeometry.dispose();
@@ -529,6 +560,7 @@ export function useHollowingManager({
     const restoredGeometry = sourceEntry.geometry.clone();
     const restored = replaceModelGeometry(activeModel.id, restoredGeometry, RESET_HOLLOWING_LABEL, {
       meshModifiersAfter: nextModifiers,
+      nativePreview: restoredSnapshotLink(restoredGeometry, activeModel.id, 'hollow-source'),
     });
     if (!restored) {
       restoredGeometry.dispose();
@@ -574,6 +606,7 @@ export function useHollowingManager({
     const restoredGeometry = sourceEntry.geometry.clone();
     const restored = replaceModelGeometry(activeModel.id, restoredGeometry, CLEAR_HOLLOWING_LABEL, {
       meshModifiersAfter: nextModifiers,
+      nativePreview: restoredSnapshotLink(restoredGeometry, activeModel.id, 'hollow-source'),
     });
     if (!restored) {
       restoredGeometry.dispose();

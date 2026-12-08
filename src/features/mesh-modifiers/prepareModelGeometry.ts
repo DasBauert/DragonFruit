@@ -15,6 +15,7 @@ import {
 import { hollowFromGeometry, type HollowOptions } from '@/utils/meshHollowing';
 import { punchFromGeometry, type PunchOptions } from '@/utils/meshPunching';
 import { splitClassifiedSupportGeometry } from '@/features/scene/splitClassifiedSupports';
+import { appliedCavityPositions, isFullResolutionOutputEnabled, resolveFullResolutionSource, sourceForOutput } from './fullResolutionSource';
 
 export type PreparedModelGeometry = {
   model: LoadedModel;
@@ -245,6 +246,40 @@ function buildPunchOptionsFromPlacements(
   };
 }
 
+/** The hollow a slice bakes for `model`, matching the preview and Apply grids. */
+function buildSliceHollowOptions(model: LoadedModel, hollowing: ModelHollowingModifier): HollowOptions {
+  const size = model.geometry.size;
+  const maxExtent = Math.max(size.x, size.y, size.z);
+  // The voxel grid lives in the model's local space, so world-space mm params
+  // (voxel size, shell thickness, infill dims) must be converted to local mm
+  // before hollowing — the same conversion the preview (buildHollowingOptions)
+  // and Apply paths already apply. For unscaled models this is an exact no-op
+  // (worldMmToLocalMm(v, 1) === max(1e-4, v)); scaled models now slice against
+  // the same grid the preview showed, so forwarded blockers land on the right
+  // voxels.
+  const scaleFactor = getUniformScaleFactorForThickness(model.transform.scale);
+  const voxelResolution = computeVoxelResolution(
+    worldMmToLocalMm(hollowing.voxelSizeMm, scaleFactor),
+    maxExtent,
+  );
+  const quat = new THREE.Quaternion().setFromEuler(model.transform.rotation);
+  return {
+    mode: hollowing.mode,
+    voxelResolution,
+    shellThicknessMm: worldMmToLocalMm(hollowing.shellThicknessMm, scaleFactor),
+    blockedVoxelIndices: getEffectiveBlockedVoxelIndices(model, hollowing),
+    infillMode: hollowing.infillMode ?? 'lattice',
+    infillCellMm: worldMmToLocalMm(hollowing.infillCellMm ?? 4.2426, scaleFactor),
+    infillBeamRadiusMm: worldMmToLocalMm(hollowing.infillBeamRadiusMm ?? 0.35, scaleFactor),
+    openFace: hollowing.openFace,
+    drainHoles: [],
+    previewCavityOnly: false,
+    smoothInternalSurfaces: true,
+    internalChamferPasses: 2,
+    rotationQuat: [quat.x, quat.y, quat.z, quat.w],
+  };
+}
+
 export async function prepareModelGeometryForOutput(model: LoadedModel): Promise<PreparedModelGeometry> {
   const cacheKey = getPreparedGeometryCacheKey(model);
   if (cacheKey) {
@@ -286,35 +321,7 @@ export async function prepareModelGeometryForOutput(model: LoadedModel): Promise
   };
 
   if (shouldApplyHollowing && hollowing) {
-    const maxExtent = Math.max(sourceBounds.size.x, sourceBounds.size.y, sourceBounds.size.z);
-    // The voxel grid lives in the model's local space, so world-space mm params
-    // (voxel size, shell thickness, infill dims) must be converted to local mm
-    // before hollowing — the same conversion the preview (buildHollowingOptions)
-    // and Apply paths already apply. For unscaled models this is an exact no-op
-    // (worldMmToLocalMm(v, 1) === max(1e-4, v)); scaled models now slice against
-    // the same grid the preview showed, so forwarded blockers land on the right
-    // voxels.
-    const scaleFactor = getUniformScaleFactorForThickness(model.transform.scale);
-    const voxelResolution = computeVoxelResolution(
-      worldMmToLocalMm(hollowing.voxelSizeMm, scaleFactor),
-      maxExtent,
-    );
-    const quat = new THREE.Quaternion().setFromEuler(model.transform.rotation);
-    const hollowOptions: HollowOptions = {
-      mode: hollowing.mode,
-      voxelResolution,
-      shellThicknessMm: worldMmToLocalMm(hollowing.shellThicknessMm, scaleFactor),
-      blockedVoxelIndices: getEffectiveBlockedVoxelIndices(model, hollowing),
-      infillMode: hollowing.infillMode ?? 'lattice',
-      infillCellMm: worldMmToLocalMm(hollowing.infillCellMm ?? 4.2426, scaleFactor),
-      infillBeamRadiusMm: worldMmToLocalMm(hollowing.infillBeamRadiusMm ?? 0.35, scaleFactor),
-      openFace: hollowing.openFace,
-      drainHoles: [],
-      previewCavityOnly: false,
-      smoothInternalSurfaces: true,
-      internalChamferPasses: 2,
-      rotationQuat: [quat.x, quat.y, quat.z, quat.w],
-    };
+    const hollowOptions = buildSliceHollowOptions(model, hollowing);
 
     const hollowResult = await hollowFromGeometry(workingGeometry, hollowOptions);
     if (!hollowResult) {
@@ -354,6 +361,60 @@ export async function prepareModelGeometryForOutput(model: LoadedModel): Promise
   };
 }
 
+/**
+ * For a model that is the reduced preview of an oversized STL import (untouched,
+ * hollowed, or with hollowing still to bake), the model the slicer gets instead:
+ * its geometry is only the cavity, if any, and `fullResolutionSource` has the native
+ * side add the source file's full-resolution shell. `null` keeps the usual path.
+ */
+async function prepareFullResolutionModel(
+  model: LoadedModel,
+): Promise<{ model: LoadedModel; geometry: THREE.BufferGeometry } | null> {
+  if (!isFullResolutionOutputEnabled()) return null;
+  const resolved = resolveFullResolutionSource(model);
+  if (!resolved) return null;
+  // Hollowing still to bake on a punched preview would cut differently in order.
+  if (resolved.punches.length > 0 && hasHollowingToBake(resolveModelMeshModifiers(model))) return null;
+  // For a punched model this is the natively cut full-resolution mesh, cavity included.
+  const output = await sourceForOutput(model, resolved);
+  if (!output) return null;
+
+  let cavity: Float32Array | null = null;
+  if (output.withCavity) {
+    cavity = appliedCavityPositions(model);
+    if (!cavity) return null;
+  } else if (resolved.punches.length === 0) {
+    const modifiers = resolveModelMeshModifiers(model);
+    const hollowing = modifiers?.hollowing;
+    if (hasHollowingToBake(modifiers) && hollowing) {
+      // An open face cuts the shell, which the source file would not show.
+      if (hollowing.mode === 'shell_open_face') return null;
+      const cacheKey = getPreparedGeometryCacheKey(model);
+      const cavityCacheKey = cacheKey ? `${cacheKey}:full-resolution-cavity` : null;
+      cavity = cavityCacheKey ? getCachedPreparedPositions(cavityCacheKey) : null;
+      if (!cavity) {
+        const hollowResult = await hollowFromGeometry(model.geometry.geometry, buildSliceHollowOptions(model, hollowing));
+        if (!hollowResult?.cavityPositions) return null;
+        cavity = hollowResult.cavityPositions;
+        if (cavityCacheKey) setCachedPreparedPositions(cavityCacheKey, cavity);
+      }
+    }
+  }
+
+  const geometry = createGeometryFromPositions(cavity ?? new Float32Array(0));
+  return {
+    model: {
+      ...model,
+      geometry: {
+        ...model.geometry,
+        geometry,
+        fullResolutionSource: { ...output.source, previewGeometry: model.geometry.geometry },
+      },
+    },
+    geometry,
+  };
+}
+
 export async function prepareLoadedModelsForOutput(models: LoadedModel[]): Promise<PreparedLoadedModelsForOutput> {
   const preparedModels: LoadedModel[] = [];
   const temporaryGeometries: THREE.BufferGeometry[] = [];
@@ -372,6 +433,14 @@ export async function prepareLoadedModelsForOutput(models: LoadedModel[]): Promi
     }
 
     for (const model of slicingModels) {
+      const fullResolution = await prepareFullResolutionModel(model);
+      if (fullResolution) {
+        temporaryGeometries.push(fullResolution.geometry);
+        modifiedModelCount += 1;
+        preparedModels.push(fullResolution.model);
+        continue;
+      }
+
       const prepared = await prepareModelGeometryForOutput(model);
       const geometryChanged = prepared.geometry !== model.geometry.geometry;
 

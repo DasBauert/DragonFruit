@@ -526,6 +526,7 @@ async function sliceAndExport(
         trianglesXYZ: solidMesh.trianglesXYZ,
         tankCount: solidMesh.tankCount,
         triangleTankIndex: solidMesh.triangleTankIndex,
+        fullResolutionSources: solidMesh.fullResolutionSources,
         meshEncoding: meshTransportEncoding,
         meshQuantization: meshTransportQuantization,
         outputPath: options.outputPath?.trim() || null,
