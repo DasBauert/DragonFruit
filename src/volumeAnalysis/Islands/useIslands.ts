@@ -21,6 +21,7 @@ import { classifyIntersection } from './intersection';
 import { getSnapshot } from '@/supports/state';
 import { getSettings } from '@/supports/Settings/state';
 import { SpatialHashGrid2D, cellKey } from './spatialHashGrid2D';
+import { attemptAsync, withCleanup, withCleanupAsync } from '@/utils/compilerControlFlow';
 import {
   type VoxelFootprint,
   VoxelFootprintBuilder,
@@ -29,6 +30,8 @@ import {
   footprintY,
   isEmptyFootprint,
 } from './voxelFootprint';
+import { dropNativeMeshes, putNativeSoup, withNativeSoup } from '@/utils/nativeMeshStore';
+import { loadTauriCore, type TauriCoreModule } from '@/utils/tauriMeshBridge';
 
 /** Self-support angle for mesh-normal overhang detection (surfaces flatter
  *  than this from horizontal get supports). Tunable per resin later. */
@@ -311,6 +314,11 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
 
   const [selectedMarkerId, setSelectedMarkerId] = useState<number | null>(null);
 
+  // Bumped on every geom/transform change; an in-flight scan captures the
+  // epoch and discards its results if the model changed while it ran — a
+  // superseded scan must not commit the old model's islands.
+  const scanEpochRef = useRef(0);
+
   /**
    * Build TRUE world-space (build-plate Z-up) triangle-soup positions + bbox.
    * Replicates StlMesh's placement — group(transform) ∘ translate(-bboxCenter) —
@@ -320,7 +328,7 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
   const prepareWorldGeom = useCallback((): { positions: Float32Array; bbox: THREE.Box3 } | null => {
     if (!geom) return null;
     const g = geom.geometry.clone();
-    try {
+    return withCleanup(() => {
       const bb = g.boundingBox ?? new THREE.Box3().setFromBufferAttribute(g.getAttribute('position') as THREE.BufferAttribute);
       const center = bb.getCenter(new THREE.Vector3());
       g.translate(-center.x, -center.y, -center.z);
@@ -331,19 +339,19 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
       );
       g.applyMatrix4(matrix);
       const soup = g.index ? g.toNonIndexed() : g;
-      try {
+      return withCleanup(() => {
         soup.computeBoundingBox();
         const positions = (soup.getAttribute('position').array as Float32Array).slice();
         const bbox = soup.boundingBox!.clone();
         return { positions, bbox };
-      } finally {
+      }, () => {
         if (soup !== g) {
           soup.dispose();
         }
-      }
-    } finally {
+      });
+    }, () => {
       g.dispose();
-    }
+    });
   }, [geom, transform]);
 
   // World-space transform signature for the scan cache. Island coordinates are
@@ -381,9 +389,13 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
     // undersides, 11°–45° surfaces). Non-fatal if the command is unavailable
     // (plain-browser context).
     if (sourcePath && geom) {
-      try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        const { listen } = await import('@tauri-apps/api/event');
+      let tauri: TauriCoreModule | null = null;
+      let overhangMeshId: string | null = null;
+      const sideload = await withCleanupAsync(() => attemptAsync(async (): Promise<'exit' | undefined> => {
+        const core = await loadTauriCore();
+        if (!core) throw new Error('the Tauri runtime is not available');
+        tauri = core;
+        const { invoke, listen } = core;
 
         if (!geom.geometry.boundingBox) {
           geom.geometry.computeBoundingBox();
@@ -400,6 +412,19 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
         const matrixElements = Array.from(matrix.elements);
         const centerCoords = [center.x, center.y, center.z];
 
+        // Overhang is classified on the exact soup the overlay draws, so its
+        // triangle ids index `geom.geometry`. Storing it also keeps the mesh
+        // off the JSON path: the command reads raw f32 bytes.
+        let world: { positions: Float32Array; bbox: THREE.Box3 } | null = null;
+        try {
+          world = prepareWorldGeom();
+        } catch (err) {
+          console.warn('[Islands] world soup prep failed; overhang will use the file mesh', err);
+        }
+        if (world) {
+          overhangMeshId = await putNativeSoup(core, world.positions);
+        }
+
         // The combined Rust scan emits phase progress — wire it into the
         // progress modal so the bar moves immediately (the overhang pass runs
         // inside the same command; no TS geometry round trip up front).
@@ -411,11 +436,27 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
           },
         );
 
-        if (scanEpochRef.current !== epoch) return;
+        if (scanEpochRef.current !== epoch) return 'exit';
         setScanProgress({ done: 0, total: 100 });
 
         console.log(`[Islands] Sideloading combined island scan from path: ${sourcePath}`);
-        const combined = await invoke<{ voxelIslands: any[]; minimaIslands: any[]; overhangIslands: any[] }>(
+        const combined = await invoke<{
+          voxelIslands: Array<{
+            id: string;
+            contact: { x: number; y: number; z: number };
+            baseZ: number;
+            areaMm2?: number;
+            layerSpan: [number, number];
+            contactVoxels?: number[];
+          }>;
+          minimaIslands: Array<{
+            position: { x: number; y: number; z: number };
+            vertexIndex?: number;
+            seedTriangleId?: number;
+          }>;
+          overhangIslands: OverhangRegion[];
+          stability?: PoseStabilityWire | null;
+        }>(
           'scan_islands_from_path',
           {
             filePath: sourcePath,
@@ -431,12 +472,14 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
             overhangSelfSupportAngleDeg: getSettings().autoSupport?.overhangSelfSupportAngleDeg
               ?? OVERHANG_SELF_SUPPORT_ANGLE_DEG,
             overhangPxMm: OVERHANG_FOOTPRINT_PX_MM,
+            overhangMeshId,
+            hasRaft,
           },
         ).finally(() => unlisten());
 
         // The model may have been deleted/replaced while the command ran —
         // discard results that belong to a superseded scan.
-        if (scanEpochRef.current !== epoch) return;
+        if (scanEpochRef.current !== epoch) return 'exit';
 
         const voxelMapped: DetectedIsland[] = combined.voxelIslands
           .filter((v) => (v.areaMm2 ?? 0) >= minAreaMm2)
@@ -447,6 +490,9 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
             baseZ: v.baseZ,
             areaMm2: v.areaMm2,
             layerSpan: v.layerSpan,
+            contactVoxels: v.contactVoxels && v.contactVoxels.length >= 2
+              ? { xy: new Float32Array(v.contactVoxels), z: null, count: v.contactVoxels.length / 2 }
+              : undefined,
           }));
         setVoxelIslands(voxelMapped);
 
@@ -460,38 +506,12 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
         }));
         setMinimaIslands(minimaMapped);
 
-        // Overhang triangleIds must index into `geom.geometry` as rendered.
-        // The sideload path loads the file separately in Rust and welds with
-        // a different epsilon/order than `prepareWorldGeom`/`processGeometry`,
-        // so its `triangleIds` point at the wrong geometric triangles
-        // (disconnected speckles). Always classify overhang on the frontend
-        // world soup where IDs are guaranteed to match the overlay geometry.
-        try {
-          const world = prepareWorldGeom();
-          if (world) {
-            // Tauri invoke not available in plain browser, so dynamic import is required.
-            const { invoke } = await import('@tauri-apps/api/core');
-            const scan = await invoke<OverhangScan>('scan_overhangs', {
-              positions: Array.from(world.positions),
-              selfSupportAngleDeg:
-                getSettings().autoSupport?.overhangSelfSupportAngleDeg ??
-                OVERHANG_SELF_SUPPORT_ANGLE_DEG,
-              pxMm: OVERHANG_FOOTPRINT_PX_MM,
-              label: sourcePath ?? null,
-              hasRaft,
-            });
-            if (scanEpochRef.current !== epoch) return;
-            setToppleCoverage(scanNeedsCoverage(scan.stability));
-        setDragTotalMm3(scan.stability?.dragMomentMm3 ?? 0);
-            setDragTotalMm3(scan.stability?.dragMomentMm3 ?? 0);
-            mappedOverhangs = scan.regions.map(overhangRegionToIsland);
-          } else {
-            mappedOverhangs = (combined.overhangIslands ?? []).map(overhangRegionToIsland);
-          }
-        } catch (err) {
-          console.warn('[Islands] frontend overhang scan failed, falling back to sideload overhang', err);
-          mappedOverhangs = (combined.overhangIslands ?? []).map(overhangRegionToIsland);
-        }
+        // The command classified overhang on the stored soup, so the ids
+        // index exactly what the overlay draws; the stability report came
+        // back with the same pass. Nothing else to re-run here.
+        setToppleCoverage(scanNeedsCoverage(combined.stability));
+        setDragTotalMm3(combined.stability?.dragMomentMm3 ?? 0);
+        mappedOverhangs = (combined.overhangIslands ?? []).map(overhangRegionToIsland);
         setOverhangIslands(mappedOverhangs);
 
         // Cache the scan results for this model + transform
@@ -500,8 +520,17 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
         }
 
         usedSideload = true;
-      } catch (err) {
+      }), () => {
+        // The scan consumes its overhang soup; this only drops one it never reached.
+        if (tauri && overhangMeshId) {
+          void dropNativeMeshes(tauri, [overhangMeshId]).catch(() => undefined);
+        }
+      });
+      if (!sideload.ok) {
+        const err = sideload.error;
         console.warn('[Islands] Sideloaded Rust scan failed, falling back to client-side...', err);
+      } else if (sideload.value === 'exit') {
+        return;
       }
     }
 
@@ -521,27 +550,116 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
         return;
       }
 
-      // Overhang classification (Rust, positions-based) — the file sideload
-      // failed but this command may still be available. Reuses the same world
-      // geometry, so no double mesh prep.
-      try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        const scan = await invoke<OverhangScan>('scan_overhangs', {
-          positions: Array.from(world.positions),
+      // A pathless model (VOXL) has no file for the combined path, but the
+      // rendered soup is exactly what that command needs. Run the whole native
+      // scan here first: voxel islands, minima and overhang in one pass, with
+      // no JSON geometry and no second mesh weld.
+      const stagedScan = await attemptAsync(async (): Promise<'exit' | undefined> => {
+        const tauri = await loadTauriCore();
+        if (!tauri) throw new Error('the Tauri runtime is not available');
+        const { invoke, listen } = tauri;
+        const unlisten = await listen<{ done: number; total: number }>(
+          'island-scan-progress',
+          (e) => {
+            if (scanEpochRef.current !== epoch) return;
+            setScanProgress({ done: e.payload.done, total: e.payload.total });
+          },
+        );
+        const combined = await withNativeSoup(tauri, world.positions, (meshId) => invoke<{
+          voxelIslands: Array<{
+            id: string;
+            contact: { x: number; y: number; z: number };
+            baseZ: number;
+            areaMm2?: number;
+            layerSpan: [number, number];
+            contactVoxels?: number[];
+          }>;
+          minimaIslands: Array<{
+            position: { x: number; y: number; z: number };
+            vertexIndex?: number;
+            seedTriangleId?: number;
+          }>;
+          overhangIslands: OverhangRegion[];
+          stability?: PoseStabilityWire | null;
+        }>('scan_islands_staged', {
+          meshId,
+          layerHeightMm,
+          pxMm,
+          supportBufferMm: supportBufMm,
+          connectivity,
+          k: minimaK,
+          overhangSelfSupportAngleDeg: getSettings().autoSupport?.overhangSelfSupportAngleDeg
+            ?? OVERHANG_SELF_SUPPORT_ANGLE_DEG,
+          overhangPxMm: OVERHANG_FOOTPRINT_PX_MM,
+          hasRaft,
+        })).finally(() => unlisten());
+        if (scanEpochRef.current !== epoch) return 'exit';
+
+        const voxelMapped: DetectedIsland[] = combined.voxelIslands
+          .filter((v) => (v.areaMm2 ?? 0) >= minAreaMm2)
+          .map((v) => ({
+            id: v.id,
+            source: 'voxel',
+            contact: new THREE.Vector3(v.contact.x, v.contact.y, v.contact.z),
+            baseZ: v.baseZ,
+            areaMm2: v.areaMm2,
+            layerSpan: v.layerSpan,
+            contactVoxels: v.contactVoxels && v.contactVoxels.length >= 2
+              ? { xy: new Float32Array(v.contactVoxels), z: null, count: v.contactVoxels.length / 2 }
+              : undefined,
+          }));
+        const minimaMapped: DetectedIsland[] = combined.minimaIslands.map((m, i) => ({
+          id: `m${i}`,
+          source: 'minima',
+          contact: new THREE.Vector3(m.position.x, m.position.y, m.position.z),
+          baseZ: m.position.z,
+          vertexIndex: m.vertexIndex,
+          seedTriangleId: m.seedTriangleId,
+        }));
+        const overhangs = (combined.overhangIslands ?? []).map(overhangRegionToIsland);
+        setVoxelIslands(voxelMapped);
+        setMinimaIslands(minimaMapped);
+        setToppleCoverage(scanNeedsCoverage(combined.stability));
+        setDragTotalMm3(combined.stability?.dragMomentMm3 ?? 0);
+        setOverhangIslands(overhangs);
+        if (cacheKey) {
+          scanCacheRef.current.set(cacheKey, { voxel: voxelMapped, minima: minimaMapped, overhang: overhangs });
+        }
+        setScanning(false);
+        return 'exit';
+      });
+      if (!stagedScan.ok) {
+        const err = stagedScan.error;
+        console.warn('[Islands] staged native scan failed; using client-side detectors', err);
+      } else if (stagedScan.value === 'exit') {
+        return;
+      }
+
+      // Last resort: the client-side detectors. Overhang still goes through
+      // the binary stored-soup command below; only voxel/minima are JS here.
+      const overhangScan = await attemptAsync(async (): Promise<'exit' | undefined> => {
+        const tauri = await loadTauriCore();
+        if (!tauri) throw new Error('the Tauri runtime is not available');
+        const scan = await withNativeSoup(tauri, world.positions, (meshId) => tauri.invoke<OverhangScan>('scan_overhangs_staged', {
+          meshId,
           selfSupportAngleDeg: getSettings().autoSupport?.overhangSelfSupportAngleDeg
             ?? OVERHANG_SELF_SUPPORT_ANGLE_DEG,
           pxMm: OVERHANG_FOOTPRINT_PX_MM,
           label: sourcePath ?? null,
           hasRaft,
-        });
-        if (scanEpochRef.current !== epoch) return;
+        }));
+        if (scanEpochRef.current !== epoch) return 'exit';
         setToppleCoverage(scanNeedsCoverage(scan.stability));
         setDragTotalMm3(scan.stability?.dragMomentMm3 ?? 0);
         mappedOverhangs = scan.regions.map(overhangRegionToIsland);
         setOverhangIslands(mappedOverhangs);
-      } catch (err) {
+      });
+      if (!overhangScan.ok) {
+        const err = overhangScan.error;
         console.warn('[Islands] overhang scan failed (non-fatal)', err);
         setOverhangIslands([]);
+      } else if (overhangScan.value === 'exit') {
+        return;
       }
 
       if (scanEpochRef.current !== epoch) return;
@@ -549,7 +667,7 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
         done: 0,
         total: Math.max(1, Math.ceil((world.bbox.max.z - world.bbox.min.z) / layerHeightMm)),
       });
-      try {
+      await withCleanupAsync(async () => {
         const params: VoxelDetectParams = {
           pxMm,
           supportBufferMm: supportBufMm,
@@ -568,27 +686,28 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
         if (scanEpochRef.current !== epoch) return;
         setVoxelIslands(voxel);
 
-        try {
+        const minimaOutcome = await attemptAsync(async () => {
           const minima = await scanMeshMinima(world.positions, minimaK);
           setMinimaIslands(minima);
           // Cache the scan results for this model + transform
           if (cacheKey) {
             scanCacheRef.current.set(cacheKey, { voxel, minima, overhang: mappedOverhangs });
           }
-        } catch (err) {
-          console.error('[Islands] mesh-minima scan failed', err);
+        });
+        if (!minimaOutcome.ok) {
+          console.error('[Islands] mesh-minima scan failed', minimaOutcome.error);
           setMinimaIslands([]);
           if (cacheKey) {
             scanCacheRef.current.set(cacheKey, { voxel, minima: [], overhang: mappedOverhangs });
           }
         }
-      } finally {
+      }, () => {
         setScanning(false);
-      }
+      });
     } else {
       setScanning(false);
     }
-  }, [geom, transform, sourcePath, prepareWorldGeom, layerHeightMm, pxMm, supportBufMm, connectivity, minAreaMm2, minimaK, hasRaft]);
+  }, [geom, transform, sourcePath, prepareWorldGeom, layerHeightMm, pxMm, supportBufMm, connectivity, minAreaMm2, minimaK, hasRaft, cacheKey]);
 
   // Pass 1: Proposed consolidation & classification
   const proposedConsolidated = useMemo(() => timed('proposedConsolidated', () => {
@@ -931,10 +1050,6 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
   // Per-model scan cache: (sourcePath + transform signature) → { voxel, minima, overhang }.
   const scanCacheRef = useRef<Map<string, { voxel: DetectedIsland[]; minima: DetectedIsland[]; overhang: DetectedIsland[] }>>(new Map());
   const prevSourcePathRef = useRef<string | null | undefined>(undefined);
-  // Bumped on every geom/transform change; an in-flight scan captures the
-  // epoch and discards its results if the model changed while it ran — a
-  // superseded scan must not commit the old model's islands.
-  const scanEpochRef = useRef(0);
 
   // On sourcePath change: restore from cache instead of clearing
   useEffect(() => {
@@ -966,8 +1081,8 @@ export function useIslands({ geom, transform, layerHeightMm, supportTips, plateZ
     clear();
     setScanning(false);
     setScanProgress(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    clear,
     geom,
     transform.position.x,
     transform.position.y,

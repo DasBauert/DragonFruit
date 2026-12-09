@@ -65,7 +65,7 @@ export const DEFAULT_KEYBINDINGS: HotkeyConfig = {
     CAMERA: {
         FOCUS_PICK: {
             key: 'f',
-            description: 'Press to focus hovered point on selected model, else snap to best visible model'
+            description: 'Press to frame the active model'
         },
         TOGGLE_PROJECTION: {
             key: 'o',
@@ -177,6 +177,11 @@ export const DEFAULT_KEYBINDINGS: HotkeyConfig = {
             key: 'd',
             modifier: 'ctrl+shift',
             description: 'Toggle diagnostics modal'
+        },
+        RENDER_PROFILER: {
+            key: 'p',
+            modifier: 'ctrl+shift',
+            description: 'Toggle render profiler overlay'
         },
         FORCE_UPDATE: {
             key: 'u',

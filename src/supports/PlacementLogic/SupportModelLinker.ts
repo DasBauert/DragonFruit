@@ -1,10 +1,12 @@
-import type { Segment, SupportState } from '../types';
-import { getSnapshot, setSnapshot } from '../state';
-import { getSupportTypeDescriptor, MODEL_ID_COLLECTION_KEYS, parseKnotHostId, SUPPORT_TYPES, type SupportCollectionKey } from '../supportTypeRegistry';
+import type { DragonfruitImportFormat, Segment, SupportState } from '../types';
+import { collectCascade, groupByCollection, type EntityRef } from '../supportCascade';
+import { migrateLegacySupportPayload } from '../importMigrations';
+import { IMPORT_PAYLOAD_COLLECTION_ORDER } from '../supportCollections';
+import { collectOwnedRootIds, MODEL_ID_COLLECTION_KEYS, SUPPORT_COLLECTION_KEYS, SUPPORT_TYPES, type SupportCollectionKey } from '../supportTypeRegistry';
 
 /**
   * The relationship between supports and models: query a model's supports, and
-  * remove them when it is deleted. Both walks read MODEL_ID_COLLECTION_KEYS.
+  * remove them when it is deleted. Every walk reads MODEL_ID_COLLECTION_KEYS.
   */
 
 /** Ids of a model's supports, one array per modelId-bearing collection. */
@@ -32,6 +34,91 @@ export function getSupportsForModel(
     }
 
     return result;
+}
+
+/**
+ * Where a removal of `modelIds` starts: every entity that carries one of them.
+ * `collectCascade` takes it from there, which is also what reaches a dependent
+ * of another model hanging off one of them.
+ *
+ * A root is a seed only when nothing owns it. An owned root follows its owner,
+ * whatever model it is stamped with: seeding it would pull it out from under a
+ * trunk that stays.
+ */
+export function modelCascadeSeeds({ collections, modelIds }: {
+    collections: Pick<SupportState, SupportCollectionKey>;
+    modelIds: Iterable<string>;
+}): EntityRef[] {
+    const targets = new Set(modelIds);
+    const ownedRootIds = collectOwnedRootIds(collections);
+    const seeds: EntityRef[] = [];
+    for (const collection of MODEL_ID_COLLECTION_KEYS) {
+        const record = collections[collection] as Record<string, { id: string; modelId?: string }>;
+        for (const entity of Object.values(record)) {
+            if (entity.modelId === undefined || !targets.has(entity.modelId)) continue;
+            if (collection === 'roots' && ownedRootIds.has(entity.id)) continue;
+            seeds.push({ collection, id: entity.id });
+        }
+    }
+    return seeds;
+}
+
+/**
+ * The file's arrays as the id-keyed records a cascade walks. A kickstand is
+ * unwrapped here: the file holds it with its root and host knot inside, a
+ * CLI-written one has them nowhere else, and the wrapper wins as it does in
+ * `loadFromImportFormat`. The records have no prototype because the ids come
+ * from a file, and `__proto__` is not a key on a plain object. A null entry is
+ * skipped: this rule does not repair a file, it only leaves it no worse.
+ */
+function payloadCascadeRecords(payload: DragonfruitImportFormat): Pick<SupportState, SupportCollectionKey> {
+    const records: Record<string, Record<string, unknown>> = {};
+    for (const key of SUPPORT_COLLECTION_KEYS) records[key] = Object.create(null) as Record<string, unknown>;
+
+    for (const key of IMPORT_PAYLOAD_COLLECTION_ORDER) {
+        if (key === 'kickstands') continue;
+        const list = payload[key as keyof DragonfruitImportFormat] as ({ id: string } | null)[] | undefined;
+        for (const entity of list ?? []) {
+            if (entity) records[key][entity.id] = entity;
+        }
+    }
+    for (const build of payload.kickstands ?? []) {
+        if (!build?.kickstand) continue;
+        records.kickstands[build.kickstand.id] = build.kickstand;
+        if (build.root) records.roots[build.root.id] = build.root;
+        if (build.hostKnot) records.knots[build.hostKnot.id] = build.hostKnot;
+    }
+    return records as unknown as Pick<SupportState, SupportCollectionKey>;
+}
+
+/**
+ * `removeSupportEntitiesForModels` for a support payload, for callers with no store.
+ * The payload comes back in the current format, the same object if it already was
+ * and nothing went; `removed` counts every entity that went, primitives included.
+ */
+export function withoutModelSupports({ payload, modelIds }: {
+    payload: DragonfruitImportFormat;
+    modelIds: Iterable<string>;
+}): { payload: DragonfruitImportFormat; removed: number } {
+    const current = migrateLegacySupportPayload(payload);
+    const collections = payloadCascadeRecords(current);
+    const seeds = modelCascadeSeeds({ collections, modelIds });
+    if (seeds.length === 0) return { payload: current, removed: 0 };
+
+    const doomed = collectCascade(collections, seeds);
+    const doomedByCollection = groupByCollection(doomed);
+    const next = { ...current } as unknown as Record<string, ({ id: string } | null)[] | undefined>;
+    for (const [key, ids] of doomedByCollection) {
+        if (key === 'kickstands') continue;
+        next[key] = next[key]?.filter((entity) => !entity || !ids.has(entity.id));
+    }
+
+    const result = next as unknown as DragonfruitImportFormat;
+    const doomedKickstands = doomedByCollection.get('kickstands' as SupportCollectionKey);
+    if (current.kickstands && doomedKickstands) {
+        result.kickstands = current.kickstands.filter((build) => !doomedKickstands.has(build?.kickstand?.id));
+    }
+    return { payload: result, removed: doomed.size };
 }
 
 /**
@@ -73,107 +160,4 @@ export function modelIdOfParentShaft(
     return null;
 }
 
-/** Segment ids owned by the entities being removed, for cascading knot removal. */
-function collectRemovedSegmentIds(
-    state: Pick<SupportState, SupportCollectionKey>,
-    removing: ModelSupportIds,
-): Set<string> {
-    const segmentIds = new Set<string>();
-
-    for (const key of MODEL_ID_COLLECTION_KEYS) {
-        const record = state[key] as Record<string, { segments?: Segment[] }> | undefined;
-        if (!record) continue;
-        for (const id of removing[key]) {
-            for (const segment of record[id]?.segments ?? []) segmentIds.add(segment.id);
-        }
-    }
-
-    // A type with no `segments` hangs its knots off a synthetic shaft id, built
-    // from the prefix it declares.
-    for (const descriptor of SUPPORT_TYPES) {
-        const prefix = descriptor.segmentSelectionPrefix;
-        if (!prefix) continue;
-        for (const id of removing[descriptor.location.key as SupportCollectionKey] ?? []) {
-            segmentIds.add(`${prefix}${id}`);
-        }
-    }
-
-    return segmentIds;
-}
-
-/**
- * Removes every support belonging to `modelId`.
- *
- * @returns entities removed, excluding roots -- they cascade from shaft removals
- * rather than counting as removals themselves.
- */
-export function deleteSupportsForModel(state: SupportState, modelId: string): number {
-    const removing = getSupportsForModel(state, modelId);
-
-    const hasAnything = MODEL_ID_COLLECTION_KEYS.some((key) => removing[key].length > 0);
-    if (!hasAnything) return 0;
-
-    const removingSets = {} as Record<SupportCollectionKey, Set<string>>;
-    for (const key of MODEL_ID_COLLECTION_KEYS) removingSets[key] = new Set(removing[key]);
-
-    const segmentsToRemove = collectRemovedSegmentIds(state, removing);
-
-    // A kickstand owns its root and host knot, so both go with it.
-    const knotsToRemove = new Set<string>();
-    for (const kickstandId of removing.kickstands) {
-        const kickstand = state.kickstands[kickstandId];
-        if (!kickstand) continue;
-        removingSets.roots.add(kickstand.rootId);
-        knotsToRemove.add(kickstand.hostKnotId);
-    }
-
-    for (const [knotId, knot] of Object.entries(state.knots)) {
-        const parentShaftId = knot.parentShaftId;
-        const removeByShaft = segmentsToRemove.has(parentShaftId);
-        // A knot riding a pseudo-shaft goes when its host does. Derived, so a
-        // third pseudo-shaft type is covered without another `||`.
-        const host = parseKnotHostId(parentShaftId);
-        const hostCollection = host
-            ? removingSets[getSupportTypeDescriptor(host.typeId).location.key]
-            : undefined;
-        const removeByHost = !!host && !!hostCollection?.has(host.entityId);
-        if (removeByShaft || removeByHost) {
-            knotsToRemove.add(knotId);
-        }
-    }
-
-    const filterRecord = <T>(record: Record<string, T>, shouldRemove: (id: string) => boolean): Record<string, T> => {
-        const next: Record<string, T> = {};
-        for (const [id, value] of Object.entries(record)) {
-            if (shouldRemove(id)) continue;
-            next[id] = value;
-        }
-        return next;
-    };
-
-    const nextState: SupportState = {
-        ...state,
-        knots: filterRecord(state.knots, (id) => knotsToRemove.has(id)),
-        selectedId: null,
-        selectedCategory: null,
-        hoveredId: null,
-    };
-
-    for (const key of MODEL_ID_COLLECTION_KEYS) {
-        (nextState as unknown as Record<string, unknown>)[key] = filterRecord(
-            state[key] as Record<string, unknown>,
-            (id) => removingSets[key].has(id),
-        );
-    }
-
-    setSnapshot(nextState);
-
-    let removedCount = 0;
-    for (const key of MODEL_ID_COLLECTION_KEYS) {
-        if (key === 'roots') continue;
-        removedCount += removing[key].length;
-    }
-
-    return removedCount;
-}
 

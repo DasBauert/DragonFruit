@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import type { SupportMode } from '@/supports/types';
 import { SupportRenderer } from '@/supports/SupportRenderer';
 import { SupportProxyMeshLayer } from '@/supports/SupportProxyMeshLayer';
+import { perfLayerEnabled } from '@/utils/perfProbe';
 import { RaftProxyMeshLayer } from '@/supports/RaftProxyMeshLayer';
 import RaftRenderer from '@/supports/Rafts/Crenelated/rendering/RaftRenderer';
 import LineRaftRenderer from '@/supports/Rafts/Crenelated/rendering/LineRaftRenderer';
@@ -15,11 +16,25 @@ export type ModelAttachedSupportLayerProps = {
   modelFilterId?: string | null;
   excludeModelId?: string | null;
   excludeModelIds?: string[];
+  /**
+   * Models whose *supports* another layer draws (the Prepare merged meshes),
+   * while their rafts stay here.
+   *
+   * `excludeModelIds` hides the model from both the support proxy and the raft
+   * layers; this one is the supports-only form, so a model can draw its raft in
+   * the world layer and its supports from its own merged mesh at the same time.
+   */
+  supportExcludeModelIds?: readonly string[];
   hideRaftPrimitives?: boolean;
   hideRaftPrimitivesForInactiveModels?: boolean;
   hidePlateContactPrimitives?: boolean;
-  clipLower?: number | null;
-  clipUpper?: number | null;
+  /**
+   * Drop the support primitives, keeping the rafts. The Prepare path that
+   * parents a merged support mesh inside the model group sets this once that
+   * model's merge is ready: the group still carries the model's raft, and the
+   * merged mesh draws the supports where this layer's proxy would have.
+   */
+  hideSupports?: boolean;
   supportColorsByModelId?: Record<string, string>;
   hoverTintColor?: string;
   hoverTintStrength?: number;
@@ -74,11 +89,11 @@ export function ModelAttachedSupportLayer({
   modelFilterId = null,
   excludeModelId = null,
   excludeModelIds = [],
+  supportExcludeModelIds,
   hideRaftPrimitives = false,
   hideRaftPrimitivesForInactiveModels = false,
   hidePlateContactPrimitives = false,
-  clipLower,
-  clipUpper,
+  hideSupports = false,
   supportColorsByModelId,
   hoverTintColor,
   hoverTintStrength,
@@ -115,6 +130,17 @@ export function ModelAttachedSupportLayer({
   // Performance policy: use proxy support/raft rendering everywhere except
   // support workspace, where full editable primitives are required.
   const useUltraLazySupports = mode !== 'support';
+  /**
+   * Support mode shows the supports of the model being worked on, and nothing
+   * else. The world layer used to mount the detailed renderer for every model on
+   * the plate — non-selected models' supports stayed visible and made the first
+   * entry into the tab cold (thousands of per-primitive geometries and
+   * materials). The world layer now draws the active model only; per-model
+   * layers (ghost/preview) keep their own filter.
+   */
+  const supportWorldLayer = mode === 'support' && !modelFilterId;
+  const detailModelId = mode === 'support' ? (supportWorldLayer ? activeModelId : modelFilterId) : null;
+  const useProxy = useUltraLazySupports;
   const proxyPointerSelectionEnabled = mode === 'prepare' && !navigationLodActive && !disableSelectionAndHover && !passive;
   const proxyIncludeDetailedPrimitives = supportProxyIncludeDetailedPrimitives;
   // Both flags answer one question, and a preset switch rewrites the whole
@@ -135,13 +161,21 @@ export function ModelAttachedSupportLayer({
   // raft goes with the shafts: it is the biggest solid thing on screen.
   const hideRaftPrimitivesEffective = hideRaftPrimitives || simpleRender;
 
+  // Supports-only exclusions on top of the layer-wide ones. Falls back to the
+  // given array's identity so a layer without merged consumers keeps its memos.
+  const supportExcludeModelIdList = React.useMemo(() => {
+    if (!supportExcludeModelIds || supportExcludeModelIds.length === 0) return excludeModelIds;
+    return Array.from(new Set([...excludeModelIds, ...supportExcludeModelIds]));
+  }, [excludeModelIds, supportExcludeModelIds]);
+
   return (
     <>
-      {!hideRaftPrimitivesEffective && !interiorView && useUltraLazySupports && (
+      {/* Hidden, not unmounted: crossing the plate with the camera used to
+          rebuild the raft geometry on both sides of the crossing. */}
+      <group visible={!hideRaftPrimitivesEffective && !interiorView}>
+      {useUltraLazySupports && (
         <RaftProxyMeshLayer
           modelFilterId={hideRaftPrimitivesForInactiveModels && activeModelId ? activeModelId : modelFilterId}
-          clipLower={clipLower}
-          clipUpper={clipUpper}
           activeModelId={activeModelId}
           selectedModelIds={selectedModelIds}
           marqueeCandidateModelIds={marqueeCandidateModelIds}
@@ -162,11 +196,9 @@ export function ModelAttachedSupportLayer({
         />
       )}
 
-      {!hideRaftPrimitivesEffective && !interiorView && !useUltraLazySupports && (
+      {!useUltraLazySupports && perfLayerEnabled('rafts') && (
         <>
           <RaftRenderer
-            clipLower={clipLower}
-            clipUpper={clipUpper}
             colorized={raftColorized}
             hoverized={raftHoverized}
             ghostOpacity={ghostOpacity}
@@ -183,8 +215,6 @@ export function ModelAttachedSupportLayer({
             plateClearanceTargets={plateClearanceTargets}
           />
           <LineRaftRenderer
-            clipLower={clipLower}
-            clipUpper={clipUpper}
             colorized={raftColorized}
             hoverized={raftHoverized}
             ghostOpacity={ghostOpacity}
@@ -202,13 +232,12 @@ export function ModelAttachedSupportLayer({
           />
         </>
       )}
+      </group>
 
       <group ref={supportRendererRef ?? undefined}>
-        {useUltraLazySupports ? (
+        {useProxy && !hideSupports && perfLayerEnabled('proxy') ? (
           <SupportProxyMeshLayer
             mode={mode}
-            clipLower={clipLower}
-            clipUpper={clipUpper}
             supportColorsByModelId={supportColorsByModelId}
             activeModelId={activeModelId}
             selectedModelIds={selectedModelIds}
@@ -218,7 +247,7 @@ export function ModelAttachedSupportLayer({
             hoverTintStrength={hoverTintStrength}
             modelFilterId={modelFilterId}
             excludeModelId={excludeModelId}
-            excludeModelIds={excludeModelIds}
+            excludeModelIds={supportExcludeModelIdList}
             modelDropOffsetsById={modelDropOffsetsById}
             ghostOpacity={ghostOpacity}
             showOutOfBoundsOverlay={showOutOfBoundsOverlay}
@@ -234,14 +263,13 @@ export function ModelAttachedSupportLayer({
             cavityGeometryByModelId={cavityGeometryByModelId}
             modelWorldInverseById={modelWorldInverseById}
           />
-        ) : (
+        ) : null}
+        {detailModelId && (
           <SupportRenderer
-            key={`support-renderer-${supportRenderRefreshNonce}`}
+            key={`support-detail-${supportRenderRefreshNonce}-${detailModelId}`}
             mode={mode}
             navigationLodActive={navigationLodActive}
             hidePlateContactPrimitives={hidePlateContactPrimitives}
-            clipLower={clipLower}
-            clipUpper={clipUpper}
             supportColorsByModelId={supportColorsByModelId}
             hoverTintColor={hoverTintColor}
             hoverTintStrength={hoverTintStrength}
@@ -251,7 +279,7 @@ export function ModelAttachedSupportLayer({
             marqueeCandidateModelIds={marqueeCandidateModelIds}
             hoverModelId={hoverModelId}
             modelDropOffsetsById={modelDropOffsetsById}
-            modelFilterId={modelFilterId}
+            modelFilterId={detailModelId}
             excludeModelId={excludeModelId}
             excludeModelIds={excludeModelIds}
             disableSelectionAndHover={disableSelectionAndHover}

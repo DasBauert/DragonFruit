@@ -4,6 +4,7 @@ import { useFrame, useThree } from '@react-three/fiber';
 import { useCameraFocusHotkey } from '@/hotkeys/useCameraFocusHotkey';
 import type { LoadedModel } from '@/features/scene/useSceneCollectionManager';
 import { quaternionFromGlobalEuler } from '@/utils/rotation';
+import { clearCursorPivotAnchor } from './orbitControlsPivot';
 
 /**
  * How far below the middle of the view a plate lands when one is picked, as a fraction of
@@ -48,6 +49,12 @@ type CameraFocusHotkeyControllerProps = {
    * No radius, so this is a pan — the view keeps its angle and its distance.
    */
   plateFocus?: { runId: number; center: THREE.Vector3 };
+  /**
+   * Notifies the scene while a camera transition owns the view. The Prepare
+   * merged-support queue pauses during it: one merge slice is longer than a
+   * frame, and starting one mid-pan makes the pan stutter.
+   */
+  onTransitionActiveChange?: (active: boolean) => void;
 };
 
 type FocusTransition = {
@@ -96,6 +103,7 @@ function computeModelWorldBoundingSphere(model: LoadedModel): THREE.Sphere {
 
 export function CameraFocusHotkeyController({
   plateFocus,
+  onTransitionActiveChange,
   hoverPointRef,
   setOrbitTargetFromPoint,
   models,
@@ -112,6 +120,7 @@ export function CameraFocusHotkeyController({
   const sizeRef = React.useRef(size);
   React.useEffect(() => { sizeRef.current = size; }, [size]);
   const transitionRef = React.useRef<FocusTransition | null>(null);
+  React.useEffect(() => () => onTransitionActiveChange?.(false), [onTransitionActiveChange]);
 
   useFrame(() => {
     const transition = transitionRef.current;
@@ -134,6 +143,7 @@ export function CameraFocusHotkeyController({
       camera.position.copy(transition.endPos);
       controls.target.copy(transition.endTarget);
       controls.update();
+      onTransitionActiveChange?.(false);
 
       // Tell the pivot state where the view ended up: it feeds the controls' `target`
       // prop and the focus hotkey, and a pan that left it pointing at the old plate would
@@ -202,16 +212,30 @@ export function CameraFocusHotkeyController({
     // orthographic camera the frustum is derived from that distance.
     const endPos = endTarget.clone().add(viewDir.clone().multiplyScalar(fitDistance));
 
+    // A scripted framing ends whatever cursor pivot was in force: the animation
+    // drives `target`, and an anchor would re-aim the camera to keep the old pixel
+    // — the view would swing to the cursor instead of the model.
+    clearCursorPivotAnchor(controls);
+
     // Disable damping so no pending velocity is applied during update()
     const prevDamping = controls.enableDamping;
     const prevEnabled = controls.enabled;
     if (typeof prevDamping === 'boolean') controls.enableDamping = false;
     if (typeof prevEnabled === 'boolean') controls.enabled = false;
 
+    // Start from the point the camera is *looking at*, not from `controls.target`:
+    // the two differ whenever a cursor pivot holds the target off the screen's
+    // middle, and starting from the target would snap the aim before the transition
+    // began. Aiming at the look point reproduces the current orientation exactly, so
+    // the view rotates to the new centre instead of jumping.
+    const startLookPoint = camera.position
+      .clone()
+      .addScaledVector(camera.getWorldDirection(new THREE.Vector3()), currentRadius);
+
     transitionRef.current = {
       startPos: camera.position.clone(),
       endPos,
-      startTarget: controls.target.clone(),
+      startTarget: startLookPoint,
       endTarget,
       startTime: null,
       // The caller can stretch the slide: a far pan benefits from a longer, calmer
@@ -220,7 +244,8 @@ export function CameraFocusHotkeyController({
       prevDamping,
       prevEnabled,
     };
-  }, [cameraRef, orbitControlsRef, perspectiveFov, setOrbitTargetFromPoint]);
+    onTransitionActiveChange?.(true);
+  }, [cameraRef, onTransitionActiveChange, orbitControlsRef, perspectiveFov, setOrbitTargetFromPoint]);
 
   // A clicked plate brings the view with it. The run id and the new active plate's centre
   // arrive in the same commit, so the pan reads the plate that was picked.
@@ -267,6 +292,16 @@ export function CameraFocusHotkeyController({
     const visibleById = new Map(visibleModels.map((model) => [model.id, model] as const));
     const hoverPoint = hoverPointRef.current;
 
+    // The active model wins outright: F means "show me the model I am working
+    // on", so it frames that model's centre whatever the pointer happens to be
+    // over. Hover and selection only decide when there is no active model.
+    const activeModel = activeModelId ? visibleById.get(activeModelId) ?? null : null;
+    if (activeModel) {
+      const sphere = computeModelWorldBoundingSphere(activeModel);
+      snapCameraToPoint(sphere.center, sphere.radius);
+      return;
+    }
+
     const hoveredSelectedModel = hoveredModelId
       && (
         hoveredModelId === activeModelId
@@ -294,7 +329,6 @@ export function CameraFocusHotkeyController({
       preferredIds.push(id);
     };
 
-    pushPreferred(activeModelId);
     selectedModelIds.forEach((id) => pushPreferred(id));
     pushPreferred(hoveredModelId);
 
@@ -320,7 +354,7 @@ export function CameraFocusHotkeyController({
 
     const bestSphere = computeModelWorldBoundingSphere(bestModel);
     snapCameraToPoint(bestSphere.center, bestSphere.radius);
-  }, [activeModelId, hoveredModelId, isModelFocusable, models, orbitTarget, selectedModelIds, snapCameraToPoint]);
+  }, [activeModelId, hoverPointRef, hoveredModelId, isModelFocusable, models, orbitTarget, selectedModelIds, snapCameraToPoint]);
 
   useCameraFocusHotkey(runFocus);
 

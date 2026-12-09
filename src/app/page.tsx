@@ -10,7 +10,7 @@ import { detectIsIOS } from '@/hooks/usePlatform';
 import { useUiScale } from '@/hooks/useUiScale';
 import * as THREE from 'three';
 import type { ThreeEvent } from '@react-three/fiber';
-import { AlertTriangle, CheckCircle2, ChevronDown, ClipboardList, Download, Gamepad2, LayoutGrid, Loader2, Lock, Maximize2, Minimize2, Play, Plus, Printer, Pyramid, Redo2, RefreshCw, Trash2, Undo2, Wrench, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, ClipboardList, Download, Gamepad2, LayoutGrid, Loader2, Lock, Maximize2, Minimize2, Palette, Play, Plus, Printer, Redo2, RefreshCw, Trash2, Undo2, Wrench, X } from 'lucide-react';
 import { SceneCanvas } from '@/components/scene/SceneCanvas';
 import { SceneOverlays } from '@/components/organisms/scene/SceneOverlays';
 import { FloatingPanelStack } from '@/components/layout/FloatingPanelStack';
@@ -18,7 +18,7 @@ import { PreparePanelStack } from '@/components/organisms/panels/PreparePanelSta
 import { AnalysisPanelStack } from '@/components/organisms/panels/AnalysisPanelStack';
 import { ExportPanelStack } from '@/components/organisms/panels/ExportPanelStack';
 import { PrintingPanelStack } from '@/components/organisms/panels/PrintingPanelStack';
-import { SharedPanelStack } from '@/components/organisms/panels/SharedPanelStack';
+import { SharedPanelStack, type TransformDebugStats } from '@/components/organisms/panels/SharedPanelStack';
 import { TopBar } from '@/components/layout/TopBar';
 import { NotificationStack } from '@/components/organisms/NotificationStack';
 import { SystemNotificationStack } from '@/components/organisms/SystemNotificationStack';
@@ -27,13 +27,15 @@ import { PrintingPreviewPane } from '@/components/organisms/PrintingPreviewPane'
 import { DiagnosticsModals } from '@/components/organisms/modals/DiagnosticsModals';
 import { PrintingModals } from '@/components/organisms/modals/PrintingModals';
 import { SceneFileModals } from '@/components/organisms/modals/SceneFileModals';
+import { SceneMaterialReassignModal, type SceneMaterialReassignOption } from '@/components/modals/SceneMaterialReassignModal';
 import { ModifierModals } from '@/components/organisms/modals/ModifierModals';
 import { MeshRepairModals } from '@/components/organisms/modals/MeshRepairModals';
 import {
   getThemeMeshHighlightColors,
   subscribeToThemeMeshHighlightColors,
 } from '@/components/settings/themeCustomizations';
-import { useMirrorManager } from '@/features/mirror/useMirrorManager';
+import { useMeshSmoothingGeometryReplacement } from '@/features/mesh-smoothing/useMeshSmoothingGeometryReplacement';
+import { useMirrorManager, type MirrorSession } from '@/features/mirror/useMirrorManager';
 import { useArrangeManager } from '@/features/scene/arrange/useArrangeManager';
 import { useHolePunchManager } from '@/features/hole-punching/useHolePunchManager';
 import { type MeshShaderType } from '@/features/shaders/mesh';
@@ -64,8 +66,8 @@ import {
   type ArrangePrecisionMode,
 } from '@/components/controls/ArrangePanel';
 import { DuplicatePanel, type DuplicateLayoutMode } from '../components/controls/DuplicatePanel';
-import { VisualSettingsPanel } from '@/components/controls/VisualSettingsPanel';
-import { contactEndpointsFor, countSupportCollections, knotHostId, spanKnotHostType, getSupportTypeDescriptor, MODEL_ID_COLLECTION_KEYS, SUPPORT_COLLECTION_KEYS, SUPPORT_TYPES, updateSupportEntity, type SupportCollectionKey, type SupportTypeId } from '@/supports/supportTypeRegistry';
+import { CrossSliderPanel } from '@/components/controls/CrossSliderPanel';
+import { contactEndpointsFor, countSupportCollections, knotHostId, spanKnotHostType, getSupportTypeDescriptor, MODEL_ID_COLLECTION_KEYS, SUPPORT_COLLECTION_KEYS, SUPPORT_TYPES, updateSupportEntity, type SupportCollectionKey } from '@/supports/supportTypeRegistry';
 import { LayerSlider } from '@/components/controls/LayerSlider';
 import { PrintingLayerGpuPreview } from '@/components/controls/PrintingLayerGpuPreview';
 import { SupportSidebar } from '@/supports/Settings/SupportSidebar';
@@ -73,6 +75,7 @@ import { getSettings as getSupportDisplaySettings, subscribeToSettings as subscr
 import { useLeafPlacementState } from '@/supports/SupportTypes/Leaf/leafPlacementState';
 import { ExportPanel } from '@/features/export/components/ExportPanel';
 import { ExportManager } from '@/features/export/logic/ExportManager';
+import { buildSceneSaveContext } from '@/features/export/logic/sceneSaveContext';
 import { resolveEntirePlateExportBaseName } from '@/features/export/logic/exportFileNaming';
 import { SlicingPanel, type SliceIntent } from '@/features/slicing/components/SlicingPanel';
 import { joinSliceOutputPath, sliceFileBaseName } from '@/features/slicing/plateSliceNaming';
@@ -90,7 +93,7 @@ import {
   dispatchDeleteModelAction,
   resolveModelActionTargetIds,
 } from '@/features/scene/modelActionTargets';
-import { buildLiftDropUpdates, getModelLowestWorldZ, preserveModelBottom } from '@/features/scene/selectionLiftDrop';
+import { alignModelToLift, buildLiftDropUpdates, buildLiftModeUpdates, getModelLowestWorldZ, isModelAutoLifted, PLATE_CLEARANCE_MM } from '@/features/scene/selectionLiftDrop';
 import { dropOverlaySupportedFormats, dropOverlayUnsupportedFormats } from '@/features/scene/sceneImportMessages';
 import {
   buildCenterSelectionUpdates,
@@ -119,10 +122,14 @@ import type { MirrorAxis } from '@/features/mirror/types';
 import type { GeometryWithBounds } from '@/hooks/useStlGeometry';
 import { RtspRelayCanvasPlayer } from '@/components/monitoring/RtspRelayCanvasPlayer';
 import { BlockingOverlay, Button, IconButton, Toast, ToastViewport } from '@/components/atoms';
-import { EditorContextMenu, MENU_ITEMS, type EditorMenuAction } from '@/components/ui/EditorContextMenu';
+import { EditorContextMenu, MENU_ITEMS, type EditorMenuAction, type EditorMenuItemDef } from '@/components/ui/EditorContextMenu';
 import { StructuredDialogModal } from '@/components/ui/StructuredDialogModal';
-import { eulerFromGlobalEuler, quaternionFromGlobalEuler } from '@/utils/rotation';
+import { eulerFromGlobalEuler } from '@/utils/rotation';
+import { attemptAsync, raise, recomputeOn, withCleanup, withCleanupAsync } from '@/utils/compilerControlFlow';
+import { clearList, keepIfShallowEqual, replaceList } from '@/utils/stateUpdaters';
 import { DiagnosticsModal } from '@/components/modals/DiagnosticsModal';
+import { RenderProfilerOverlay } from '@/components/debug/RenderProfilerOverlay';
+import { toggleRenderProfilerEnabled } from '@/utils/debug/renderProfiler';
 import { HistoryDebugModal } from '@/components/modals/HistoryDebugModal';
 import { ModelSupportsModal } from '@/components/modals/ModelSupportsModal';
 import { DestructiveTransformModal } from '@/components/modals/DestructiveTransformModal';
@@ -147,6 +154,7 @@ import {
   computePreciseModelWorldBounds,
   isBoundsDisjointFromVolume,
   isBoundsOutsideVolume,
+  modelsWorldMaxZ,
   shouldUsePreciseBoundsForTransform,
 } from '@/utils/modelBounds';
 import { computeProjectedFootprintHull, computeProjectedFootprintSize } from '@/utils/modelFootprint';
@@ -248,13 +256,15 @@ import {
   type ArrangeModel as HighPrecisionArrangeModel,
 } from '@/features/scene/arrange/highPrecisionArrange';
 import { computeHighPrecisionArrangeResultWorker } from '@/features/scene/arrange/highPrecisionArrangeWorkerClient';
-import { plateCascadeOffsetMm } from '@/features/scene/plates/plateCascade';
+import { appendedPlateSlots, modelsOnPlate, plateBuildArea, plateCanBeRemoved, plateCenterFor, plateLocalRect } from '@/features/scene/plates/plateLayout';
+import { scrubPreviewScope } from '@/features/printing/scrubPreviewScope';
 
 // Domain Features
 import { useSceneCollectionManager, getSceneSnapshotRegistryBytes } from '@/features/scene/useSceneCollectionManager';
 import { useSupportHistoryHandlers } from '@/supports/history/useSupportHistoryHandlers';
 import { useNativeSpaceMouseLifecycle } from '@/components/scene/camera/useNativeSpaceMouseLifecycle';
 import { useSlicingManager } from '@/features/slicing/useSlicingManager';
+import { setSceneClipGate } from '@/features/slicing/sceneClipStore';
 import { useTransformManager } from '@/features/transform/useTransformManager';
 import { useIslandManager } from '@/volumeAnalysis/IslandScan/useIslandManager';
 // Islands PoC (Support-tab unified islands panel). Tab-agnostic + modular — see
@@ -289,11 +299,13 @@ import {
   redo,
   subscribeHistory,
   subscribeHistoryDebug,
+  setHistoryDebugDetailsEnabled,
   setHistoryOriginProvider,
   subscribeHistoryOperations,
   undo,
 } from '@/history/historyStore';
-import type { HistoryDebugEvent, HistoryOrigin } from '@/history/types';
+import type { HistoryDebugEvent, HistoryOrigin, HistorySelection } from '@/history/types';
+import { resolveHistorySelection, sameHistorySelection } from '@/features/scene/historySelection';
 import { getSavedCameraProjectionSettings, saveCameraProjectionSettings } from '@/components/settings/cameraProjectionPreferences';
 import {
   getSceneAutosaveSettingsServerSnapshot,
@@ -320,8 +332,11 @@ import {
   getActivePrinterProfile,
   getProfileStoreSnapshot,
   getProfileStoreServerSnapshot,
+  getMaterialProfilesForPrinter,
   selectPrinterNetworkDevice,
+  setActivePrinterProfile,
   subscribeToProfileStore,
+  updatePrinterProfile,
   type PrinterNetworkDevice,
   upsertPrinterNetworkDevice,
 } from '@/features/profiles/profileStore';
@@ -331,10 +346,14 @@ import {
   setPrinterReachabilityMap,
   subscribeToPrinterReachability,
 } from '@/features/network/printerReachabilityStore';
+import { matchSceneMaterialsToTanks, resolveTankMaterialProfiles } from '@/features/profiles/tankMaterials';
 import type { SliceExportArtifact, SliceExportResult } from '@/features/slicing/sliceExportOrchestrator';
 import { sliceProfileFingerprint } from '@/features/printing/slicedPlates';
 import { useSlicedPlatePreviewLoading, useSlicedPlates } from '@/features/printing/useSlicedPlates';
-import { resolveOutputFileExtension } from '@/features/slicing/formats/registry';
+import {
+  outputFormatIsFileExportable,
+  resolveOutputFileExtension,
+} from '@/features/slicing/formats/registry';
 import {
   cleanupStalePrintTempArtifacts,
   deletePrintTempArtifactPath,
@@ -351,6 +370,8 @@ import {
   resolveUvToolsExecutablePath,
 } from '@/components/settings/uvToolsPreferences';
 import { subscribe as subscribeSupportState, findShaftOwnerOfSegment, getSnapshot as getSupportSnapshot, getModelIdForSupportEntityId, getSupportEntity, resolveDeclaredHosts, toggleSegmentCurve, transformSupportsForModel, updateKnot, getSelectedId, getSelectedCategory } from '@/supports/state';
+import { cancelPrepareMergedSupportRebuildSkip, skipNextPrepareMergedSupportRebuild } from '@/supports/prepare/mergedSupportCache';
+import { clonePlainData } from '@/utils/plainDataClone';
 import { bracePlacementStore } from '@/supports/SupportTypes/Brace/bracePlacementState';
 import { splitSupportShaft } from '@/supports/SupportPrimitives/Joint/jointUtils';
 import { resolveSegmentEndpoints, type ShaftEntity } from '@/supports/SupportPrimitives/Knot/segmentEndpoints';
@@ -375,18 +396,15 @@ function applyJointSplitKnotRemaps(remaps: KnotSplitRemap[]) {
 }
 import { getRaftSettings, getRaftSettingsForModel, subscribeToRaftStore } from '@/supports/Rafts/Crenelated/RaftState';
 import { computeFootprint } from '@/supports/Rafts/Crenelated/geometry/computeFootprint';
-import { computeRaftFootprintPolygons, raftBandTopMm } from '@/supports/Rafts/Crenelated/geometry/computeRaftFootprint';
-import { collectModelPlateFootprint } from '@/supports/Rafts/Crenelated/geometry/modelPlateFootprint';
-import { isUntrimmedFootprint } from '@/supports/Rafts/Crenelated/geometry/generateRaftFromFootprint';
-import { polygonSetAreaMm2 } from '@/supports/Rafts/Crenelated/geometry/polygonSet2d';
 import { computeRaftOuterBoundary } from '@/supports/Rafts/Crenelated/geometry/computeRaftOuterBoundary';
 import type { SupportBaseCircle } from '@/supports/Rafts/Crenelated/RaftTypes';
 import { getFinalSocketPosition } from '@/supports/SupportPrimitives/ContactCone/contactConeUtils';
-import { calculateDiskThickness } from '@/supports/SupportPrimitives/ContactDisk/contactDiskUtils';
 import { getBezierPointAtT } from '@/supports/Curves/BezierUtils';
+import { computePlateAndSceneSupportResinMl } from '@/features/printing/supportResinVolume';
+import { sumScaledResinMl, useModelBaseResinMl, type ScaledResinSum } from '@/features/printing/useModelBaseResinMl';
 import { getSupportsForModel, modelIdOfParentShaft } from '@/supports/PlacementLogic/SupportModelLinker';
 import { buildProjectedCrossSectionZRange } from '@/features/slicing/rasterLayerZipExport';
-import { resolveCompositeMaterialLabel } from '@/utils/materialLabel';
+import { resolveCompositeMaterialLabel, resolveMaterialFamilyNameLabel } from '@/utils/materialLabel';
 
 import type { ModelTransform, TransformMode } from '@/hooks/useModelTransform';
 import type { Segment, SupportMode } from '@/supports/types';
@@ -404,32 +422,12 @@ import { MeshRepairReportModal } from '@/components/scene/MeshRepairReportModal'
 import { MeshRepairConfirmModal } from '@/components/scene/MeshRepairConfirmModal';
 import { ManifoldWarningModal } from '@/components/modals/ManifoldWarningModal';
 import { GpuPerformanceWarningModal } from '@/components/modals/GpuPerformanceWarningModal';
-import { TetrahedralRemeshConfirmModal } from '@/components/modals/TetrahedralRemeshConfirmModal';
-import { ShrinkWrapConfirmModal } from '@/components/modals/ShrinkWrapConfirmModal';
-import { SurfacingProgressModal, type SurfacingProgressState } from '@/components/scene/SurfacingProgressModal';
-import { tetSurfaceProgressFraction, translateTetSurfacePhase } from '@/components/scene/tetSurfaceProgressMessages';
-import { solidRemeshProgressFraction, translateSolidRemeshPhase } from '@/components/scene/solidRemeshProgressMessages';
-import type { SolidRemeshOptions, TetWrapOptions } from '@/utils/meshShrinkwrap';
-import { cancelMeshRepair } from '@/utils/meshRepair';
 
 import { IslandScanWorkflowCard } from '@/volumeAnalysis/IslandScan/workflow/IslandScanWorkflowCard';
 import { IslandVolumesHierarchyCard } from '@/volumeAnalysis/IslandVolumes/components/IslandVolumesHierarchyCard';
 import { uploadPrintJobWithProgress, type PluginUploadProgressEvent } from '@/features/plugins/pluginUploadBridge';
 import { pluginNetworkFetch } from '@/utils/pluginNetworkBridge';
-import { clonePlainData } from '@/utils/plainDataClone';
 import { fetchRtspRelayStatus } from '@/utils/rtspRelayBridge';
-import {
-  hollowApplyFromCapturedSource,
-  hollowFromGeometry,
-  hollowPreviewFromCapturedSource,
-  stageHollowPreviewSource,
-  type HollowReport,
-} from '@/utils/meshHollowing';
-import {
-  punchFromCapturedSource,
-  stagePunchSource,
-  type PunchOptions,
-} from '@/utils/meshPunching';
 import type {
   ModelMeshModifiers,
   ModelMeshModifiersHistoryOptions,
@@ -458,6 +456,14 @@ interface ShaftHoverDebugDetail {
 type PendingModifierResetAction = 'hollowing' | 'hole_punch' | 'clear_hollowing';
 
 const EMPTY_SUPPORT_BOUNDS_BY_MODEL_ID = new Map<string, THREE.Box3>();
+
+/**
+ * Support bounds per support snapshot, so entering Arrange does not re-walk the
+ * whole forest every time. The memo below is pure over (support snapshot, raft
+ * settings); a tool switch changes neither, only the gate that asks for the map.
+ * Consumers clone what they read, so sharing the cached boxes is safe.
+ */
+const supportBoundsCache = new WeakMap<object, { raft: object; bounds: Map<string, THREE.Box3> }>();
 
 function countRecordEntries(record: Record<string, unknown>): number {
   let count = 0;
@@ -582,44 +588,6 @@ const HOLE_PUNCH_AUTO_DEPTH_RAY_START_OFFSET_MM = 0.3;
 const HOLE_PUNCH_AUTO_DEPTH_MIN_INSIDE_MM = 1;
 const HOLLOW_PREVIEW_DEBOUNCE_MS = 90;
 
-/**
- * The remesh defaults: the pass measured on a ~600k-triangle model, which lands
- * within a fraction of a percent of the input triangle count while closing the
- * surface. The voxel is the detail floor — anything finer than it does not
- * survive the rebuild.
- */
-/**
- * The tetrahedral remesh defaults.
- *
- * `pQ` reads the model as a piecewise linear complex, so the decomposition is constrained to contain
- * the model's own triangles rather than only its points: on a clean 170k-triangle model that is
- * 323,632 tetrahedra against 596,374, and the surface it returns keeps more of the model. `Q` keeps
- * TetGen quiet. No triangle budget, which keeps every boundary face the decomposition produced.
- *
- * `tolerance_mm` simplifies the input before decomposing it, because point spacing is what the cell
- * size follows. A hundredth of a millimetre is a light pass on a dense export and leaves a coarse
- * one alone.
- */
-/**
- * The shrink-wrap defaults: close every boundary loop, then drop scrap shells. Both are what the
- * reference does, and neither has a knob worth exposing yet — a caller who wants fewer loops closed
- * is asking for a different result rather than the same one cheaper.
- */
-const SOLID_REMESH_DEFAULT_OPTIONS: SolidRemeshOptions = {
-  fill_holes_max_edges: Number.MAX_SAFE_INTEGER,
-  remove_noise_shells: true,
-  // A quarter of a dense model gone: enough that a shrink-wrap visibly lowers the poly count, which
-  // is the point of it, and nowhere near the 0.05 that leaves 190 triangles of 170,790.
-  tolerance: 0.001,
-};
-
-const TET_SURFACE_DEFAULT_OPTIONS: TetWrapOptions = {
-  switches: 'pQ',
-  max_triangles: 0,
-  // Off: the decomposition constrains the model's own facets, and simplifying folds them.
-  tolerance: 0,
-};
-
 function getDefaultHolePunchDepthMm(shellThicknessMm: number): number {
   return Number(
     Math.min(120, Math.max(1, shellThicknessMm + HOLE_PUNCH_DEPTH_OFFSET_FROM_SHELL_MM)).toFixed(1),
@@ -676,7 +644,22 @@ const REMOTE_OFFLINE_LAYER_HEIGHT_CHANGED_EVENT = 'dragonfruit:slicing-remote-of
 const SUPPORT_DRAG_HOLD_FALLBACK_MS = 320;
 const DEFAULT_RELAY_AUTORETRY_LIMIT = 2;
 const DEFAULT_RELAY_AUTORETRY_DELAY_MS = 1200;
-const RESIN_ESTIMATE_BACKGROUND_REFRESH_MS = 12_000;
+/**
+ * A resin figure with supports and raft added. Unknown while a model is still
+ * being measured, and when there is neither a model volume nor any support.
+ */
+function withSupportAndRaftResinMl(models: ScaledResinSum, supportAndRaftMl: number): number | null {
+  if (models.pending) return null;
+  if (models.ml == null && supportAndRaftMl <= 0) return null;
+  return (models.ml ?? 0) + supportAndRaftMl;
+}
+/**
+ * Deferral for the support/raft resin aggregation. It walks every support and
+ * unions the raft footprint, so running it inside the render of the Support
+ * workspace would block every edit; a burst of support writes collapses into
+ * one pass once the forest settles.
+ */
+const SUPPORT_RESIN_ESTIMATE_DEBOUNCE_MS = 250;
 
 function readRemoteOfflineLayerHeightSnapshotMm(): number | null {
   if (typeof window === 'undefined') return null;
@@ -694,6 +677,7 @@ type TransformStoreCommitResult = {
   updated: boolean;
   supportsChanged: boolean;
   kickstandsChanged: boolean;
+  supportLocalFramePreserved: boolean;
 };
 
 type PendingSupportDragSyncTransaction = {
@@ -773,7 +757,74 @@ function formatPlateLockedNotice(
   }), { plateName });
 }
 
+/** Where Home polls one printer's reachability: its plugin, status operation and address. */
+type PrinterReachabilityTarget = {
+  id: string;
+  host: string;
+  port: number;
+  pluginId: string;
+  operation: string;
+  adapter: ReturnType<typeof getProfileMonitoringUiAdapter>;
+};
+
+/** Ask one printer whether it is up. Never rejects: a failed probe reads as unreachable. */
+async function probePrinterReachability(target: PrinterReachabilityTarget): Promise<readonly [string, boolean]> {
+  try {
+    const response = await pluginNetworkFetch({
+      pluginId: target.pluginId,
+      operation: target.operation,
+      ipAddress: target.host,
+      port: target.port,
+    });
+
+    const payload = await readJsonObject(response);
+    if (!response.ok) return [target.id, false] as const;
+
+    const payloadOk = readBooleanField(payload, 'ok');
+    if (payloadOk != null) {
+      return [target.id, payloadOk === true] as const;
+    }
+
+    try {
+      const snapshot = target.adapter.parseStatusPayload(payload, `${target.host}:${target.port}`);
+      if (snapshot && typeof snapshot.connected === 'boolean') {
+        return [target.id, snapshot.connected] as const;
+      }
+    } catch {
+      // Fall back to transport success.
+    }
+
+    return [target.id, true] as const;
+  } catch {
+    return [target.id, false] as const;
+  }
+}
+
+/** The bytes of a slice artifact: its blob when it has one, else the native temp file it was written to. */
+async function readSliceArtifactBytes(artifact: SliceExportArtifact): Promise<Uint8Array | null> {
+  if (artifact.blob) return new Uint8Array(await artifact.blob.arrayBuffer());
+  const nativePath = artifact.nativeTempPath?.trim() || '';
+  return nativePath ? readPrintArtifactBytesFromPath(nativePath) : null;
+}
+
+/** Whether a native save dialog failed because the user dismissed it. */
+function isCancelError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return message.toLowerCase().includes('cancel');
+}
+
+// The lazily loaded modules Home needs. A dynamic `import()` inside the component would
+// take it out of the React Compiler (#941); called through these it stays in.
+const importTauriCore = () => import('@tauri-apps/api/core');
+const importTauriWindow = () => import('@tauri-apps/api/window');
+const importTauriEvent = () => import('@tauri-apps/api/event');
+const importAthenaNetwork = () => import('../../plugins/athena/network');
+
 export default function Home() {
+  // Do not remove. Compiling Home (#1081) made the viewport hitch: single 70–100 ms
+  // frames while orbiting in tauri:dev, where the uncompiled Home had none. Home
+  // compiles again only after it is split and the conditions in #1110 hold.
+  'use no memo';
   const { _, i18n } = useLingui();
   const fmt = useLocaleFormat();
   const { stage, sproutParentingLockHeld } = useLeafPlacementState();
@@ -791,12 +842,25 @@ export default function Home() {
   // Which bed refused, so the notice can name it. A refusal is not always about the
   // one being worked on: a row for another bed, or a drag landing on a locked bed.
   const [plateLockedNoticePlateId, setPlateLockedNoticePlateId] = React.useState<string | null>(null);
-  // What the plate bin is about to do: take the bed you are standing at, or — on
-  // the scene's first plate, which has to stay — only empty it.
+  // What the plate bin is about to do: take the bed you are standing at, or — when
+  // it is the only one left, which has to stay — only empty it.
   const [plateTrashIntent, setPlateTrashIntent] = React.useState<'delete' | 'clear' | null>(null);
   const plateLockedNoticeTimerRef = React.useRef<number | null>(null);
   const notifyPlateLockedRef = React.useRef<(plateId?: string) => void>(() => {});
   const scene = useSceneCollectionManager({ onBlockedByLock: (plateId) => notifyPlateLockedRef.current(plateId) });
+  // Methods read off the manager once: a call written `scene.x()` inside a hook makes the
+  // React Compiler depend on the whole `scene` object, which is new on every render.
+  const {
+    deleteModels,
+    getModelMeshModifiers,
+    isModelPlateLocked: isSceneModelPlateLocked,
+    reassignSceneMaterials,
+    resolveModelPlateId,
+    setActiveModelId,
+    setMode,
+    setModelsAutoLift,
+    setShaderType,
+  } = scene;
 
   /**
    * The build volume of every plate, in world coordinates. Every plate is a valid
@@ -817,9 +881,9 @@ export default function Home() {
    * scene so a model with no membership of its own is placed by where it is.
    */
   const volumeBoundsForModel = React.useCallback((model: (typeof scene.models)[number]): THREE.Box3 | null => {
-    const plateId = scene.resolveModelPlateId(model);
+    const plateId = resolveModelPlateId(model);
     return (plateId ? plateVolumeBounds?.get(plateId) : undefined) ?? null;
-  }, [plateVolumeBounds, scene.resolveModelPlateId]);
+  }, [plateVolumeBounds, resolveModelPlateId]);
 
   /**
    * The models on the plate being worked on. Layer count, print time and resin
@@ -827,11 +891,9 @@ export default function Home() {
    */
   const activePlateModelIds = React.useMemo(
     () => new Set(
-      scene.models
-        .filter((model) => scene.resolveModelPlateId(model) === scene.activePlateId)
-        .map((model) => model.id),
+      modelsOnPlate({ models: scene.models, plateId: scene.activePlateId, frames: scene.plateFrames }).map((model) => model.id),
     ),
-    [scene.activePlateId, scene.models, scene.resolveModelPlateId],
+    [scene.activePlateId, scene.models, scene.plateFrames],
   );
 
   // Warn when an imported mesh fails the manifold_csg validity check — the same
@@ -845,12 +907,14 @@ export default function Home() {
   const [manifoldWarningModelId, setManifoldWarningModelId] = React.useState<string | null>(null);
   // Restarting the timer on every refusal means holding the lock and clicking about
   // keeps one toast on screen rather than stacking them.
-  notifyPlateLockedRef.current = (plateId) => {
-    setPlateLockedNoticePlateId(plateId ?? null);
-    setPlateLockedNoticeVisible(true);
-    if (plateLockedNoticeTimerRef.current !== null) window.clearTimeout(plateLockedNoticeTimerRef.current);
-    plateLockedNoticeTimerRef.current = window.setTimeout(() => setPlateLockedNoticeVisible(false), 2600);
-  };
+  React.useLayoutEffect(() => {
+    notifyPlateLockedRef.current = (plateId) => {
+      setPlateLockedNoticePlateId(plateId ?? null);
+      setPlateLockedNoticeVisible(true);
+      if (plateLockedNoticeTimerRef.current !== null) window.clearTimeout(plateLockedNoticeTimerRef.current);
+      plateLockedNoticeTimerRef.current = window.setTimeout(() => setPlateLockedNoticeVisible(false), 2600);
+    };
+  }, []);
   // The flag hides the toast; this holds the element one transition longer, so the
   // fade-out has something to run on. See `useTrailingMount`.
   const plateLockedNoticeMounted = useTrailingMount(plateLockedNoticeVisible);
@@ -910,19 +974,237 @@ export default function Home() {
     getThemeMeshHighlightColors,
   );
   const activePrinterProfile = React.useMemo(() => getActivePrinterProfile(profileState), [profileState]);
+  /**
+   * Whether the active format's slices are files a user can keep. A format that only ever
+   * ships to a machine has nothing to save, so the file actions, the UVTools handoff and the
+   * post-slice reveal are absent for it rather than disabled — the capability, never the
+   * plugin, decides.
+   */
+  const canExportSliceFile = outputFormatIsFileExportable(activePrinterProfile?.display.outputFormat);
   const activeMaterialProfile = React.useMemo(() => getActiveMaterialProfile(profileState), [profileState]);
+  /**
+   * A scene authored for a Multi-Tank printer cannot print on a single-material
+   * one: its bodies carry tank assignments that a single film has nowhere to put.
+   * Switching printers raises this instead of letting the mismatch reach slicing.
+   */
+  const sceneUsesMultiTankMaterials = React.useMemo(
+    () => scene.models.some((model) => (
+      !!model.materialProfileId || (model.bodyMaterialProfileIds?.some((id) => !!id) ?? false)
+    )),
+    [scene.models],
+  );
+  const previousPrinterRef = React.useRef<{ id: string; materialMode?: string } | null>(null);
+  type MaterialReassignPrompt = {
+    previous: { id: string; name: string; materialMode?: string };
+    previousName: string;
+    newPrinterId: string;
+    newName: string;
+    mode: 'reassign' | 'tankMatch';
+    rows: Array<{ id: string; name: string; color?: string }>;
+    options: SceneMaterialReassignOption[];
+    tankRows?: Array<{ id: string; name: string; color?: string; tankNumber: number }>;
+    tankMaterials?: string[];
+    canAssignTanks?: boolean;
+  };
+  const materialReassignPreviousRef = React.useRef<{ id: string; name: string; materialMode?: string } | null>(null);
+  const [materialReassignPrompt, setMaterialReassignPrompt] = React.useState<MaterialReassignPrompt | null>(null);
+  const [printerSceneConflictPreviousId, setPrinterSceneConflictPreviousId] = React.useState<string | null>(null);
+  // A printer the user chose to keep despite the mismatch; the warning must not
+  // re-raise for the same choice on every render.
+  const [conflictAcknowledgedPrinterId, setConflictAcknowledgedPrinterId] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    const printer = activePrinterProfile;
+    const previous = previousPrinterRef.current;
+    previousPrinterRef.current = printer
+      ? { id: printer.id, materialMode: printer.materialMode }
+      : null;
+    if (!printer) return;
+
+    if (printer.materialMode === 'multiTank') {
+      // The compatible state again — nothing to warn about.
+      setPrinterSceneConflictPreviousId(null);
+      setConflictAcknowledgedPrinterId(null);
+      return;
+    }
+    if (!sceneUsesMultiTankMaterials) {
+      setPrinterSceneConflictPreviousId(null);
+      setConflictAcknowledgedPrinterId(null);
+      return;
+    }
+    if (conflictAcknowledgedPrinterId === printer.id) return;
+
+    // Only *leaving* Multi-Tank raises the warning — by switching printers or by
+    // editing this profile's material mode. Loading a saved scene under a
+    // single-material profile must not flash the dialog before the scene puts its
+    // own printer back.
+    const leftMultiTank = previous !== null && previous.materialMode === 'multiTank';
+    if (leftMultiTank) {
+      setPrinterSceneConflictPreviousId(previous.id);
+    }
+  }, [activePrinterProfile, conflictAcknowledgedPrinterId, sceneUsesMultiTankMaterials]);
+
+  // A different multi-tank printer keeps its own material profiles. Any scene
+  // references that do not resolve on the new printer must be mapped or cleared
+  // before the scene can slice.
+  React.useEffect(() => {
+    const current = activePrinterProfile;
+    const previous = materialReassignPreviousRef.current;
+    materialReassignPreviousRef.current = current
+      ? { id: current.id, name: current.name, materialMode: current.materialMode }
+      : null;
+    if (!current || !previous || previous.id === current.id) return;
+    if (!sceneUsesMultiTankMaterials) return;
+    if (previous.materialMode !== 'multiTank' || current.materialMode !== 'multiTank') return;
+
+    const sceneMaterialIds = new Set<string>();
+    for (const model of scene.models) {
+      if (model.materialProfileId) sceneMaterialIds.add(model.materialProfileId);
+      for (const id of model.bodyMaterialProfileIds ?? []) {
+        if (id) sceneMaterialIds.add(id);
+      }
+    }
+    if (sceneMaterialIds.size === 0) return;
+
+    const newMaterials = getMaterialProfilesForPrinter(current.id, profileState);
+    const resolvedOnNewPrinter = new Set(newMaterials.map((material) => material.id));
+    const unresolved = [...sceneMaterialIds].filter((id) => !resolvedOnNewPrinter.has(id));
+    const assignedTankMaterials = (current.tankMaterials ?? [])
+      .filter((id): id is string => typeof id === 'string' && id.length > 0);
+
+    if (unresolved.length > 0) {
+      const options = assignedTankMaterials
+        .map((id) => newMaterials.find((material) => material.id === id))
+        .filter((material): material is NonNullable<typeof material> => Boolean(material))
+        .map((material) => ({
+          id: material.id,
+          name: resolveCompositeMaterialLabel(material) ?? material.name,
+          ...(material.color ? { color: material.color } : {}),
+        }));
+      const rows = unresolved.map((id) => {
+        const material = profileState.materialProfiles.find((entry) => entry.id === id);
+        return {
+          id,
+          name: resolveCompositeMaterialLabel(material) ?? material?.name ?? 'Unknown material',
+          ...(material?.color ? { color: material.color } : {}),
+        };
+      });
+      setMaterialReassignPrompt({
+        previous,
+        previousName: previous.name,
+        newPrinterId: current.id,
+        newName: current.name,
+        mode: 'reassign',
+        rows,
+        options,
+      });
+      return;
+    }
+
+    const unassignedSceneMaterials = [...sceneMaterialIds]
+      .filter((id) => !assignedTankMaterials.includes(id));
+    if (unassignedSceneMaterials.length === 0) return;
+
+    const tankCount = Math.max(0, current.tankCount ?? current.tankMaterials?.length ?? 0);
+    if (tankCount === 0) return;
+    const targetTanks = Array.from(
+      { length: tankCount },
+      (_, index) => current.tankMaterials?.[index] ?? '',
+    );
+    const previousPrinter = profileState.printerProfiles.find((printer) => printer.id === previous.id);
+    const { tankMaterials, assignments } = matchSceneMaterialsToTanks(
+      unassignedSceneMaterials,
+      previousPrinter?.tankMaterials ?? [],
+      targetTanks,
+    );
+    if (assignments.length === 0) return;
+    const tankRows = assignments.map((assignment) => {
+      const material = newMaterials.find((entry) => entry.id === assignment.materialId)
+        ?? profileState.materialProfiles.find((entry) => entry.id === assignment.materialId);
+      return {
+        id: assignment.materialId,
+        name: resolveCompositeMaterialLabel(material) ?? material?.name ?? 'Unknown material',
+        ...(material?.color ? { color: material.color } : {}),
+        tankNumber: assignment.tankIndex + 1,
+      };
+    });
+    setMaterialReassignPrompt({
+      previous,
+      previousName: previous.name,
+      newPrinterId: current.id,
+      newName: current.name,
+      mode: 'tankMatch',
+      rows: [],
+      options: [],
+      tankRows,
+      tankMaterials,
+      canAssignTanks: assignments.length === unassignedSceneMaterials.length,
+    });
+  }, [activePrinterProfile, profileState, scene.models, sceneUsesMultiTankMaterials]);
+
+  const applyMaterialReassignment = React.useCallback((mapping: Map<string, SceneMaterialReassignOption>) => {
+    const next = new Map<string, { id: string; color?: string }>();
+    mapping.forEach((option, oldId) => next.set(oldId, { id: option.id, ...(option.color ? { color: option.color } : {}) }));
+    reassignSceneMaterials(next);
+    setMaterialReassignPrompt(null);
+  }, [reassignSceneMaterials]);
+
+  const unassignSceneMaterialsForPrinter = React.useCallback(() => {
+    reassignSceneMaterials(new Map(), true);
+    setMaterialReassignPrompt(null);
+  }, [reassignSceneMaterials]);
+
+  const assignSceneMaterialsToMatchingTanks = React.useCallback(() => {
+    const prompt = materialReassignPrompt;
+    if (!prompt?.tankMaterials) return;
+    updatePrinterProfile(prompt.newPrinterId, { tankMaterials: prompt.tankMaterials });
+    setMaterialReassignPrompt(null);
+  }, [materialReassignPrompt]);
+
+  const keepPreviousPrinterForMaterials = React.useCallback(() => {
+    const prompt = materialReassignPrompt;
+    if (!prompt) return;
+    materialReassignPreviousRef.current = prompt.previous;
+    setMaterialReassignPrompt(null);
+    setActivePrinterProfile(prompt.previous.id);
+  }, [materialReassignPrompt]);
+
+  /**
+   * Undo the incompatible choice: go back to the printer that was active, or —
+   * when the same profile's material mode was the change — switch that profile
+   * back to Multi-Tank.
+   */
+  const keepMultiTankPrinter = React.useCallback(() => {
+    const previousId = printerSceneConflictPreviousId;
+    setPrinterSceneConflictPreviousId(null);
+    if (!previousId) return;
+    if (previousId !== activePrinterProfile?.id) {
+      setActivePrinterProfile(previousId);
+      return;
+    }
+    updatePrinterProfile(previousId, { materialMode: 'multiTank' });
+  }, [activePrinterProfile?.id, printerSceneConflictPreviousId]);
   const hasActivePrinterProfile = Boolean(activePrinterProfile);
+  const activePrinterAllowsMultiPlate = activePrinterProfile?.allowMultiPlate !== false;
   const hasPrinterProfiles = React.useMemo(
     () => profileState.printerProfiles.length > 0,
     [profileState.printerProfiles],
   );
 
   // 2. Transform Management (needs geom for bounds)
-  const transformMgr = useTransformManager({ geom: scene.geom });
+  const transformMgr = useTransformManager({ geom: scene.geom, activeModel: scene.activeModel ?? null });
+  // Taken out of the manager's result so writes to `.current` go through the ref
+  // itself; the React Compiler rejects a write through a hook's return value.
+  const { onTransformChange, pendingTransformRef, setIsTransforming, setTransformMode } = transformMgr;
+  // Owned here rather than by useMirrorManager: the transform persistence effect
+  // reads it and is declared long before the mirror manager is called.
+  const mirrorSessionRef = React.useRef<MirrorSession | null>(null);
   const [uniformScaling, setUniformScaling] = React.useState(true);
   // Gizmo frame: world axes, or the active model's own (issue #504).
   const [localTransformSpace, setLocalTransformSpace] = React.useState(false);
   const [selectionRotationMode, setSelectionRotationMode] = React.useState<SelectionRotationMode>('group');
+
+  // Above the hollowing manager, which takes it as an input.
+  const [interiorView, setInteriorView] = React.useState(false);
 
   // --- Hollowing manager: placed early so its state/setters are in scope for
   //     useHolePunchManager below. Late/cross deps supplied via a ref populated
@@ -945,11 +1227,11 @@ export default function Home() {
     setSelectedHolePunchPlacementIds: () => {},
     setHoveredHolePunchPlacementId: () => {},
     setHolePunchHoverPlacement: () => {},
-    interiorView: false,
   });
   const hollowing = useHollowingManager({
     scene,
     transformMgr,
+    interiorView,
     deps: hollowingDepsRef,
   });
   const {
@@ -981,7 +1263,7 @@ export default function Home() {
     hollowPreviewWarmupKeyRef,
     hollowingSourceByModelIdRef,
     cavityGeometryByModelIdRef,
-    cavityGeometryVersion,
+    cavityGeometryByModelId,
     defaultHollowingState,
     isHollowingApplied,
     persistedHollowingSignature,
@@ -1025,6 +1307,8 @@ export default function Home() {
   }, [scene.mode, transformMgr.transformMode]);
   // Ref for the drag-wrapper group around supports/rafts (live gizmo transform)
   const supportDragGroupRef = React.useRef<THREE.Group | null>(null);
+  /** The supports and rafts of the plate the scrub preview is of, moved with its models (#867). */
+  const printingScrubSupportGroupRef = React.useRef<THREE.Group | null>(null);
   const supportDragResetRafRef = React.useRef<number | null>(null);
   const supportDragResetSecondRafRef = React.useRef<number | null>(null);
   const [holdSupportDragDeltaUntilSupportSync, setHoldSupportDragDeltaUntilSupportSync] = React.useState(false);
@@ -1202,6 +1486,7 @@ export default function Home() {
     plateName: scene.plateName,
     printer: scene.voxlPrinterBundle ?? undefined,
     plateOrdering: scene.plateOrdering,
+    plateOriginMode: scene.view3dSettings.originMode,
     enabled: sceneAutosaveEnabled,
     debounceMs: sceneAutosaveSettings.debounceMs,
     cooldownMs: sceneAutosaveSettings.cooldownMs,
@@ -1331,7 +1616,6 @@ export default function Home() {
     sceneImportReport: scene.sceneImportReport,
   });
 
-  const [interiorView, setInteriorView] = React.useState(false);
   const isSupportSpotlightHoldActive = useActionActive('SUPPORTS', 'TEMP_SPOTLIGHT_HOLD');
   const [allowPrepareWithoutPrinter, setAllowPrepareWithoutPrinter] = React.useState(false);
   // First-run onboarding. `mounted` avoids SSR/client mismatches: the wizard is
@@ -1402,18 +1686,6 @@ export default function Home() {
     point: { x: number; y: number; z: number };
   } | null>(null);
   const [manualRepairModelIds, setManualRepairModelIds] = React.useState<string[] | null>(null);
-  // Remesh is a decomposition, so it carries a confirm — it replaces the whole surface — and a
-  // progress dialog, because it takes tens of seconds on a large model.
-  const [tetSurfaceConfirmModelId, setTetSurfaceConfirmModelId] = React.useState<string | null>(null);
-  const [tetSurfaceProgress, setTetSurfaceProgress] = React.useState<SurfacingProgressState | null>(null);
-  const [tetSurfaceToken, setTetSurfaceToken] = React.useState<string | null>(null);
-  const [tetSurfaceCancelling, setTetSurfaceCancelling] = React.useState(false);
-  // Shrink-wrap: a confirm because it reworks the whole surface, and a progress dialog because the
-  // boolean takes seconds on a large model.
-  const [shrinkWrapConfirmModelId, setShrinkWrapConfirmModelId] = React.useState<string | null>(null);
-  const [shrinkWrapProgress, setShrinkWrapProgress] = React.useState<SurfacingProgressState | null>(null);
-  const [shrinkWrapToken, setShrinkWrapToken] = React.useState<string | null>(null);
-  const [shrinkWrapCancelling, setShrinkWrapCancelling] = React.useState(false);
   // `autoStartRepair` marks a repair that must begin on its own — the manifold warning's
   // Repair Now — instead of waiting in the Repair Mesh dialog for a second confirmation.
   const [autoStartRepair, setAutoStartRepair] = React.useState(false);
@@ -1435,7 +1707,7 @@ export default function Home() {
   const slicedPlatesView = useSlicedPlates({
     activePlateId: scene.activePlateId,
     models: scene.models,
-    plateOf: scene.resolveModelPlateId,
+    plateOf: resolveModelPlateId,
     profileFingerprint: activeSliceProfileFingerprint,
   });
   const { slicedPlates, activeSlice, isActiveSliceStale, hasSlicedPlate, layerPreviewUrlAt, layerPreviewCount } = slicedPlatesView;
@@ -1450,7 +1722,6 @@ export default function Home() {
     setIsPrintingLayerScrubbing,
     printingPngLoadedUrl,
     setPrintingPngLoadedUrl,
-    isSceneLayerScrubbing,
     setIsSceneLayerScrubbing,
     isPrintingPreviewSettled,
     setIsPrintingPreviewSettled,
@@ -1522,6 +1793,9 @@ export default function Home() {
   );
   const [exportThumbnailRenderOptions, setExportThumbnailRenderOptions] = React.useState<ExportThumbnailRenderOptions>(resolveInitialExportThumbnailRenderOptions);
   const previousSceneModeRef = React.useRef<typeof scene.mode>(scene.mode);
+  // The same value for render to read: `isTransitioningOutOfPrinting` holds for the
+  // commit that leaves Printing, until the mode effect below catches up.
+  const [previousSceneMode, setPreviousSceneMode] = React.useState<typeof scene.mode>(scene.mode);
   const preservedNonPrintingLayerIndexRef = React.useRef<number | null>(null);
   const lastSliceHistoryEventIdRef = React.useRef<number | null>(null);
   const triggerSliceExportRef = React.useRef<(() => void) | null>(null);
@@ -1535,15 +1809,6 @@ export default function Home() {
   const preSliceTargetPickerResolverRef = React.useRef<((selection: { deviceId: string; materialId?: string } | null) => void) | null>(null);
   const preSlicePrintConfirmResolverRef = React.useRef<((confirmed: boolean) => void) | null>(null);
   const [printingSlicingBenchmark, setPrintingSlicingBenchmark] = React.useState<SliceExportResult['benchmark'] | null>(null);
-  const [printingEstimatedResinMl, setPrintingEstimatedResinMl] = React.useState<number | null>(null);
-  /** The same estimate over every plate, shown beside the per-plate one. */
-  const [printingEstimatedResinTotalMl, setPrintingEstimatedResinTotalMl] = React.useState<number | null>(null);
-  const printingEstimatedResinMlRef = React.useRef<number | null>(null);
-  const [isPrintingEstimatedResinBusy, setIsPrintingEstimatedResinBusy] = React.useState(false);
-  const [resinEstimateRefreshTick, setResinEstimateRefreshTick] = React.useState(0);
-  const printingBaseResinMlCacheRef = React.useRef<Map<string, number | null>>(new Map());
-  const printingInFlightBaseResinMlRef = React.useRef<Map<string, Promise<number | null>>>(new Map());
-  const lastCompletedResinEstimateSignatureRef = React.useRef<string>('');
   const [showUnappliedHolePunchModal, setShowUnappliedHolePunchModal] = React.useState(false);
   const [unappliedModifierPromptPurpose, setUnappliedModifierPromptPurpose] = React.useState<'export' | 'supports'>('export');
   const unappliedHolePunchResolveRef = React.useRef<((action: UnappliedModifierAction) => void) | null>(null);
@@ -1574,7 +1839,8 @@ export default function Home() {
   const [printingUploadDialogOpen, setPrintingUploadDialogOpen] = React.useState(false);
   const [preSlicePrintConfirmOpen, setPreSlicePrintConfirmOpen] = React.useState(false);
 
-  const topbarPrinterOfflineCacheByDeviceIdRef = React.useRef<Record<string, boolean>>({});
+  // Last known offline state per device, for while its reachability is unknown.
+  const [topbarPrinterOfflineCacheByDeviceId, setTopbarPrinterOfflineCacheByDeviceId] = React.useState<Record<string, boolean>>({});
   const printerReachabilityByDeviceId = React.useSyncExternalStore(
     subscribeToPrinterReachability,
     getPrinterReachabilitySnapshot,
@@ -1704,11 +1970,9 @@ export default function Home() {
     if (pluginImportWarningSkipFuture) {
       setSuppressPluginImportWarning(true);
       if (typeof window !== 'undefined') {
+        const storageKey = activePluginImportWarning?.storageKey ?? PLUGIN_IMPORT_WARNING_DISMISSED_STORAGE_KEY;
         try {
-          window.localStorage.setItem(
-            activePluginImportWarning?.storageKey ?? PLUGIN_IMPORT_WARNING_DISMISSED_STORAGE_KEY,
-            '1',
-          );
+          window.localStorage.setItem(storageKey, '1');
         } catch {
           // Ignore persistence failure and still proceed.
         }
@@ -2194,100 +2458,112 @@ export default function Home() {
     };
   }, []);
 
-  const transformDebugStats = React.useMemo(() => {
-    const activeModel = scene.models.find((m) => m.id === scene.activeModelId) ?? null;
-    const storeTransform = activeModel?.transform ?? null;
-    const liveTransform = transformMgr.transform;
+  // Read on the overlay's own tick, inside the effect: most of it comes from refs the
+  // transform pipeline writes, and reading those in render would keep Home out of the
+  // React Compiler.
+  const [transformDebugStats, setTransformDebugStats] = React.useState<TransformDebugStats | null>(null);
+  React.useEffect(() => {
+    if (!isTransformDebugOverlayOpen) return;
+    const readTransformDebugStats = () => {
+      const activeModel = scene.models.find((m) => m.id === scene.activeModelId) ?? null;
+      const storeTransform = activeModel?.transform ?? null;
+      const liveTransform = transformMgr.transform;
 
-    const posDelta = storeTransform
-      ? liveTransform.position.distanceTo(storeTransform.position)
-      : 0;
-    const rotDelta = storeTransform
-      ? Math.max(
-        Math.abs(liveTransform.rotation.x - storeTransform.rotation.x),
-        Math.abs(liveTransform.rotation.y - storeTransform.rotation.y),
-        Math.abs(liveTransform.rotation.z - storeTransform.rotation.z),
-      )
-      : 0;
-    const scaleDelta = storeTransform
-      ? liveTransform.scale.distanceTo(storeTransform.scale)
-      : 0;
+      const posDelta = storeTransform
+        ? liveTransform.position.distanceTo(storeTransform.position)
+        : 0;
+      const rotDelta = storeTransform
+        ? Math.max(
+          Math.abs(liveTransform.rotation.x - storeTransform.rotation.x),
+          Math.abs(liveTransform.rotation.y - storeTransform.rotation.y),
+          Math.abs(liveTransform.rotation.z - storeTransform.rotation.z),
+        )
+        : 0;
+      const scaleDelta = storeTransform
+        ? liveTransform.scale.distanceTo(storeTransform.scale)
+        : 0;
 
-    const dragGroup = supportDragGroupRef.current;
-    let dragGroupPos: THREE.Vector3 | null = null;
-    let dragGroupScale: THREE.Vector3 | null = null;
-    if (dragGroup) {
-      const pos = new THREE.Vector3();
-      const quat = new THREE.Quaternion();
-      const scale = new THREE.Vector3();
-      dragGroup.matrix.decompose(pos, quat, scale);
-      dragGroupPos = pos;
-      dragGroupScale = scale;
-    }
+      const dragGroup = supportDragGroupRef.current;
+      let dragGroupPos: THREE.Vector3 | null = null;
+      let dragGroupScale: THREE.Vector3 | null = null;
+      if (dragGroup) {
+        const pos = new THREE.Vector3();
+        const quat = new THREE.Quaternion();
+        const scale = new THREE.Vector3();
+        dragGroup.matrix.decompose(pos, quat, scale);
+        dragGroupPos = pos;
+        dragGroupScale = scale;
+      }
 
-    const timeline = transformDebugTimelineRef.current;
-    const pendingHistory = pendingTransformHistoryRef.current;
-    const historyDebug = transformHistoryDebugRef.current;
+      const timeline = transformDebugTimelineRef.current;
+      const pendingHistory = pendingTransformHistoryRef.current;
+      const historyDebug = transformHistoryDebugRef.current;
 
-    return {
-      activeModel,
-      storeTransform,
-      liveTransform,
-      posDelta,
-      rotDelta,
-      scaleDelta,
-      dragGroupAutoUpdate: dragGroup?.matrixAutoUpdate ?? null,
-      dragGroupPos,
-      dragGroupScale,
-      timeline: {
-        lastOperation: timeline.lastOperation,
-        dragReleasedAt: timeline.dragReleasedAt,
-        liveCalculatedAt: timeline.liveCalculatedAt,
-        storeUpdateStartedAt: timeline.storeUpdateStartedAt,
-        storeUpdatedAt: timeline.storeUpdatedAt,
-        supportStoreUpdatedAt: timeline.supportStoreUpdatedAt,
-        kickstandStoreUpdatedAt: timeline.kickstandStoreUpdatedAt,
-        activeModelStoreObservedAt: timeline.activeModelStoreObservedAt,
-        nowPerfMs: performance.now(),
-      },
-      historyCommit: {
-        pendingModelId: pendingHistory?.modelId ?? null,
-        pendingDescription: pendingHistory?.description ? _(pendingHistory.description) : null,
-        pendingHasAfter: Boolean(pendingHistory?.after),
-        pendingBeforeRotation: pendingHistory
-          ? {
-              x: pendingHistory.before.rotation.x,
-              y: pendingHistory.before.rotation.y,
-              z: pendingHistory.before.rotation.z,
-            }
-          : null,
-        pendingAfterRotation: pendingHistory?.after
-          ? {
-              x: pendingHistory.after.rotation.x,
-              y: pendingHistory.after.rotation.y,
-              z: pendingHistory.after.rotation.z,
-            }
-          : null,
-        commitRequested: transformHistoryCommitRequestedRef.current,
-        commitNonce: transformHistoryCommitNonceRef.current,
-        pendingResync: pendingHistoryTransformResyncRef.current,
-        suppressNextPersistence: suppressNextTransformPersistenceRef.current,
-        skipToken: skipNextTransformEndCommitRef.current,
-        pendingRotateGizmoModelId: pendingRotateGizmoCommitRef.current?.modelId ?? null,
-        lastResult: historyDebug.lastResult,
-        lastReason: historyDebug.lastReason,
-        lastModelId: historyDebug.lastModelId,
-        lastDescription: historyDebug.lastDescription ? _(historyDebug.lastDescription) : null,
-        lastExpectedNonce: historyDebug.lastExpectedNonce,
-        lastScheduledNonce: historyDebug.lastScheduledNonce,
-        lastUndoCountBefore: historyDebug.lastUndoCountBefore,
-        lastUndoCountAfter: historyDebug.lastUndoCountAfter,
-        lastPushApplied: historyDebug.lastPushApplied,
-        lastAt: historyDebug.lastAt,
-      },
-      supportCounts: countSupportCollections(supportStateSnapshot),
+      setTransformDebugStats({
+        activeModel,
+        storeTransform,
+        liveTransform,
+        posDelta,
+        rotDelta,
+        scaleDelta,
+        dragGroupAutoUpdate: dragGroup?.matrixAutoUpdate ?? null,
+        dragGroupPos,
+        dragGroupScale,
+        timeline: {
+          lastOperation: timeline.lastOperation,
+          dragReleasedAt: timeline.dragReleasedAt,
+          liveCalculatedAt: timeline.liveCalculatedAt,
+          storeUpdateStartedAt: timeline.storeUpdateStartedAt,
+          storeUpdatedAt: timeline.storeUpdatedAt,
+          supportStoreUpdatedAt: timeline.supportStoreUpdatedAt,
+          kickstandStoreUpdatedAt: timeline.kickstandStoreUpdatedAt,
+          activeModelStoreObservedAt: timeline.activeModelStoreObservedAt,
+          nowPerfMs: performance.now(),
+        },
+        historyCommit: {
+          pendingModelId: pendingHistory?.modelId ?? null,
+          pendingDescription: pendingHistory?.description ? _(pendingHistory.description) : null,
+          pendingHasAfter: Boolean(pendingHistory?.after),
+          pendingBeforeRotation: pendingHistory
+            ? {
+                x: pendingHistory.before.rotation.x,
+                y: pendingHistory.before.rotation.y,
+                z: pendingHistory.before.rotation.z,
+              }
+            : null,
+          pendingAfterRotation: pendingHistory?.after
+            ? {
+                x: pendingHistory.after.rotation.x,
+                y: pendingHistory.after.rotation.y,
+                z: pendingHistory.after.rotation.z,
+              }
+            : null,
+          commitRequested: transformHistoryCommitRequestedRef.current,
+          commitNonce: transformHistoryCommitNonceRef.current,
+          pendingResync: pendingHistoryTransformResyncRef.current,
+          suppressNextPersistence: suppressNextTransformPersistenceRef.current,
+          skipToken: skipNextTransformEndCommitRef.current,
+          pendingRotateGizmoModelId: pendingRotateGizmoCommitRef.current?.modelId ?? null,
+          lastResult: historyDebug.lastResult,
+          lastReason: historyDebug.lastReason,
+          lastModelId: historyDebug.lastModelId,
+          lastDescription: historyDebug.lastDescription ? _(historyDebug.lastDescription) : null,
+          lastExpectedNonce: historyDebug.lastExpectedNonce,
+          lastScheduledNonce: historyDebug.lastScheduledNonce,
+          lastUndoCountBefore: historyDebug.lastUndoCountBefore,
+          lastUndoCountAfter: historyDebug.lastUndoCountAfter,
+          lastPushApplied: historyDebug.lastPushApplied,
+          lastAt: historyDebug.lastAt,
+        },
+        supportCounts: countSupportCollections(supportStateSnapshot),
+      });
     };
-  }, [_, scene.activeModelId, scene.models, supportDragGroupRef, supportStateSnapshot, transformDebugTick, transformMgr.transform]);
+    readTransformDebugStats();
+    const intervalId = window.setInterval(readTransformDebugStats, 120);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [_, isTransformDebugOverlayOpen, scene.activeModelId, scene.models, supportStateSnapshot, transformMgr.transform]);
 
   const supportDebugStats = React.useMemo(() => {
     const snapTarget = bracePlacementSnapshot.snapTarget;
@@ -2300,8 +2576,9 @@ export default function Home() {
       && hoveredSegmentId !== snappedSegmentId,
     );
 
+    // The tick polls the renderer's debug global, which no store announces.
     const supportRendererDebug = (typeof window !== 'undefined')
-      ? ((window as any).__supportRendererDebug as {
+      ? (recomputeOn(transformDebugTick, () => (window as any).__supportRendererDebug) as {
         supportInteractionSuppressed?: boolean;
         disableSelectionAndHover?: boolean;
         gizmoInteractionLockActive?: boolean;
@@ -2375,7 +2652,7 @@ export default function Home() {
       hoveredCategoryForVisual: supportRendererDebug?.hoveredCategoryForVisual ?? null,
       hoveredIdForVisual: supportRendererDebug?.hoveredIdForVisual ?? null,
     };
-  }, [bracePlacementSnapshot, supportShaftHoverDebug.point, supportShaftHoverDebug.segmentId, transformDebugTick]);
+  }, [bracePlacementSnapshot, scene.activeModelId, supportShaftHoverDebug.point, supportShaftHoverDebug.segmentId, transformDebugTick]);
 
   // Reads the live stores directly: Home's subscribed snapshot is an empty
   // stub in support mode (trackSupportCollectionsInHome), so counting from it
@@ -2469,9 +2746,11 @@ export default function Home() {
       rotation,
       scale: current.scale.clone(),
     };
-    // A new down-axis means new extents: seat to the plate clearance after
+    // A new down-axis means new extents: reseat to the lift distance after
     // orientation — lift OR drop — so repeated orienting never drifts the model
-    // upward. One history entry covers rotate + lift.
+    // upward. One history entry covers rotate + lift. This is an explicit
+    // placement action, so it uses the tool's distance rather than the model's
+    // own bottom.
     if (activeModel.id === modelId) {
       const lowestWorldZ = getModelLowestWorldZ({ id: modelId, geometry: activeModel.geometry, transform: after });
       after.position.z += transformMgr.liftDistance - lowestWorldZ;
@@ -2530,6 +2809,7 @@ export default function Home() {
   const rightClickGestureRef = React.useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const suppressEditorContextMenuUntilRef = React.useRef(0);
   const cameraResumeTimeoutRef = React.useRef<number | null>(null);
+  const backgroundWorkResumeTimeoutRef = React.useRef<number | null>(null);
   const { getHotkey } = useHotkeyConfig();
   const supportSpotlightHoldHotkey = getHotkey('SUPPORTS', 'TEMP_SPOTLIGHT_HOLD');
 
@@ -2540,7 +2820,10 @@ export default function Home() {
   // collections snapshot is identity-cached, so an edit still invalidates it.
   const supportMenuSelectedId = React.useSyncExternalStore(subscribeSupportState, getSelectedId, getSelectedId);
   const supportMenuSelectedCategory = React.useSyncExternalStore(subscribeSupportState, getSelectedCategory, getSelectedCategory);
-  const supportMenuCollections = React.useSyncExternalStore(
+  // Live in every workspace, including Support — where `supportStateSnapshot`
+  // stays empty so the page does not follow every support edit. The menu and the
+  // resin estimate are the two readers that need the collections there too.
+  const liveSupportCollections = React.useSyncExternalStore(
     subscribeSupportState,
     getHomeSupportCollectionsSnapshot,
     getHomeSupportCollectionsSnapshot,
@@ -2551,9 +2834,9 @@ export default function Home() {
     return {
       selectedId,
       selectedCategory: supportMenuSelectedCategory,
-      isBraceSelected: Boolean(selectedId && supportMenuCollections.braces[selectedId]),
+      isBraceSelected: Boolean(selectedId && liveSupportCollections.braces[selectedId]),
     };
-  }, [supportMenuSelectedId, supportMenuSelectedCategory, supportMenuCollections]);
+  }, [supportMenuSelectedId, supportMenuSelectedCategory, liveSupportCollections]);
 
   const supportsCanToggleCurve = React.useMemo(() => {
     if (scene.mode !== 'support') return false;
@@ -2564,12 +2847,11 @@ export default function Home() {
   // The same lookup the add-joint handler runs, so the menu item is offered
   // exactly when the action would succeed.
   const supportContextMenuSegmentOwner = React.useMemo(() => {
+    // The lookup reads the support store itself. Passing the collections is what
+    // re-runs it after a support edit, the invalidation this memo needs.
     const segmentId = editorContextMenuSupportTarget?.segmentId;
-    return segmentId ? findShaftOwnerOfSegment(segmentId) : null;
-    // The collections are read through a helper, not named here: the lookup is
-    // the invalidation this memo needs, and a support edit is what moves it.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editorContextMenuSupportTarget?.segmentId, supportMenuCollections]);
+    return segmentId ? recomputeOn(liveSupportCollections, () => findShaftOwnerOfSegment(segmentId)) : null;
+  }, [editorContextMenuSupportTarget?.segmentId, liveSupportCollections]);
 
   const supportsCanAddJoint = React.useMemo(() => {
     if (scene.mode !== 'support') return false;
@@ -2593,6 +2875,32 @@ export default function Home() {
   }, []);
 
   const editorContextMenuTitle = scene.mode === 'support' ? _(msg`Supports`) : _(msg`Editor`);
+  /**
+   * Selected 3MF bodies. UI selection rather than scene state: a body is not a
+   * model, and nothing outside the panel, the menu and the renderer reads it.
+   */
+  const [selectedBodies, setSelectedBodies] = React.useState<Array<{ modelId: string; bodyIndex: number }>>([]);
+  const selectedBodyKeys = React.useMemo(
+    () => selectedBodies.map((entry) => `${entry.modelId}#${entry.bodyIndex}`),
+    [selectedBodies],
+  );
+  const liveSelectedBodies = React.useMemo(
+    () => selectedBodies.filter((entry) => scene.models.some((model) => model.id === entry.modelId)),
+    [scene.models, selectedBodies],
+  );
+
+  // A multi-tank machine can print a model in any resin one of its tanks holds; the
+  // menu offers exactly those, in tank order.
+  const multiTankMaterialChoices = React.useMemo(
+    () => resolveTankMaterialProfiles(activePrinterProfile, profileState.materialProfiles),
+    [activePrinterProfile, profileState.materialProfiles],
+  );
+  const editorContextMenuTargetIds = React.useMemo(() => resolveModelActionTargetIds({
+    modelIds: scene.models.map((model) => model.id),
+    selectedModelIds: scene.selectedModelIds,
+    activeModelId: scene.activeModelId,
+  }), [scene.activeModelId, scene.models, scene.selectedModelIds]);
+
   // Only a repair run from this menu offers "Auto-Repair Again" and the report: the import pass
   // repairs every model at load, so the report it leaves behind cannot be the signal.
   const editorContextMenuItems = React.useMemo(() => {
@@ -2601,7 +2909,7 @@ export default function Home() {
     }
     const repaired = !!scene.activeModelId
       && scene.manuallyRepairedModelIds.includes(scene.activeModelId);
-    return MENU_ITEMS.map((item) =>
+    const items: EditorMenuItemDef[] = MENU_ITEMS.map((item) =>
       item.id === 'repair-menu' && 'children' in item
         ? {
             ...item,
@@ -2618,7 +2926,54 @@ export default function Home() {
           }
         : item,
     );
-  }, [scene.mode, scene.activeModelId, scene.manuallyRepairedModelIds, supportContextMenuItems]);
+
+    if (multiTankMaterialChoices.length === 0) return items;
+
+    const targetModels = scene.models.filter((model) => editorContextMenuTargetIds.includes(model.id));
+    const bodyTargets = liveSelectedBodies.filter((entry) => editorContextMenuTargetIds.includes(entry.modelId));
+    const assignedIds = new Set(bodyTargets.length > 0
+      ? bodyTargets.map((entry) => (
+        targetModels.find((model) => model.id === entry.modelId)?.bodyMaterialProfileIds?.[entry.bodyIndex] ?? null
+      ))
+      : targetModels.map((model) => model.materialProfileId ?? null));
+    const currentMaterialId = assignedIds.size === 1 ? [...assignedIds][0] : null;
+    const materialMenu: EditorMenuItemDef = {
+      id: 'material-menu',
+      label: msg`Material`,
+      icon: Palette,
+      startsGroup: true,
+      children: multiTankMaterialChoices.map((material) => ({
+        id: `assign-material:${material.id}` as const,
+        label: resolveMaterialFamilyNameLabel(material) ?? material.name,
+        icon: Palette,
+        checked: targetModels.length > 0 && currentMaterialId === material.id,
+        disabled: editorContextMenuTargetIds.length === 0,
+        iconBare: true,
+        iconNode: material.color ? (
+          <span
+            className="h-3.5 w-3.5 rounded-[4px]"
+            style={{
+              background: material.color,
+              boxShadow: 'inset 0 0 0 1px rgba(0, 0, 0, 0.35), 0 0 0 1px var(--border-subtle)',
+            }}
+          />
+        ) : undefined,
+      })),
+    };
+
+    const geometryIndex = items.findIndex((item) => item.id === 'geometry-menu');
+    if (geometryIndex < 0) return [...items, materialMenu];
+    return [...items.slice(0, geometryIndex + 1), materialMenu, ...items.slice(geometryIndex + 1)];
+  }, [
+    scene.mode,
+    scene.activeModelId,
+    scene.models,
+    scene.manuallyRepairedModelIds,
+    supportContextMenuItems,
+    multiTankMaterialChoices,
+    editorContextMenuTargetIds,
+    liveSelectedBodies,
+  ]);
   const editorContextMenuDisabledActions = React.useMemo(() => {
     if (scene.mode === 'support') {
       return [
@@ -2664,7 +3019,7 @@ export default function Home() {
     setPrintingSelectedLayer(1);
     setPrintingDisplayedLayer(1);
     printingSelectedLayerRef.current = 1;
-  }, [slicedPlates]);
+  }, [slicedPlates, printingSelectedLayerRef, setPrintingDisplayedLayer, setPrintingSelectedLayer]);
 
   const handleSliceRunStartedForPrinting = React.useCallback((context?: { plateId?: string }) => {
     // The bed being sliced, not the one being worked on: a batch slices one bed after another
@@ -2678,12 +3033,18 @@ export default function Home() {
     setPrintingDisplayedLayer(1);
     printingSelectedLayerRef.current = 1;
     setPrintingReadyPlateId(null);
-  }, [scene.activePlateId, slicedPlates]);
+  }, [scene.activePlateId, slicedPlates, printingSelectedLayerRef, setPrintingDisplayedLayer, setPrintingSelectedLayer]);
 
   useSlicedPlatePreviewLoading(slicedPlatesView, {
     activePlateId: scene.activePlateId,
     displayedLayer: printingDisplayedLayer,
     isPrinting: scene.mode === 'printing',
+    // A multi-tank slice's preview is composed from its own per-tank images; the
+    // format decoder's single layer image would be read and thrown away.
+    nativePreviewEnabled: !(
+      activePrinterProfile?.materialMode === 'multiTank'
+      && Boolean(printingArtifact?.nativeTempPath)
+    ),
   });
 
   const hasPrintingWorkspaceData = printingPreviewTotalLayers > 0 && printingArtifact !== null;
@@ -2751,12 +3112,18 @@ export default function Home() {
     if (shouldReturnToPrintingAfterSliceRef.current) {
       shouldReturnToPrintingAfterSliceRef.current = false;
       setShouldAutoSliceOnExportEntry(false);
-      scene.setMode('printing');
+      setMode('printing');
       return;
     }
 
     // Dispatch slice intent action with the fresh artifact
-    const intent = sliceIntentRef.current;
+    const requestedIntent = sliceIntentRef.current;
+    // A remembered 'file' or 'uvtools' intent must not survive a switch to a format that has
+    // no file to write: it degrades to a plain hand-off instead of running a save that has
+    // nothing to save.
+    const intent: SliceIntent = (requestedIntent === 'file' || requestedIntent === 'uvtools') && !canExportSliceFile
+      ? 'preview'
+      : requestedIntent;
     setCompletedSliceIntent(intent);
     setCompletedSaveDestinationPath(null);
     // A batch writes several files into one folder, so the finished dialog names the folder
@@ -2765,11 +3132,11 @@ export default function Home() {
     if (intent === 'upload' || intent === 'print') {
       pendingPostSliceActionRef.current = intent;
       setShouldAutoSliceOnExportEntry(false);
-      scene.setMode('printing');
+      setMode('printing');
     } else if (intent === 'preview') {
       // 'preview': navigate to printing workspace without saving or uploading.
       setShouldAutoSliceOnExportEntry(false);
-      scene.setMode('printing');
+      setMode('printing');
     } else {
       // 'file' or 'uvtools': write to pre-selected destination, then navigate to printing workspace.
       // The run writes to the path the pre-slice step chose, so a batch hands that path back
@@ -2805,7 +3172,7 @@ export default function Home() {
         }
 
         setShouldAutoSliceOnExportEntry(false);
-        scene.setMode('printing');
+        setMode('printing');
         return;
       }
 
@@ -2813,43 +3180,33 @@ export default function Home() {
         let savedPath: string | null = null;
 
         if (destinationPath) {
-          try {
-            const nativePathForWrite = a.nativeTempPath?.trim() || '';
-            const bytes = a.blob
-              ? new Uint8Array(await a.blob.arrayBuffer())
-              : (nativePathForWrite ? await readPrintArtifactBytesFromPath(nativePathForWrite) : null);
-            if (!bytes) throw new Error('No artifact bytes available for write.');
+          const written = await attemptAsync(async () => {
+            const bytes = await readSliceArtifactBytes(a);
+            if (!bytes) raise(new Error('No artifact bytes available for write.'));
             await writeBytesToNativePath(destinationPath, bytes);
+          });
+          if (written.ok) {
             savedPath = destinationPath;
-          } catch (error) {
-            console.warn('[Slicing] Failed writing pre-selected save path, falling back to save dialog.', error);
+          } else {
+            console.warn('[Slicing] Failed writing pre-selected save path, falling back to save dialog.', written.error);
           }
         }
 
         if (!savedPath) {
           const nativePath = a.nativeTempPath?.trim() || '';
           if (nativePath) {
-            try {
-              const resolvedPath = await savePrintArtifactPathWithNativeDialog(nativePath, a.outputName);
-              savedPath = resolvedPath || a.outputName;
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err ?? '');
-              if (msg.toLowerCase().includes('cancel')) return;
-            }
+            const picked = await attemptAsync(() => savePrintArtifactPathWithNativeDialog(nativePath, a.outputName));
+            if (picked.ok) savedPath = picked.value || a.outputName;
+            else if (isCancelError(picked.error)) return;
           }
           if (!savedPath) {
-            try {
-              const nativePath2 = a.nativeTempPath?.trim() || '';
-              const bytes = a.blob
-                ? new Uint8Array(await a.blob.arrayBuffer())
-                : (nativePath2 ? await readPrintArtifactBytesFromPath(nativePath2) : null);
-              if (!bytes) throw new Error('No artifact bytes');
-              const resolvedPath = await savePrintArtifactWithNativeDialog(bytes, a.outputName);
-              savedPath = resolvedPath || a.outputName;
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err ?? '');
-              if (msg.toLowerCase().includes('cancel')) return;
-            }
+            const picked = await attemptAsync(async () => {
+              const bytes = await readSliceArtifactBytes(a);
+              if (!bytes) raise(new Error('No artifact bytes'));
+              return savePrintArtifactWithNativeDialog(bytes, a.outputName);
+            });
+            if (picked.ok) savedPath = picked.value || a.outputName;
+            else if (isCancelError(picked.error)) return;
           }
           if (!savedPath && a.blob) {
             const url = URL.createObjectURL(a.blob);
@@ -2882,11 +3239,11 @@ export default function Home() {
           }
         }
         setShouldAutoSliceOnExportEntry(false);
-        scene.setMode('printing');
+        setMode('printing');
       };
       void saveAndNavigate(artifact);
     }
-  }, [recordPrintingSlice, scene]);
+  }, [canExportSliceFile, recordPrintingSlice, scene, printingPreviewDragRef, printingPreviewSettleTimeoutRef, printingPreviewSettledRef, queuePrintingPreviewPan, setIsPrintingPreviewPanning, setIsPrintingPreviewSettled, setIsPrintingSettledCanvasReady, setMode, setPrintingPreviewZoom]);
 
   const handleSlicingBenchmarkComplete = React.useCallback((benchmark: SliceExportResult['benchmark']) => {
     setPrintingSlicingBenchmark(benchmark);
@@ -2912,30 +3269,28 @@ export default function Home() {
   }, [completedSaveDestinationPath, completedSaveDirectory, completedSliceIntent, printingSlicingBenchmark?.totalElapsedMs]);
 
   /**
-   * What the fast scrub preview draws: the models of the bed being worked on, moved to the
-   * origin the way the slice itself is taken.
-   *
-   * The preview is a top-down look at one bed's build volume, drawn around the origin. Handed
-   * the scene as it stands, it shows the bed that sits at the origin — plate 1 — whatever bed
-   * the preview is really of, which is why scrubbing showed the wrong model on plate 2.
+   * What the fast scrub preview draws: the bed being worked on, which is the one the
+   * workspace shows the slice of, moved to the origin the way the slice itself is taken —
+   * its models, and through `printingScrubSupportGroupRef` its supports and rafts.
    */
-  const printingScrubPreviewModels = React.useMemo(() => {
-    const activeFrame = scene.plateFrames.find((frame) => frame.id === scene.activePlateId);
-    const modelsOnPlate = scene.models.filter(
-      (model) => scene.resolveModelPlateId(model) === scene.activePlateId,
-    );
-    if (!activeFrame || (activeFrame.dxMm === 0 && activeFrame.dyMm === 0)) return modelsOnPlate;
-
-    return modelsOnPlate.map((model) => ({
-      ...model,
-      transform: {
-        ...model.transform,
-        position: model.transform.position.clone().add(
-          new THREE.Vector3(-activeFrame.dxMm, -activeFrame.dyMm, 0),
-        ),
-      },
-    }));
-  }, [scene.activePlateId, scene.models, scene.plateFrames, scene.resolveModelPlateId]);
+  const printingScrubScope = React.useMemo(
+    () => scrubPreviewScope({ models: scene.models, frames: scene.plateFrames, plateId: scene.activePlateId }),
+    [scene.activePlateId, scene.models, scene.plateFrames],
+  );
+  /**
+   * The scrub preview gathers the plate's support meshes once and cuts those. It gathers
+   * them again on a support edit, on another plate, and when a drag of the slider starts
+   * or ends, which by then sees whatever the canvas has drawn since.
+   */
+  const printingScrubSupportVersion = `${supportRenderRefreshNonce}|${scene.activePlateId}|${isPrintingLayerScrubbing ? 'scrub' : 'still'}`;
+  /** The canvas draws the plate's supports for the scrub preview only in the printing workspace. */
+  const printingPlateSupports = React.useMemo(() => (scene.mode === 'printing'
+    ? {
+        groupRef: printingScrubSupportGroupRef,
+        excludeModelIds: printingScrubScope.supportExcludeModelIds,
+        offsetMm: printingScrubScope.offsetMm,
+      }
+    : null), [printingScrubScope, scene.mode]);
 
   /**
    * The scene shot a plate's file carries, framed on that plate.
@@ -2961,130 +3316,22 @@ export default function Home() {
     return fmt.quantity(bytes / (1024 * 1024), 2, 'MB');
   }, [printingArtifact, fmt]);
 
-  const yieldResinEstimateToMainThread = React.useCallback(async () => {
-    await new Promise<void>((resolve) => {
-      if (typeof window !== 'undefined' && typeof (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback === 'function') {
-        (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback?.(() => resolve(), { timeout: 16 });
-        return;
-      }
-      setTimeout(resolve, 0);
-    });
-  }, []);
-
-  const computeBaseResinMlChunked = React.useCallback(async (
-    position: { getX: (i: number) => number; getY: (i: number) => number; getZ: (i: number) => number; count: number },
-    index: { getX: (i: number) => number; count: number } | null,
-  ): Promise<number | null> => {
-    let signedVolume = 0;
-
-    const vax = { x: 0, y: 0, z: 0 };
-    const vbx = { x: 0, y: 0, z: 0 };
-    const vcx = { x: 0, y: 0, z: 0 };
-
-    const readVertex = (i: number, out: { x: number; y: number; z: number }) => {
-      out.x = position.getX(i);
-      out.y = position.getY(i);
-      out.z = position.getZ(i);
-    };
-
-    const addTriangle = (ia: number, ib: number, ic: number) => {
-      readVertex(ia, vax);
-      readVertex(ib, vbx);
-      readVertex(ic, vcx);
-
-      signedVolume += (
-        vax.x * (vbx.y * vcx.z - vbx.z * vcx.y)
-        - vax.y * (vbx.x * vcx.z - vbx.z * vcx.x)
-        + vax.z * (vbx.x * vcx.y - vbx.y * vcx.x)
-      ) / 6;
-    };
-
-    const yieldEveryTriangles = 4096;
-    let processedTriangles = 0;
-
-    if (index) {
-      for (let i = 0; i < index.count; i += 3) {
-        addTriangle(index.getX(i), index.getX(i + 1), index.getX(i + 2));
-        processedTriangles += 1;
-        if (processedTriangles % yieldEveryTriangles === 0) {
-          await yieldResinEstimateToMainThread();
-        }
-      }
-    } else {
-      for (let i = 0; i < position.count; i += 3) {
-        addTriangle(i, i + 1, i + 2);
-        processedTriangles += 1;
-        if (processedTriangles % yieldEveryTriangles === 0) {
-          await yieldResinEstimateToMainThread();
-        }
-      }
-    }
-
-    const baseVolumeMm3 = Math.abs(signedVolume);
-    return Number.isFinite(baseVolumeMm3) ? (baseVolumeMm3 / 1000) : null;
-  }, [yieldResinEstimateToMainThread]);
-
-  const getOrComputeBaseResinMl = React.useCallback(async (model: (typeof scene.models)[number]): Promise<number | null> => {
-    const geometry = model.geometry.geometry;
-    const positionAttr = geometry.getAttribute('position');
-    if (!positionAttr) return null;
-
-    const sourceKey = String(geometry.userData?.resinVolumeSourceKey ?? geometry.uuid);
-    geometry.userData = {
-      ...geometry.userData,
-      resinVolumeSourceKey: sourceKey,
-    };
-
-    const position = positionAttr as {
-      getX: (i: number) => number;
-      getY: (i: number) => number;
-      getZ: (i: number) => number;
-      count: number;
-      version?: number;
-      data?: { version?: number };
-    };
-    const index = geometry.getIndex() as ({ getX: (i: number) => number; count: number; version?: number } | null);
-
-    const positionVersion = position.version ?? position.data?.version ?? 0;
-    const indexVersion = index?.version ?? 0;
-    const cacheKey = `${sourceKey}:${positionVersion}:${indexVersion}`;
-
-    const cached = printingBaseResinMlCacheRef.current.get(cacheKey);
-    if (cached !== undefined) return cached;
-
-    const inFlight = printingInFlightBaseResinMlRef.current.get(cacheKey);
-    if (inFlight) return inFlight;
-
-    const promise = computeBaseResinMlChunked(position, index)
-      .then((result) => {
-        printingBaseResinMlCacheRef.current.set(cacheKey, result);
-        printingInFlightBaseResinMlRef.current.delete(cacheKey);
-        return result;
-      })
-      .catch(() => {
-        printingInFlightBaseResinMlRef.current.delete(cacheKey);
-        return null;
-      });
-
-    printingInFlightBaseResinMlRef.current.set(cacheKey, promise);
-    return promise;
-  }, [computeBaseResinMlChunked]);
-
-  // Support/raft aggregation is comparatively heavy, so keep it scoped to
-  // pre-artifact printing only. Base model volume estimation runs in the
-  // background across active editing modes (for warm, up-to-date estimates).
-  const shouldCalculateSupportAndRaftVolumes = scene.mode === 'printing' && !printingArtifact;
+  // Support/raft aggregation runs in every workspace: the stats card reads the
+  // estimate in Prepare and Support too, and gating it to Export counted the
+  // models alone there, so the figure read low (#907). Base model volume
+  // estimation runs in the background across active editing modes.
   const resinBuildVolumeBounds = React.useMemo(() => {
     if (!scene.view3dSettings.enabled) return null;
 
-    const width = scene.view3dSettings.widthMm;
-    const depth = scene.view3dSettings.depthMm;
-    const minX = scene.view3dSettings.originMode === 'front_left' ? 0 : -width * 0.5;
-    const minY = scene.view3dSettings.originMode === 'front_left' ? 0 : -depth * 0.5;
+    const { minX, minY, maxX, maxY } = plateLocalRect({
+      widthMm: scene.view3dSettings.widthMm,
+      depthMm: scene.view3dSettings.depthMm,
+      originMode: scene.view3dSettings.originMode,
+    });
 
     return new THREE.Box3(
       new THREE.Vector3(minX, minY, 0),
-      new THREE.Vector3(minX + width, minY + depth, scene.view3dSettings.maxZMm),
+      new THREE.Vector3(maxX, maxY, scene.view3dSettings.maxZMm),
     );
   }, [
     scene.view3dSettings.depthMm,
@@ -3170,404 +3417,65 @@ export default function Home() {
   const sceneResinModels = React.useMemo(() => {
     return scene.models.filter((model) => model.visible && resinInBoundsModelIdSet.has(model.id));
   }, [resinInBoundsModelIdSet, scene.models]);
-  const shouldEstimateResinInBackground = visibleResinModels.length > 0
-    && (scene.mode !== 'printing' || !printingArtifact);
 
-  const resinEstimateComputationSignature = React.useMemo(() => {
-    if (visibleResinModels.length === 0) return '';
-    // Stable signature — only changes when geometry or scale actually changes,
-    // NOT when selection changes. Prevents the resin estimate useEffect from
-    // firing extra state updates on every model click.
-    const parts = visibleResinModels.map((model) => {
-      const geometry = model.geometry.geometry;
-      const positionAttr = geometry.getAttribute('position') as ({ version?: number; data?: { version?: number } } | null);
-      const indexAttr = geometry.getIndex() as ({ version?: number } | null);
+  /** Visible models on the active plate: the raft is trimmed where they stand. */
+  const activePlateVisibleModels = React.useMemo(
+    () => scene.models.filter((model) => model.visible && activePlateModelIds.has(model.id)),
+    [activePlateModelIds, scene.models],
+  );
 
-      const sourceKey = String(geometry.userData?.resinVolumeSourceKey ?? geometry.uuid);
-      const positionVersion = positionAttr?.version ?? positionAttr?.data?.version ?? 0;
-      const indexVersion = indexAttr?.version ?? 0;
-
-      const sx = Math.abs(model.transform.scale.x || 1).toFixed(6);
-      const sy = Math.abs(model.transform.scale.y || 1).toFixed(6);
-      const sz = Math.abs(model.transform.scale.z || 1).toFixed(6);
-
-      return `${model.id}:${sourceKey}:${positionVersion}:${indexVersion}:${sx}:${sy}:${sz}`;
-    });
-
-    parts.sort((a, b) => a.localeCompare(b));
-    return parts.join('|');
-  }, [visibleResinModels]);
-
-  const supportAndRaftResinMl = React.useMemo(() => {
-    if (!shouldCalculateSupportAndRaftVolumes) return 0;
-
-    // Expensive calculation ONLY runs in pre-artifact printing mode.
-    const visibleModelIds = resinInBoundsModelIdSet;
-    if (visibleModelIds.size === 0) return 0;
-
-    const mm3ToMl = (mm3: number) => Math.max(0, mm3) / 1000;
-    const circleArea = (radiusMm: number) => Math.PI * radiusMm * radiusMm;
-    const sphereVolumeMm3 = (radiusMm: number) => (4 / 3) * Math.PI * radiusMm * radiusMm * radiusMm;
-    const cylinderVolumeMm3 = (radiusMm: number, heightMm: number) => circleArea(radiusMm) * Math.max(0, heightMm);
-    const frustumVolumeMm3 = (r1: number, r2: number, heightMm: number) => {
-      const h = Math.max(0, heightMm);
-      return (Math.PI * h / 3) * ((r1 * r1) + (r1 * r2) + (r2 * r2));
-    };
-    const distanceMm = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) => {
-      const dx = a.x - b.x;
-      const dy = a.y - b.y;
-      const dz = a.z - b.z;
-      return Math.sqrt((dx * dx) + (dy * dy) + (dz * dz));
-    };
-    const sampleBezierLengthMm = (
-      p0: { x: number; y: number; z: number },
-      p1: { x: number; y: number; z: number },
-      p2: { x: number; y: number; z: number },
-      p3: { x: number; y: number; z: number },
-      samples: number,
-    ) => {
-      let length = 0;
-      let prev = p0;
-      const steps = Math.max(4, samples);
-      for (let i = 1; i <= steps; i += 1) {
-        const t = i / steps;
-        const next = getBezierPointAtT(p0, p1, p2, p3, t);
-        length += distanceMm(prev, next);
-        prev = next;
-      }
-      return length;
-    };
-
-    const contactConeVolumeMl = (cone: {
-      profile: {
-        contactDiameterMm: number;
-        bodyDiameterMm: number;
-        lengthMm: number;
-        type?: 'disk' | 'sphere';
-      };
-      normal: { x: number; y: number; z: number };
-      surfaceNormal?: { x: number; y: number; z: number };
-      diskLengthOverride?: number;
-    }) => {
-      const contactRadius = Math.max(0.001, cone.profile.contactDiameterMm / 2);
-      const bodyRadius = Math.max(0.001, cone.profile.bodyDiameterMm / 2);
-      const coneLen = Math.max(0, cone.profile.lengthMm);
-      const coneMm3 = frustumVolumeMm3(contactRadius, bodyRadius, coneLen);
-
-      let diskMm3 = 0;
-      if (cone.profile.type === 'disk') {
-        const surfaceNormal = cone.surfaceNormal ?? cone.normal;
-        const diskProfile = {
-          type: 'disk' as const,
-          diskThicknessMm: Math.max(0.01, Number((cone.profile as { diskThicknessMm?: number }).diskThicknessMm ?? 0.1)),
-          maxStandoffMm: Math.max(0.01, Number((cone.profile as { maxStandoffMm?: number }).maxStandoffMm ?? 0.35)),
-          standoffAngleThreshold: Number((cone.profile as { standoffAngleThreshold?: number }).standoffAngleThreshold ?? (Math.PI / 4)),
-        };
-        const diskThickness = cone.diskLengthOverride ?? calculateDiskThickness(surfaceNormal, cone.normal, diskProfile);
-        diskMm3 = cylinderVolumeMm3(contactRadius, Math.max(0, diskThickness));
-      }
-
-      return mm3ToMl(coneMm3 + diskMm3);
-    };
-
-    const contactDiskVolumeMl = (disk: {
-      contactDiameterMm: number;
-      profile: {
-        type?: 'disk';
-        standoffAngleThreshold?: number;
-        diskThicknessMm?: number;
-        maxStandoffMm?: number;
-      };
-      surfaceNormal: { x: number; y: number; z: number };
-      coneAxis: { x: number; y: number; z: number };
-      diskLengthOverride?: number;
-    }) => {
-      const radius = Math.max(0.001, disk.contactDiameterMm / 2);
-      const diskProfile = {
-        type: 'disk' as const,
-        diskThicknessMm: Math.max(0.01, Number(disk.profile.diskThicknessMm ?? 0.1)),
-        maxStandoffMm: Math.max(0.01, Number(disk.profile.maxStandoffMm ?? 0.35)),
-        standoffAngleThreshold: Number(disk.profile.standoffAngleThreshold ?? (Math.PI / 4)),
-      };
-      const thickness = disk.diskLengthOverride ?? calculateDiskThickness(disk.surfaceNormal, disk.coneAxis, diskProfile);
-      return mm3ToMl(cylinderVolumeMm3(radius, Math.max(0, thickness)));
-    };
-
-    const segmentVolumeMl = (
-      segment: {
-        diameter: number;
-        type?: 'straight' | 'bezier';
-        controlPoint1?: { x: number; y: number; z: number };
-        controlPoint2?: { x: number; y: number; z: number };
-        resolution?: number;
-      },
-      start: { x: number; y: number; z: number },
-      end: { x: number; y: number; z: number },
-    ) => {
-      const radius = Math.max(0.001, segment.diameter / 2);
-      const length = segment.type === 'bezier' && segment.controlPoint1 && segment.controlPoint2
-        ? sampleBezierLengthMm(start, segment.controlPoint1, segment.controlPoint2, end, segment.resolution ?? 16)
-        : distanceMm(start, end);
-      return mm3ToMl(cylinderVolumeMm3(radius, length));
-    };
-
-    const polygonAreaMm2 = (profile: THREE.Vector2[]) => {
-      if (profile.length < 3) return 0;
-      let sum = 0;
-      for (let i = 0; i < profile.length; i += 1) {
-        const a = profile[i];
-        const b = profile[(i + 1) % profile.length];
-        sum += (a.x * b.y) - (b.x * a.y);
-      }
-      return Math.abs(sum) * 0.5;
-    };
-    const polygonPerimeterMm = (profile: THREE.Vector2[]) => {
-      if (profile.length < 2) return 0;
-      let sum = 0;
-      for (let i = 0; i < profile.length; i += 1) {
-        const a = profile[i];
-        const b = profile[(i + 1) % profile.length];
-        sum += a.distanceTo(b);
-      }
-      return sum;
-    };
-
-    const topDiameterByRootId = new Map<string, number>();
-    for (const trunk of Object.values(supportStateSnapshot.trunks)) {
-      const firstDiameter = trunk.baseDiameterMm ?? trunk.segments[0]?.diameter;
-      if (firstDiameter && firstDiameter > 0) {
-        topDiameterByRootId.set(trunk.rootId, firstDiameter);
-      }
-    }
-    for (const kickstand of Object.values(supportStateSnapshot.kickstands)) {
-      const firstDiameter = kickstand.profile.terminalStartDiameterMm
-        || kickstand.segments[0]?.diameter
-        || kickstand.profile.bodyDiameterMm;
-      if (firstDiameter && firstDiameter > 0) {
-        topDiameterByRootId.set(kickstand.rootId, firstDiameter);
-      }
-    }
-
-    let supportMl = 0;
-
-    const addRootVolume = (root: { id: string; modelId: string; diameter: number; diskHeight: number; coneHeight: number }) => {
-      if (!visibleModelIds.has(root.modelId)) return;
-
-      const rootRadius = Math.max(0.001, root.diameter / 2);
-      const topDiameter = topDiameterByRootId.get(root.id) ?? Math.max(0.1, root.diameter * 0.35);
-      const topRadius = Math.max(0.001, topDiameter / 2);
-
-      const effectiveDiskHeight = Math.max(0, root.diskHeight);
-      const coneHeight = Math.max(0, root.coneHeight);
-
-      const diskMm3 = cylinderVolumeMm3(rootRadius, effectiveDiskHeight);
-      const coneMm3 = frustumVolumeMm3(rootRadius, topRadius, coneHeight);
-      const capSphereMm3 = coneHeight > 0 ? sphereVolumeMm3(topRadius) : 0;
-      supportMl += mm3ToMl(diskMm3 + coneMm3 + capSphereMm3);
-    };
-
-    // One pass: kickstand roots are a view of state.roots, so walking both
-    // counted every kickstand root twice.
-    for (const root of Object.values(supportStateSnapshot.roots)) {
-      addRootVolume(root);
-    }
-
-    // Every type with segments or contacts, by its declared segments and
-    // contacts. A brace has neither (its shaft is a curve between two knots),
-    // so the guard below skips it and it is summed on its own below.
-    for (const descriptor of SUPPORT_TYPES) {
-      if (!descriptor.hasSegments && descriptor.contactFields.length === 0) continue;
-
-      const collection = supportStateSnapshot[descriptor.location.key as SupportCollectionKey] as unknown as Record<string, {
-        id: string; typeId?: SupportTypeId; modelId: string; segments?: Segment[]; rootId?: string; parentKnotId?: string; hostKnotId?: string;
-      }>;
-
-      for (const entity of Object.values(collection ?? {})) {
-        if (!visibleModelIds.has(entity.modelId)) continue;
-
-        const hosts = {
-          root: descriptor.ownsRoot ? supportStateSnapshot.roots[entity.rootId ?? ''] : undefined,
-          hostKnot: supportStateSnapshot.knots[entity.parentKnotId ?? entity.hostKnotId ?? ''],
-        };
-
-        const segments = entity.segments ?? [];
-        for (let i = 0; i < segments.length; i += 1) {
-          const endpoints = resolveSegmentEndpoints(entity as ShaftEntity, segments[i], i, hosts);
-          if (!endpoints) continue;
-          supportMl += segmentVolumeMl(segments[i], endpoints.start, endpoints.end);
-        }
-
-        for (const { kind, field } of contactEndpointsFor(descriptor.id)) {
-          const contact = (entity as unknown as Record<string, unknown>)[field];
-          if (!contact) continue;
-          supportMl += kind === 'disk'
-            ? contactDiskVolumeMl(contact as Parameters<typeof contactDiskVolumeMl>[0])
-            : contactConeVolumeMl(contact as Parameters<typeof contactConeVolumeMl>[0]);
-        }
-      }
-    }
-
-    for (const brace of Object.values(supportStateSnapshot.braces)) {
-      if (!visibleModelIds.has(brace.modelId)) continue;
-      const startKnot = supportStateSnapshot.knots[brace.startKnotId];
-      const endKnot = supportStateSnapshot.knots[brace.endKnotId];
-      if (!startKnot || !endKnot) continue;
-
-      const length = brace.curve?.type === 'bezier'
-        ? sampleBezierLengthMm(startKnot.pos, brace.curve.controlPoint1, brace.curve.controlPoint2, endKnot.pos, brace.curve.resolution ?? 16)
-        : distanceMm(startKnot.pos, endKnot.pos);
-      supportMl += mm3ToMl(cylinderVolumeMm3(Math.max(0.001, brace.profile.diameter / 2), length));
-    }
-
-    let raftMl = 0;
-    if (raftSettingsSnapshot.bottomMode !== 'off') {
-      const rootsByModel = new Map<string, SupportBaseCircle[]>();
-      for (const root of Object.values(supportStateSnapshot.roots)) {
-        if (!visibleModelIds.has(root.modelId)) continue;
-        if (!rootsByModel.has(root.modelId)) rootsByModel.set(root.modelId, []);
-        rootsByModel.get(root.modelId)!.push({
-          x: root.transform.pos.x,
-          y: root.transform.pos.y,
-          r: root.diameter / 2,
-        });
-      }
-
-      // The raft is trimmed where a model stands on the plate, so the estimate
-      // measures the same footprint the viewport and the slicer build.
-      const clearance = collectModelPlateFootprint(
-        scene.models.filter((model) => model.visible),
-        raftBandTopMm(raftSettingsSnapshot),
-      );
-
-      for (const circles of rootsByModel.values()) {
-        if (circles.length === 0) continue;
-
-        const thickness = raftSettingsSnapshot.bottomMode === 'line' ? raftSettingsSnapshot.lineHeightMm : raftSettingsSnapshot.thickness;
-
-        const footprint = computeRaftFootprintPolygons({
-          circles,
-          raft: raftSettingsSnapshot,
-          clearance,
-        });
-        if (footprint.length === 0) continue;
-
-        const untrimmed = isUntrimmedFootprint(footprint);
-        const baseProfile = untrimmed ? footprint[0].outer : [];
-        const areaMm2 = untrimmed ? polygonAreaMm2(baseProfile) : polygonSetAreaMm2(footprint);
-        const perimeterMm = untrimmed
-          ? polygonPerimeterMm(baseProfile)
-          : footprint.reduce((total, poly) => total + polygonPerimeterMm(poly.outer), 0);
-
-        const baseMm3 = raftSettingsSnapshot.bottomMode === 'line'
-          ? (perimeterMm * Math.max(0, raftSettingsSnapshot.lineWidthMm) * Math.max(0, raftSettingsSnapshot.lineHeightMm))
-          : (areaMm2 * Math.max(0, raftSettingsSnapshot.thickness));
-
-        let wallMm3 = 0;
-        if (raftSettingsSnapshot.wallEnabled && raftSettingsSnapshot.wallHeight > 0 && raftSettingsSnapshot.wallThickness > 0) {
-          const outerProfile = untrimmed ? computeRaftOuterBoundary(baseProfile, raftSettingsSnapshot) : [];
-          const wallPerimeterMm = untrimmed && outerProfile.length >= 3
-            ? polygonPerimeterMm(outerProfile)
-            : perimeterMm;
-          wallMm3 = wallPerimeterMm * Math.max(0, raftSettingsSnapshot.wallThickness) * Math.max(0, raftSettingsSnapshot.wallHeight);
-        }
-
-        raftMl += mm3ToMl(baseMm3 + wallMm3);
-      }
-    }
-
-    return supportMl + raftMl;
-  }, [
-    resinInBoundsModelIdSet,
-    shouldCalculateSupportAndRaftVolumes,
-    computeRaftFootprintPolygons,
-    computeRaftOuterBoundary,
-    isUntrimmedFootprint,
-    raftSettingsSnapshot,
-    scene.models,
-    supportStateSnapshot,
-  ]);
-
-  React.useEffect(() => {
-    if (!shouldEstimateResinInBackground) return;
-
-    const intervalId = window.setInterval(() => {
-      setResinEstimateRefreshTick((previous) => previous + 1);
-    }, RESIN_ESTIMATE_BACKGROUND_REFRESH_MS);
-
-    return () => {
-      window.clearInterval(intervalId);
-    };
-  }, [shouldEstimateResinInBackground]);
-
+  // Deferred, not computed in render: the aggregation walks every support and
+  // unions the raft footprint, and the Support workspace writes the forest on
+  // every edit. The last figure stands until the new one lands, so the estimate
+  // never flashes a supports-free number in between. Supports and raft belong to
+  // the plate they print on, so the plate's figure and the scene's are two walks.
+  const [supportAndRaftResinMl, setSupportAndRaftResinMl] = React.useState({ activePlate: 0, scene: 0 });
   React.useEffect(() => {
     let cancelled = false;
-
-    if (!shouldEstimateResinInBackground) {
-      if (sceneResinModels.length === 0) {
-        lastCompletedResinEstimateSignatureRef.current = '';
-        printingEstimatedResinMlRef.current = null;
-        setPrintingEstimatedResinMl(null);
-        setPrintingEstimatedResinTotalMl(null);
-      }
-      setIsPrintingEstimatedResinBusy(false);
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    const visibleModels = visibleResinModels;
-    const compositeSignature = `${resinEstimateComputationSignature}::supports:${supportAndRaftResinMl.toFixed(6)}`;
-    const hasChangedSinceLastSuccess = compositeSignature !== lastCompletedResinEstimateSignatureRef.current;
-    const hadPriorValue = printingEstimatedResinMlRef.current != null;
-    if (hadPriorValue && hasChangedSinceLastSuccess) {
-      setIsPrintingEstimatedResinBusy(true);
-    }
-
-    const run = async () => {
-      let totalMl = 0;
-      let sceneTotalMl = 0;
-      let found = false;
-
-      // One pass over every plate's models: the active plate's share is the
-      // per-plate figure, and the whole sum is the scene total beside it.
-      for (const model of sceneResinModels) {
-        if (cancelled) return;
-        const baseMl = await getOrComputeBaseResinMl(model);
-        if (cancelled) return;
-        if (baseMl == null) continue;
-
-        const sx = Math.abs(model.transform.scale.x || 1);
-        const sy = Math.abs(model.transform.scale.y || 1);
-        const sz = Math.abs(model.transform.scale.z || 1);
-        const contribution = baseMl * sx * sy * sz;
-        sceneTotalMl += contribution;
-        if (activePlateModelIds.has(model.id)) totalMl += contribution;
-        found = true;
-      }
-
+    const handle = window.setTimeout(() => {
       if (cancelled) return;
-      const totalWithSupports = totalMl + supportAndRaftResinMl;
-      const nextValue = found || totalWithSupports > 0 ? totalWithSupports : null;
-      printingEstimatedResinMlRef.current = nextValue;
-      setPrintingEstimatedResinMl(nextValue);
-      setPrintingEstimatedResinTotalMl(found || sceneTotalMl > 0 ? sceneTotalMl + supportAndRaftResinMl : null);
-      lastCompletedResinEstimateSignatureRef.current = compositeSignature;
-      setIsPrintingEstimatedResinBusy(false);
-    };
-
-    void run();
+      const next = computePlateAndSceneSupportResinMl({
+        supportState: liveSupportCollections,
+        raftSettings: raftSettingsSnapshot,
+        resinModelIds: resinInBoundsModelIdSet,
+        activePlateModelIds,
+        activePlateModels: activePlateVisibleModels,
+        sceneModels: scene.models.filter((model) => model.visible),
+      });
+      setSupportAndRaftResinMl((previous) => (
+        previous.activePlate === next.activePlate && previous.scene === next.scene ? previous : next
+      ));
+    }, SUPPORT_RESIN_ESTIMATE_DEBOUNCE_MS);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(handle);
     };
   }, [
-    getOrComputeBaseResinMl,
-    resinEstimateComputationSignature,
-    resinEstimateRefreshTick,
-    shouldEstimateResinInBackground,
-    supportAndRaftResinMl,
-    visibleResinModels,
+    activePlateModelIds,
+    activePlateVisibleModels,
+    liveSupportCollections,
+    raftSettingsSnapshot,
+    resinInBoundsModelIdSet,
+    scene.models,
   ]);
+
+  // Derived in render, not set from an effect: a scale step re-reads the cached
+  // base volumes and sets no state. Only a measurement landing re-renders. While
+  // a model is being measured the figure is unknown rather than short.
+  const baseResinMl = useModelBaseResinMl(sceneResinModels);
+  const activePlateModelResin = React.useMemo(
+    () => sumScaledResinMl(visibleResinModels, baseResinMl),
+    [baseResinMl, visibleResinModels],
+  );
+  const sceneModelResin = React.useMemo(
+    () => sumScaledResinMl(sceneResinModels, baseResinMl),
+    [baseResinMl, sceneResinModels],
+  );
+  const isPrintingEstimatedResinBusy = activePlateModelResin.pending;
+  const printingEstimatedResinMl = withSupportAndRaftResinMl(activePlateModelResin, supportAndRaftResinMl.activePlate);
+  /** The same estimate over every plate, shown beside the per-plate one. */
+  const printingEstimatedResinTotalMl = withSupportAndRaftResinMl(sceneModelResin, supportAndRaftResinMl.scene);
 
   const estimatedVolumeMlLabel = React.useMemo(() => {
     const visible = scene.models.filter((model) => model.visible);
@@ -3612,10 +3520,17 @@ export default function Home() {
     return formatApproxPrintTimeLabel(_, totalSec);
   }, [_, activeMaterialProfile, printingPreviewTotalLayers]);
 
-  const canDownloadPrintArtifact = Boolean(printingArtifact);
+  // A network-only format still produces an artifact for the uploader, but the
+  // file is not something the user can use: keep the download action hidden.
+  const canDownloadPrintArtifact = Boolean(printingArtifact) && canExportSliceFile;
   const activeNetworkUiAdapter = React.useMemo(
-    () => getProfileNetworkUiAdapter(activePrinterProfile?.networkSupport),
-    [activePrinterProfile?.networkSupport],
+    () => {
+      const networkSupport = activePrinterProfile?.networkSupport;
+      return recomputeOn(profileState, () => getProfileNetworkUiAdapter(networkSupport));
+    },
+    // The registry, not just the mode string: a package installed this session
+    // registers its adapter after the profile was written.
+    [profileState, activePrinterProfile?.networkSupport],
   );
   const selectedSliceDeviceId = React.useMemo(() => {
     const directId = activePrinterProfile?.activeNetworkDeviceId?.trim();
@@ -3673,10 +3588,10 @@ export default function Home() {
     if (activePrinterProfile?.networkConnection?.connected !== true) return null;
     if (selectedSliceDeviceReachability === false) return null;
 
-    const selectedMaterialId = activePrinterProfile.networkConnection?.selectedMaterialId?.trim() ?? '';
+    const selectedMaterialId = activePrinterProfile?.networkConnection?.selectedMaterialId?.trim() ?? '';
     if (!selectedMaterialId) return null;
 
-    const candidate = Number(activePrinterProfile.networkConnection?.selectedMaterialLayerHeightMm);
+    const candidate = Number(activePrinterProfile?.networkConnection?.selectedMaterialLayerHeightMm);
     if (!Number.isFinite(candidate) || candidate <= 0) return null;
     return Math.max(0.001, candidate);
   }, [
@@ -3728,214 +3643,7 @@ export default function Home() {
   }, [activePrinterProfile?.network?.ipAddress, selectedKnownPrinterDevice?.ipAddress, selectedKnownPrinterDevice?.port]);
 
   // Printing-monitor domain (webcam/device/plates/upload/dashboard/debug/relay) — see usePrintingMonitorManager.
-  const {
-    printingTargetPickerOpen,
-    setPrintingTargetPickerOpen,
-    printingTargetPickerMode,
-    setPrintingTargetPickerMode,
-    printingTargetDeviceId,
-    setPrintingTargetDeviceId,
-    printingTargetMaterialId,
-    setPrintingTargetMaterialId,
-    printingTargetMaterialOptions,
-    setPrintingTargetMaterialOptions,
-    isPrintingTargetMaterialsLoading,
-    setIsPrintingTargetMaterialsLoading,
-    printingTargetMaterialError,
-    setPrintingTargetMaterialError,
-    printingTargetMaterialsCacheRef,
-    printingMonitorSnapshot,
-    setPrintingMonitorSnapshot,
-    printingMonitorWebcamInfo,
-    setPrintingMonitorWebcamInfo,
-    printingMonitorRelayBaseWsUrl,
-    setPrintingMonitorRelayBaseWsUrl,
-    printingMonitorRelaySetupError,
-    setPrintingMonitorRelaySetupError,
-    printingMonitorRelayDebugTransport,
-    setPrintingMonitorRelayDebugTransport,
-    printingMonitorRelayReclaimDebug,
-    setPrintingMonitorRelayReclaimDebug,
-    isPrintingMonitorThumbnailLoaded,
-    setIsPrintingMonitorThumbnailLoaded,
-    printingMonitorThumbnailDisplayUrl,
-    setPrintingMonitorThumbnailDisplayUrl,
-    isPrintingMonitorWebcamLoaded,
-    setIsPrintingMonitorWebcamLoaded,
-    printingMonitorWebcamLoadError,
-    setPrintingMonitorWebcamLoadError,
-    printingMonitorWebcamAspectRatio,
-    setPrintingMonitorWebcamAspectRatio,
-    printingMonitorWebcamRefreshNonce,
-    setPrintingMonitorWebcamRefreshNonce,
-    isPrintingMonitorWebcamResetBusy,
-    setIsPrintingMonitorWebcamResetBusy,
-    isPrintingMonitorWebcamSnapshotSaving,
-    setIsPrintingMonitorWebcamSnapshotSaving,
-    printingMonitorWebcamExpanded,
-    setPrintingMonitorWebcamExpanded,
-    printingMonitorRecentPlates,
-    setPrintingMonitorRecentPlates,
-    isPrintingMonitorRecentPlatesLoading,
-    setIsPrintingMonitorRecentPlatesLoading,
-    printingMonitorRecentPlatesError,
-    setPrintingMonitorRecentPlatesError,
-    printingMonitorPlatesStoragePath,
-    setPrintingMonitorPlatesStoragePath,
-    printingMonitorSelectedPlateId,
-    setPrintingMonitorSelectedPlateId,
-    isPrintingMonitorPolling,
-    setIsPrintingMonitorPolling,
-    isPrintingMonitorStatusRequestInFlight,
-    setIsPrintingMonitorStatusRequestInFlight,
-    printingMonitorLastStatusSuccessAtMs,
-    setPrintingMonitorLastStatusSuccessAtMs,
-    printingMonitorNowEpochMs,
-    setPrintingMonitorNowEpochMs,
-    printingMonitorActionBusy,
-    setPrintingMonitorActionBusy,
-    printingMonitorControlPendingAction,
-    setPrintingMonitorControlPendingAction,
-    printingMonitorActionStatus,
-    setPrintingMonitorActionStatus,
-    printingMonitorPendingConfirmation,
-    setPrintingMonitorPendingConfirmation,
-    printingMonitorDeviceId,
-    setPrintingMonitorDeviceId,
-    printingMonitorViewMode,
-    setPrintingMonitorViewMode,
-    printingMonitorDashboardSnapshots,
-    setPrintingMonitorDashboardSnapshots,
-    isPrintingMonitorDashboardRefreshing,
-    setIsPrintingMonitorDashboardRefreshing,
-    isPrintingMonitorPrinterMenuOpen,
-    setIsPrintingMonitorPrinterMenuOpen,
-    isPrintingMonitorPrinterThumbnailFailed,
-    setIsPrintingMonitorPrinterThumbnailFailed,
-    printingMonitorModalOpen,
-    setPrintingMonitorModalOpen,
-    isPrintingMonitorDebugOpen,
-    setIsPrintingMonitorDebugOpen,
-    isPrintingMonitorRtspDebugOpen,
-    setIsPrintingMonitorRtspDebugOpen,
-    printingMonitorDebugCopyState,
-    setPrintingMonitorDebugCopyState,
-    printingMonitorLastFeatureToggleResponse,
-    setPrintingMonitorLastFeatureToggleResponse,
-    printingMonitorDebugState,
-    setPrintingMonitorDebugState,
-    printingMonitorPrinterMenuRef,
-    printingMonitorWebcamViewportRef,
-    printingMonitorThumbnailCacheRef,
-    printingMonitorWebcamRequestInFlightRef,
-    printingMonitorWebcamBusyUntilEpochMsRef,
-    printingMonitorWebcamAutoPollBlockedRef,
-    printingMonitorWebcamConsecutiveTimeoutsRef,
-    printingMonitorRelayAutoRetryCountRef,
-    printingMonitorRelayAutoRetryTimeoutRef,
-    printingMonitorWebcamReadinessTokenRef,
-    printingMonitorWebcamReadinessTimeoutRef,
-    printingMonitorStartFocusDeviceIdRef,
-    printingMonitorRecentPlatesRequestIdRef,
-    printingMonitorRecentPlatesRef,
-    printingMonitorSelectedPlateIdRef,
-    printingMonitorRecentPlatesCacheRef,
-    printingMonitorLeftColumnRef,
-    printingMonitorWebcamSectionRef,
-    printingMonitorWebcamFollowerHeightPxRef,
-    monitorReachabilityInconclusiveCountsRef,
-    selectedPrinterMonitorSnapshot,
-    setSelectedPrinterMonitorSnapshot,
-    printingMonitoringAdapter,
-    printingTargetDevice,
-    monitorSelectableDevices,
-    dashboardMonitorDevices,
-    dashboardOnlineMonitorDevices,
-    monitoringDevice,
-    monitoringDeviceId,
-    monitoringDeviceHost,
-    monitoringDevicePort,
-    monitoringDeviceMainboardId,
-    printingMonitorRecentPlatesCacheKey,
-    printingTargetMaterialGroups,
-    requiresRemoteMaterialSelectionForUpload,
-    isPreSliceTargetPicker,
-    printingMonitorPlateId,
-    printingMonitorThumbnailUrl,
-    printingMonitorThumbnailCacheKey,
-    printingMonitorInlineWebcamUrl,
-    printingMonitorRtspSourceUrl,
-    printingMonitorIsDesktopRuntime,
-    printingMonitorWebcamUrl,
-    printingMonitorWebcamUsesRelayWs,
-    printingMonitorRtspDebugSummary,
-    printingMonitorHasCamera,
-    printingMonitorUsesTwoColumnDetailLayout,
-    printingMonitorModalWidthClass,
-    printingMonitorWebcamStatusPresentation,
-    printingMonitorWebcamDisplayPresentation,
-    printingMonitorUiPolicy,
-    printingMonitorBusyGraceMs,
-    printingMonitorReachabilityMaxInconclusivePolls,
-    printingMonitorSupportsWebcamStreamSlotReset,
-    printingMonitorWebcamMaxConsecutiveTimeouts,
-    printingMonitorWebcamTimeoutCooldownMs,
-    printingMonitorWebcamFailureCooldownMs,
-    printingMonitorWebcamCanResetStreamSlot,
-    monitorWebcamRotationDeg,
-    shouldSwapMonitorWebcamAspect,
-    monitorWebcamTransform,
-    printingMonitorCanExpandWebcam,
-    printingMonitorDetailWebcamExpanded,
-    monitorWebcamDisplayAspectRatio,
-    printingMonitorStateTextNormalized,
-    printingMonitorIsPauseTransition,
-    printingMonitorIsCancelTransition,
-    printingMonitorHasActivePrint,
-    printingMonitorAnyActionBusy,
-    printingMonitorCancelButtonAnimating,
-    printingMonitorPauseButtonAnimating,
-    printingMonitorPauseButtonDisabled,
-    printingMonitorCancelButtonDisabled,
-    printingMonitorEmergencyStopDisabled,
-    printingMonitorDisplayProgressPct,
-    printingMonitorDisplayCurrentLayer,
-    printingMonitorDisplayTotalLayers,
-    printingMonitorDisplayMaterialProfile,
-    isPrintingMonitorSelectedPrinterOfflineRaw,
-    isPrintingMonitorWithinSlowResponseGrace,
-    printingMonitorSlowResponseGraceRemainingSec,
-    shouldShowPrintingMonitorSlowResponseCard,
-    isPrintingMonitorSelectedPrinterOffline,
-    hasMonitorSelectableTarget,
-    hasPrintingMonitorFleet,
-    printingMonitorPrinterThumbnailSrc,
-    printingMonitorHeaderUsesFleetLabelOrder,
-    printingMonitorHeaderTopLabel,
-    printingMonitorHeaderBottomLabel,
-    printingMonitorHeaderTitle,
-    showTopbarMonitorButton,
-    refreshPrintingMonitorRecentPlates,
-    handlePrintingMonitorStoragePathChange,
-    cancelPrintingMonitorWebcamReadinessCheck,
-    schedulePrintingMonitorMjpegReadinessCheck,
-    triggerPrintingMonitorWebcamRetry,
-    handleSavePrintingMonitorWebcamSnapshot,
-    flushMonitors,
-    handleResetPrintingMonitorWebcamStreamSlot,
-    openPrintingMonitorForTargetDevice,
-    executeStartMonitorRecentPlate,
-    handleStartMonitorRecentPlate,
-    executeDeleteMonitorRecentPlate,
-    handleDeleteMonitorRecentPlate,
-    executePrintingMonitorControlAction,
-    executePrintingMonitorFeatureToggle,
-    executePrintingMonitorSdcpDebugCommand,
-    handlePrintingMonitorControlAction,
-    printingMonitorDebugBundle,
-    printingMonitorDebugPanels,
-    handleCopyPrintingMonitorDebugBundle,
-  } = usePrintingMonitorManager({
+  const monitor = usePrintingMonitorManager({
     activePrinterProfile,
     setPrintingMonitorError,
     printingReadyPlateId,
@@ -3947,16 +3655,26 @@ export default function Home() {
     printableConnectedPrinterFleet,
     selectedPrinterProbeTarget,
   });
+  const {
+    printingTargetDevice,
+    printingMonitoringAdapter,
+    requiresRemoteMaterialSelectionForUpload,
+    setPrintingTargetPickerMode,
+    setPrintingTargetPickerOpen,
+    selectedPrinterMonitorSnapshot,
+    setPrintingTargetDeviceId,
+    printingTargetDeviceId,
+    printingTargetMaterialOptions,
+    openPrintingMonitorForTargetDevice,
+    printingMonitorModalOpen,
+    setIsPrintingMonitorDebugOpen,
+    setIsPrintingMonitorRtspDebugOpen,
+    showTopbarMonitorButton,
+    setPrintingMonitorModalOpen,
+  } = monitor;
 
   const allReachabilityProbeTargets = React.useMemo(() => {
-    const targets = new Map<string, {
-      id: string;
-      host: string;
-      port: number;
-      pluginId: string;
-      operation: string;
-      adapter: ReturnType<typeof getProfileMonitoringUiAdapter>;
-    }>();
+    const targets = new Map<string, PrinterReachabilityTarget>();
 
     for (const printer of profileState.printerProfiles) {
       if (!printer.networkSupport) continue;
@@ -4011,37 +3729,7 @@ export default function Home() {
 
     const pollAllReachability = async () => {
       const entries = await Promise.all(
-        allReachabilityProbeTargets.map(async (target) => {
-          try {
-            const response = await pluginNetworkFetch({
-              pluginId: target.pluginId,
-              operation: target.operation,
-              ipAddress: target.host,
-              port: target.port,
-            });
-
-            const payload = await readJsonObject(response);
-            if (!response.ok) return [target.id, false] as const;
-
-            const payloadOk = readBooleanField(payload, 'ok');
-            if (payloadOk != null) {
-              return [target.id, payloadOk === true] as const;
-            }
-
-            try {
-              const snapshot = target.adapter.parseStatusPayload(payload, `${target.host}:${target.port}`);
-              if (snapshot && typeof snapshot.connected === 'boolean') {
-                return [target.id, snapshot.connected] as const;
-              }
-            } catch {
-              // Fall back to transport success.
-            }
-
-            return [target.id, true] as const;
-          } catch {
-            return [target.id, false] as const;
-          }
-        }),
+        allReachabilityProbeTargets.map(probePrinterReachability),
       );
 
       if (cancelled) return;
@@ -4093,6 +3781,12 @@ export default function Home() {
     && shouldUseRemoteOfflineLayerHeight,
   );
   const printingResinName = React.useMemo(() => {
+    // A Multi-Tank print has no single resin: the sliced file carries one film per
+    // tank, so the plate is not "in" any one material.
+    if (activePrinterProfile?.materialMode === 'multiTank') {
+      return _(msg({ message: 'Multi-Tank', comment: 'Material value for a printer whose resin is split across tanks.' }));
+    }
+
     if (shouldShowOfflineRemoteMaterialName) {
       return 'N/A';
     }
@@ -4117,6 +3811,7 @@ export default function Home() {
     _,
     activeMaterialProfile,
     activeNetworkUiAdapter,
+    activePrinterProfile?.materialMode,
     activePrinterProfile?.networkConnection?.connected,
     activePrinterProfile?.networkConnection?.selectedMaterialName,
     printingTargetDevice?.selectedMaterialName,
@@ -4159,9 +3854,8 @@ export default function Home() {
       await flushAutosave();
     } catch (error) {
       console.warn('[Slicing] Failed to flush autosave before slicing; continuing.', error);
-    } finally {
-      setIsPreSliceSceneSaveInProgress(false);
     }
+    setIsPreSliceSceneSaveInProgress(false);
   }, [flushAutosave]);
 
   const handleBeforeSliceStart = React.useCallback(async (
@@ -4181,6 +3875,9 @@ export default function Home() {
     }
 
     if (intent === 'file' || intent === 'uvtools') {
+      // No file capability, no save dialog: a stale intent is a no-op rather than a picker
+      // for a file this format will never produce.
+      if (!canExportSliceFile) return false;
       // Named for the plate it holds, as the slicer names it, and not for whichever model
       // happens to be selected.
       const extension = suggestedSliceOutputFilename.split('.').pop() ?? '';
@@ -4195,22 +3892,22 @@ export default function Home() {
         return true;
       }
 
-      try {
-        const destinationPath = await pickSavePathWithNativeDialog(extension ? `${baseName}.${extension}` : baseName);
-        if (!destinationPath || destinationPath.trim().length === 0) {
-          return false;
-        }
-        preSliceFileDestinationPathRef.current = destinationPath.trim();
-        return true;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error ?? '');
-        if (message.toLowerCase().includes('cancel')) {
+      const suggestedName = extension ? `${baseName}.${extension}` : baseName;
+      const picked = await attemptAsync(() => pickSavePathWithNativeDialog(suggestedName));
+      if (!picked.ok) {
+        if (isCancelError(picked.error)) {
           return false;
         }
         // If native picker isn't available (web runtime), keep current post-slice fallback behavior.
-        console.warn('[Slicing] Pre-slice save picker unavailable; falling back to post-slice save flow.', error);
+        console.warn('[Slicing] Pre-slice save picker unavailable; falling back to post-slice save flow.', picked.error);
         return true;
       }
+      const destinationPath = picked.value;
+      if (!destinationPath || destinationPath.trim().length === 0) {
+        return false;
+      }
+      preSliceFileDestinationPathRef.current = destinationPath.trim();
+      return true;
     }
 
     if (!activeNetworkUiAdapter || reachablePrintableConnectedPrinterFleet.length === 0) {
@@ -4265,11 +3962,14 @@ export default function Home() {
   }, [
     _,
     activeNetworkUiAdapter,
+    canExportSliceFile,
     reachablePrintableConnectedPrinterFleet,
     printerReachabilityByDeviceId,
     printingTargetDevice,
     requiresRemoteMaterialSelectionForUpload,
     suggestedSliceOutputFilename,
+    setPrintingTargetPickerMode,
+    setPrintingTargetPickerOpen,
   ]);
 
   const printingDialogStageLabel = React.useMemo(() => {
@@ -4331,20 +4031,29 @@ export default function Home() {
       || selectedPrinterIsPauseTransition,
     );
   }, [selectedPrinterIsPauseTransition, selectedPrinterMonitorSnapshot?.isPaused]);
-  React.useEffect(() => {
-    const selectedDeviceId = selectedKnownPrinterDevice?.id;
-    if (!selectedDeviceId) return;
-
-    const selectedReachability = printerReachabilityByDeviceId[selectedDeviceId];
-    if (selectedReachability === false || selectedKnownPrinterDevice.connected !== true) {
-      topbarPrinterOfflineCacheByDeviceIdRef.current[selectedDeviceId] = true;
-      return;
-    }
-
-    if (selectedReachability === true && selectedKnownPrinterDevice.connected === true) {
-      topbarPrinterOfflineCacheByDeviceIdRef.current[selectedDeviceId] = false;
-    }
-  }, [printerReachabilityByDeviceId, selectedKnownPrinterDevice]);
+  // Remember what this render saw, adjusting state during render as React suggests for
+  // information from previous renders: no effect, and no extra commit with a stale value.
+  const topbarObservedPrinterId = selectedKnownPrinterDevice?.id;
+  const topbarObservedPrinterReachability = topbarObservedPrinterId
+    ? printerReachabilityByDeviceId[topbarObservedPrinterId]
+    : undefined;
+  const topbarObservedPrinterOffline = !topbarObservedPrinterId
+    ? undefined
+    : topbarObservedPrinterReachability === false || selectedKnownPrinterDevice?.connected !== true
+      ? true
+      : topbarObservedPrinterReachability === true
+        ? false
+        : undefined;
+  if (
+    topbarObservedPrinterId
+    && topbarObservedPrinterOffline !== undefined
+    && topbarPrinterOfflineCacheByDeviceId[topbarObservedPrinterId] !== topbarObservedPrinterOffline
+  ) {
+    setTopbarPrinterOfflineCacheByDeviceId({
+      ...topbarPrinterOfflineCacheByDeviceId,
+      [topbarObservedPrinterId]: topbarObservedPrinterOffline,
+    });
+  }
   const isTopbarSelectedPrinterOffline = React.useMemo(() => {
     const selectedHost = (selectedKnownPrinterDevice?.ipAddress || activePrinterProfile?.network?.ipAddress || '').trim();
     if (!selectedHost) return false;
@@ -4354,7 +4063,7 @@ export default function Home() {
       if (selectedReachability === false) return true;
       if (selectedKnownPrinterDevice.connected !== true) return true;
       if (selectedReachability === true) return false;
-      return topbarPrinterOfflineCacheByDeviceIdRef.current[selectedKnownPrinterDevice.id] === true;
+      return topbarPrinterOfflineCacheByDeviceId[selectedKnownPrinterDevice.id] === true;
     }
 
     return activePrinterProfile?.networkConnection?.connected === false;
@@ -4363,6 +4072,7 @@ export default function Home() {
     activePrinterProfile?.networkConnection?.connected,
     printerReachabilityByDeviceId,
     selectedKnownPrinterDevice,
+    topbarPrinterOfflineCacheByDeviceId,
   ]);
 
 
@@ -4508,37 +4218,30 @@ export default function Home() {
 
   const handleDownloadPrintArtifact = React.useCallback(async () => {
     if (!printingArtifact) return;
+    // A format with no file to keep has no download: the action is hidden, and any stale
+    // caller stays a no-op rather than writing a file the format does not stand behind.
+    if (!canExportSliceFile) return;
 
     const nativeTempPath = printingArtifact.nativeTempPath;
 
     if (nativeTempPath && nativeTempPath.trim().length > 0) {
-      try {
-        await savePrintArtifactPathWithNativeDialog(nativeTempPath, printingArtifact.outputName);
-        return;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error ?? '');
-        const cancelled = message.toLowerCase().includes('cancel');
-        if (!cancelled) {
-          console.warn('[Printing] Native path save dialog failed, attempting byte fallback.', error);
-        }
+      const saved = await attemptAsync(() => savePrintArtifactPathWithNativeDialog(nativeTempPath, printingArtifact.outputName));
+      if (saved.ok) return;
+      if (!isCancelError(saved.error)) {
+        console.warn('[Printing] Native path save dialog failed, attempting byte fallback.', saved.error);
       }
     }
 
-    try {
-      const bytes = printingArtifact.blob
-        ? new Uint8Array(await printingArtifact.blob.arrayBuffer())
-        : (nativeTempPath ? await readPrintArtifactBytesFromPath(nativeTempPath) : null);
+    const saved = await attemptAsync(async () => {
+      const bytes = await readSliceArtifactBytes(printingArtifact);
       if (!bytes) {
-        throw new Error('No print artifact bytes available for download.');
+        raise(new Error('No print artifact bytes available for download.'));
       }
       await savePrintArtifactWithNativeDialog(bytes, printingArtifact.outputName);
-      return;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error ?? '');
-      const cancelled = message.toLowerCase().includes('cancel');
-      if (!cancelled) {
-        console.warn('[Printing] Native save dialog failed, falling back to browser download.', error);
-      }
+    });
+    if (saved.ok) return;
+    if (!isCancelError(saved.error)) {
+      console.warn('[Printing] Native save dialog failed, falling back to browser download.', saved.error);
     }
 
     if (!printingArtifact.blob) {
@@ -4556,7 +4259,7 @@ export default function Home() {
     anchor.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-  }, [printingArtifact]);
+  }, [canExportSliceFile, printingArtifact]);
 
   const performTopBarSaveScene = React.useCallback(async (options?: { nativePathOverride?: string | null }) => {
     // Captured before the save so a Save As can clean up the sidecar beside the
@@ -4581,9 +4284,8 @@ export default function Home() {
       if (runCapture) exportThumbnailPng = await runCapture();
     } catch {
       // Non-fatal: save proceeds without thumbnail.
-    } finally {
-      setIsTemporarilyDisablingCrossSectionForThumbnail(false);
     }
+    setIsTemporarilyDisablingCrossSectionForThumbnail(false);
 
     const savedPath = await ExportManager.exportScene(
       null,
@@ -4597,17 +4299,20 @@ export default function Home() {
         includeSupports: true,
         includeModel: true,
       },
-      {
-        models: scene.models,
-        activeModelId: scene.activeModelId,
-        selectedModelIds: scene.selectedModelIds,
-        plates: scene.plates,
-        activePlateId: scene.activePlateId,
-        plateName: scene.plateName,
-        printer: scene.voxlPrinterBundle ?? undefined,
-        plateOrdering: scene.plateOrdering,
-        exportThumbnailPng: exportThumbnailPng ?? undefined,
-      },
+      buildSceneSaveContext(
+        {
+          models: scene.models,
+          activeModelId: scene.activeModelId,
+          selectedModelIds: scene.selectedModelIds,
+          plates: scene.plates,
+          activePlateId: scene.activePlateId,
+          plateName: scene.plateName,
+          printer: scene.voxlPrinterBundle ?? undefined,
+          plateOrdering: scene.plateOrdering,
+          plateOriginMode: scene.view3dSettings.originMode,
+        },
+        exportThumbnailPng,
+      ),
       {
         nativePath: resolvedNativePath,
       },
@@ -4653,7 +4358,24 @@ export default function Home() {
     }
 
     return savedPath;
-  }, [activeSceneFilePath, clearAutosave, exportSuccessToastFadeTimeoutRef, exportThumbnailCaptureRunnerRef, markSceneSaveBaseline, scene.activeModelId, scene.activePlateId, scene.models, scene.plateName, scene.plateOrdering, scene.plates, scene.selectedModelIds, scene.voxlPrinterBundle, setExportSuccessToast, setIsExportSuccessToastVisible]);
+  }, [
+    activeSceneFilePath,
+    clearAutosave,
+    exportSuccessToastFadeTimeoutRef,
+    exportThumbnailCaptureRunnerRef,
+    markSceneSaveBaseline,
+    scene.activeModelId,
+    scene.activePlateId,
+    scene.models,
+    scene.plateName,
+    scene.plateOrdering,
+    scene.plates,
+    scene.selectedModelIds,
+    scene.view3dSettings.originMode,
+    scene.voxlPrinterBundle,
+    setExportSuccessToast,
+    setIsExportSuccessToastVisible,
+  ]);
 
   const handleAutosaveRestore = React.useCallback(async () => {
     const recoverySnapshot = autosaveRecovery;
@@ -4670,55 +4392,59 @@ export default function Home() {
       setTimeout(resolve, 0);
     });
 
-    try {
-      // Read exactly the payload discovery resolved — the sidecar beside the
-      // project, or the generic location if that is where the tick fell back to.
-      // The backend re-validates the path against its own candidate list.
-      const bytes = await readAutosaveRecoveryBytes(recoverySnapshot?.voxlPath ?? null);
-      const uint8 = new Uint8Array(bytes);
-      if (uint8.byteLength === 0) {
-        throw new Error('Autosaved VOXL file is empty.');
-      }
-      const file = new File([uint8], 'autosave.voxl', { type: 'application/octet-stream' });
-      suppressSceneAutosave(60_000);
-      setNativePickerPreparationState({
-        active: false,
-        label: '',
-        detail: '',
-        progress: null,
+    await withCleanupAsync(async () => {
+      const outcome = await attemptAsync(async () => {
+        // Read exactly the payload discovery resolved — the sidecar beside the
+        // project, or the generic location if that is where the tick fell back to.
+        // The backend re-validates the path against its own candidate list.
+        const bytes = await readAutosaveRecoveryBytes(recoverySnapshot?.voxlPath ?? null);
+        const uint8 = new Uint8Array(bytes);
+        if (uint8.byteLength === 0) {
+          raise(new Error('Autosaved VOXL file is empty.'));
+        }
+        const file = new File([uint8], 'autosave.voxl', { type: 'application/octet-stream' });
+        suppressSceneAutosave(60_000);
+        setNativePickerPreparationState({
+          active: false,
+          label: '',
+          detail: '',
+          progress: null,
+        });
+        const restored = await importSceneFile(file, { suppressRecentTracking: true, suppressPlacementPrompt: true, suppressRepair: true });
+        if (restored) {
+          await clearAutosave();
+        } else {
+          setSceneSaveError({
+            title: _(msg`Restore Failed`),
+            message: _(msg`The autosaved recovery file is corrupted or unreadable.`),
+            detail: _(msg`The scene importer rejected or could not parse the autosave data.`),
+          });
+          await clearAutosave();
+        }
       });
-      const restored = await importSceneFile(file, { suppressRecentTracking: true, suppressPlacementPrompt: true, suppressRepair: true });
-      if (restored) {
-        await clearAutosave();
-      } else {
+      if (!outcome.ok) {
+        const error = outcome.error;
+        console.error('[Autosave] Failed to restore autosaved scene.', error);
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        const isMissing = errorMessage.includes('No autosaved scene file found') || errorMessage.includes('does not exist');
         setSceneSaveError({
           title: _(msg`Restore Failed`),
-          message: _(msg`The autosaved recovery file is corrupted or unreadable.`),
-          detail: _(msg`The scene importer rejected or could not parse the autosave data.`),
+          message: isMissing
+            ? _(msg`The autosave recovery file could not be found.`)
+            : _(msg`The autosaved recovery file is corrupted or unreadable.`),
+          detail: errorMessage,
         });
         await clearAutosave();
       }
-    } catch (error) {
-      console.error('[Autosave] Failed to restore autosaved scene.', error);
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const isMissing = errorMessage.includes('No autosaved scene file found') || errorMessage.includes('does not exist');
-      setSceneSaveError({
-        title: _(msg`Restore Failed`),
-        message: isMissing
-          ? _(msg`The autosave recovery file could not be found.`)
-          : _(msg`The autosaved recovery file is corrupted or unreadable.`),
-        detail: errorMessage,
-      });
-      await clearAutosave();
-    } finally {
+    }, () => {
       setNativePickerPreparationState({
         active: false,
         label: '',
         detail: '',
         progress: null,
       });
-    }
-  }, [autosaveRecovery, clearAutosave, importSceneFile, setSceneSaveError, _]);
+    });
+  }, [autosaveRecovery, clearAutosave, importSceneFile, setSceneSaveError, _, setNativePickerPreparationState]);
 
   const handleAutosaveDiscard = React.useCallback(async () => {
     setAutosaveRecovery(null);
@@ -4938,43 +4664,40 @@ export default function Home() {
     }
 
     let cancelled = false;
-    void (async () => {
-      try {
-        // If launched with a file, suppress recovery even if the pending flag wasn't yet set
-        // when this effect first ran (race between launch-file fetch and recovery fetch).
-        try {
-          const core = await import('@tauri-apps/api/core');
-          const launchEntries = await core.invoke<unknown[]>('get_launch_scene_files');
-          if (Array.isArray(launchEntries) && launchEntries.length > 0) {
-            if (!cancelled) setAutosaveRecovery(null);
-            return;
-          }
-        } catch {
-          // Non-Tauri or invoke not available — fall through to normal recovery check.
-        }
-
-        // Discovery, not a bare manifest read: the payload may be a sidecar
-        // beside the project, the generic location, or a legacy `scene.voxl`
-        // from before Ph0.1. `resolveAutosaveRecovery` validates that whichever
-        // it finds actually exists and really is a VOXL file, so the prompt is
-        // never offered for a payload that cannot be restored.
-        const candidate = await resolveAutosaveRecovery();
-        if (!cancelled && candidate && !candidate.clean) {
-          // Re-check pending handoff after async fetch — it may have become pending while we were fetching.
-          if (pendingStartupSceneHandoff) {
-            setAutosaveRecovery(null);
-            return;
-          }
-          setAutosaveRecovery({
-            savedAt: candidate.savedAt ?? new Date().toISOString(),
-            voxlPath: candidate.voxlPath,
-            origin: candidate.origin,
-          });
-        }
-      } catch {
-        // Non-fatal: no autosave recovery available.
+    // Failures are non-fatal: no autosave recovery available.
+    void attemptAsync(async () => {
+      // If launched with a file, suppress recovery even if the pending flag wasn't yet set
+      // when this effect first ran (race between launch-file fetch and recovery fetch).
+      // Outside Tauri, or with invoke unavailable, this fails and falls through to the
+      // normal recovery check.
+      const launch = await attemptAsync(async () => {
+        const core = await importTauriCore();
+        return core.invoke<unknown[]>('get_launch_scene_files');
+      });
+      if (launch.ok && Array.isArray(launch.value) && launch.value.length > 0) {
+        if (!cancelled) setAutosaveRecovery(null);
+        return;
       }
-    })();
+
+      // Discovery, not a bare manifest read: the payload may be a sidecar
+      // beside the project, the generic location, or a legacy `scene.voxl`
+      // from before Ph0.1. `resolveAutosaveRecovery` validates that whichever
+      // it finds actually exists and really is a VOXL file, so the prompt is
+      // never offered for a payload that cannot be restored.
+      const candidate = await resolveAutosaveRecovery();
+      if (!cancelled && candidate && !candidate.clean) {
+        // Re-check pending handoff after async fetch — it may have become pending while we were fetching.
+        if (pendingStartupSceneHandoff) {
+          setAutosaveRecovery(null);
+          return;
+        }
+        setAutosaveRecovery({
+          savedAt: candidate.savedAt ?? new Date().toISOString(),
+          voxlPath: candidate.voxlPath,
+          origin: candidate.origin,
+        });
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -5002,7 +4725,7 @@ export default function Home() {
 
     allowProgrammaticWindowCloseRef.current = true;
     try {
-      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const { getCurrentWindow } = await importTauriWindow();
       await getCurrentWindow().close();
     } catch {
       allowProgrammaticWindowCloseRef.current = false;
@@ -5034,28 +4757,32 @@ export default function Home() {
   const handleDiscardAndCloseProgram = React.useCallback(() => {
     void (async () => {
       setCloseUnsavedChangesBusy('discard_and_close');
-      try {
+      await withCleanupAsync(async () => {
         setShowCloseUnsavedChangesModal(false);
         await closeDesktopWindowNow();
-      } finally {
+      }, () => {
         setCloseUnsavedChangesBusy('none');
-      }
+      });
     })();
   }, [closeDesktopWindowNow]);
 
   const handleSaveAndCloseProgram = React.useCallback(() => {
     void (async () => {
       setCloseUnsavedChangesBusy('save_and_close');
-      try {
-        const saved = await saveCurrentSceneNow();
-        if (!saved) return;
-        setShowCloseUnsavedChangesModal(false);
-        await closeDesktopWindowNow();
-      } catch (error) {
-        console.error('[SceneSave] Save-and-close failed.', error);
-      } finally {
+      await withCleanupAsync(async () => {
+          const outcome = await attemptAsync(async () => {
+            const saved = await saveCurrentSceneNow();
+            if (!saved) return;
+            setShowCloseUnsavedChangesModal(false);
+            await closeDesktopWindowNow();
+          });
+          if (!outcome.ok) {
+            const error = outcome.error;
+            console.error('[SceneSave] Save-and-close failed.', error);
+          }
+        }, () => {
         setCloseUnsavedChangesBusy('none');
-      }
+      });
     })();
   }, [closeDesktopWindowNow, saveCurrentSceneNow]);
 
@@ -5069,8 +4796,8 @@ export default function Home() {
   const startNewScene = React.useCallback(() => {
     const ids = scene.models.map((model) => model.id);
     if (ids.length === 0) return;
-    void scene.deleteModels(ids);
-  }, [scene.deleteModels, scene.models]);
+    void deleteModels(ids);
+  }, [deleteModels, scene.models]);
 
   const handleRequestNewScene = React.useCallback(() => {
     if (hasUnsavedSceneChangesRef.current) {
@@ -5082,27 +4809,31 @@ export default function Home() {
 
   const handleDiscardAndNewScene = React.useCallback(() => {
     setNewSceneBusy('discard_and_new');
-    try {
+    withCleanup(() => {
       setShowNewSceneUnsavedChangesModal(false);
       startNewScene();
-    } finally {
+    }, () => {
       setNewSceneBusy('none');
-    }
+    });
   }, [startNewScene]);
 
   const handleSaveAndNewScene = React.useCallback(() => {
     void (async () => {
       setNewSceneBusy('save_and_new');
-      try {
-        const saved = await saveCurrentSceneNow();
-        if (!saved) return;
-        setShowNewSceneUnsavedChangesModal(false);
-        startNewScene();
-      } catch (error) {
-        console.error('[SceneSave] Save-and-new-scene failed.', error);
-      } finally {
+      await withCleanupAsync(async () => {
+          const outcome = await attemptAsync(async () => {
+            const saved = await saveCurrentSceneNow();
+            if (!saved) return;
+            setShowNewSceneUnsavedChangesModal(false);
+            startNewScene();
+          });
+          if (!outcome.ok) {
+            const error = outcome.error;
+            console.error('[SceneSave] Save-and-new-scene failed.', error);
+          }
+        }, () => {
         setNewSceneBusy('none');
-      }
+      });
     })();
   }, [saveCurrentSceneNow, startNewScene]);
 
@@ -5135,41 +4866,38 @@ export default function Home() {
     let unlisten: (() => void) | null = null;
     let disposed = false;
 
-    void (async () => {
-      try {
-        const { getCurrentWindow } = await import('@tauri-apps/api/window');
-        const currentWindow = getCurrentWindow();
-        unlisten = await currentWindow.onCloseRequested((event) => {
-          if (allowProgrammaticWindowCloseRef.current) {
-            allowProgrammaticWindowCloseRef.current = false;
-            return;
-          }
-
-          if (!hasUnsavedSceneChangesRef.current) {
-            // Clean exit with nothing outstanding: take the close over so the
-            // recovery file is actually gone before the process ends. A
-            // fire-and-forget delete here would race the window teardown and
-            // leave a `_autosave.voxl` beside a fully-saved project.
-            event.preventDefault();
-            void (async () => {
-              await clearAutosave();
-              await closeDesktopWindowNow();
-            })();
-            return;
-          }
-
-          event.preventDefault();
-          setShowCloseUnsavedChangesModal(true);
-        });
-
-        if (disposed && unlisten) {
-          unlisten();
-          unlisten = null;
+    // Failures are non-fatal in the web runtime or restricted capability mode.
+    void attemptAsync(async () => {
+      const { getCurrentWindow } = await importTauriWindow();
+      const currentWindow = getCurrentWindow();
+      unlisten = await currentWindow.onCloseRequested((event) => {
+        if (allowProgrammaticWindowCloseRef.current) {
+          allowProgrammaticWindowCloseRef.current = false;
+          return;
         }
-      } catch {
-        // Non-fatal in web runtime or restricted capability mode.
+
+        if (!hasUnsavedSceneChangesRef.current) {
+          // Clean exit with nothing outstanding: take the close over so the
+          // recovery file is actually gone before the process ends. A
+          // fire-and-forget delete here would race the window teardown and
+          // leave a `_autosave.voxl` beside a fully-saved project.
+          event.preventDefault();
+          void (async () => {
+            await clearAutosave();
+            await closeDesktopWindowNow();
+          })();
+          return;
+        }
+
+        event.preventDefault();
+        setShowCloseUnsavedChangesModal(true);
+      });
+
+      if (disposed && unlisten) {
+        unlisten();
+        unlisten = null;
       }
-    })();
+    });
 
     return () => {
       disposed = true;
@@ -5188,7 +4916,7 @@ export default function Home() {
 
     const revealWindow = async () => {
       try {
-        const core = await import('@tauri-apps/api/core');
+        const core = await importTauriCore();
         // Use reveal_main_window_command (show only, no set_focus) to avoid
         // triggering Windows' focus-stealing prevention error sound.
         await core.invoke('reveal_main_window_command');
@@ -5210,7 +4938,7 @@ export default function Home() {
         // would never close.
         desktopWindowRevealRequestedRef.current = true;
         // Signal the splashscreen to fade out gracefully before revealing.
-        import('@tauri-apps/api/event').then(({ emit }) => {
+        importTauriEvent().then(({ emit }) => {
           emit('splash-fade-out').catch(() => {});
         });
         setTimeout(() => {
@@ -5230,7 +4958,8 @@ export default function Home() {
   const performSendToPrinter = React.useCallback(async (targetDevice: PrinterNetworkDevice, selectedMaterialIdOverride?: string) => {
     if (!printingArtifact || !activePrinterProfile) return;
     if (!activeNetworkUiAdapter) return;
-    if (!printingMonitoringAdapter.pluginId || !printingMonitoringAdapter.operations?.platesList) return;
+    const platesListOperation = printingMonitoringAdapter.operations?.platesList;
+    if (!printingMonitoringAdapter.pluginId || !platesListOperation) return;
 
     const host = (targetDevice.ipAddress || activePrinterProfile.network?.ipAddress || '').trim();
     const port = targetDevice.port || 80;
@@ -5289,197 +5018,206 @@ export default function Home() {
     setPrintingDeviceProcessingStartedAtMs(null);
     setPrintingDeviceProcessingElapsedSec(0);
 
-    try {
-      const nativeTempPath = printingArtifact.nativeTempPath?.trim() || '';
-      const zipFilePath = nativeTempPath.length > 0 ? nativeTempPath : null;
-      const zipBlob = printingArtifact.blob ?? null;
-      throwIfCanceled();
-
-      if (!zipBlob && !zipFilePath) {
-        throw new Error('No print artifact payload available for printer upload.');
-      }
-
-      throwIfCanceled();
-
-      const pathBase = printingArtifact.outputName.replace(/\.[^.]+$/i, '');
-      const networkMode = (activeNetworkUiAdapter.mode || '').trim();
-      if (!networkMode) {
-        throw new Error('No network mode available for printer upload.');
-      }
-      
-      // Build the printer host URL
-      const hostUrl = `http://${host}${port && port !== 80 ? `:${port}` : ''}`;
-
-      // Track upload progress and send via active plugin handler
-      let resolvedPlateId: number | null = null;
-      
-      const uploadResult = await uploadPrintJobWithProgress({
-        networkMode,
-        hostUrl,
-        zipBlob,
-        zipFilePath,
-        path: pathBase,
-        profileId: selectedMaterialId,
-        callbacks: {
-          onProgress: (event: PluginUploadProgressEvent) => {
-            if (isCancelRequested()) return;
-            const progress = event.percentComplete / 100;
-            const clampedProgress = Math.min(progress, 0.9999);
-            if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
-              window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
-              printingUploadProcessingHandoffTimeoutRef.current = null;
-            }
-            setPrintingSendProgress(clampedProgress);
-            setPrintingUploadDisplayProgress(clampedProgress);
-            setPrintingUploadTelemetry({
-              speed: event.uploadSpeed,
-              remaining: event.remainingTime,
-              transferred: event.transferred,
-            });
-          },
-          onStatusUpdate: (update) => {
-            if (isCancelRequested()) return;
-            if (update.stage === 'processing') {
-              setPrintingSendProgress(1);
-              setPrintingUploadDisplayProgress(1);
-              if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
-                window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
-              }
-              printingUploadProcessingHandoffTimeoutRef.current = window.setTimeout(() => {
-                printingUploadProcessingHandoffTimeoutRef.current = null;
-                setPrintingUploadDialogStage('processing');
-                setPrintingSendStageText(_(msg`Processing on device…`));
-                setPrintingSendStatusText(formatUploadCompleteProcessing(_, activeNetworkUiAdapter.displayName));
-                setPrintingUploadTelemetry(null);
-                setPrintingDeviceProcessingStartedAtMs(Date.now());
-              }, 220);
-            } else if (update.stage === 'error') {
-              if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
-                window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
-                printingUploadProcessingHandoffTimeoutRef.current = null;
-              }
-              setPrintingSendStatusText(formatSendFailed(_, update.error || update.message));
-              setPrintingSendStageText(_(msg`Upload failed`));
-              setPrintingUploadDialogStage('failed');
-              setPrintingUploadTelemetry(null);
-              setPrintingSendProgress(0);
-              setPrintingUploadDisplayProgress(0);
-            }
-          },
-          onComplete: (plateId) => {
-            if (isCancelRequested()) return;
-            resolvedPlateId = plateId;
-          },
-        },
-      });
-
-      throwIfCanceled();
-
-      if (!uploadResult.ok) {
-        throw new Error('Upload failed on printer backend');
-      }
-
-      const startedAt = Date.now();
-      const timeoutMs = 10 * 60 * 1000;
-      const pollMs = 1250;
-      let metadataReady = false;
-      let pollFailureCount = 0;
-
-      while ((Date.now() - startedAt) < timeoutMs) {
+    await withCleanupAsync(async () => {
+      const outcome = await attemptAsync(async () => {
+        const nativeTempPath = printingArtifact.nativeTempPath?.trim() || '';
+        const zipFilePath = nativeTempPath.length > 0 ? nativeTempPath : null;
+        const zipBlob = printingArtifact.blob ?? null;
         throwIfCanceled();
-        try {
-          const responseReady = await pluginNetworkFetch({
-            pluginId: printingMonitoringAdapter.pluginId,
-            operation: printingMonitoringAdapter.operations.platesList,
-            ipAddress: host,
-            port,
-            plateId: resolvedPlateId,
-            jobName: pathBase,
-          });
 
-          const readyPayload = await readJsonObject(responseReady);
-          const matchedPlate = readyPayload?.matchedPlate as Record<string, unknown> | null | undefined;
-          const matchedPlateId = Number(
-            (matchedPlate as any)?.PlateID
-            ?? (matchedPlate as any)?.plateId
-            ?? (matchedPlate as any)?.plate_id
-            ?? (matchedPlate as any)?.id,
-          );
-          if (!resolvedPlateId && Number.isFinite(matchedPlateId) && matchedPlateId > 0) {
-            resolvedPlateId = matchedPlateId;
-          }
-
-          throwIfCanceled();
-
-          metadataReady = readyPayload?.metadataReady === true;
-          pollFailureCount = 0;
-
-          if (metadataReady) {
-            break;
-          }
-        } catch {
-          pollFailureCount += 1;
-          if (pollFailureCount >= 6) {
-            throw new Error('Lost connection while waiting for device processing.');
-          }
+        if (!zipBlob && !zipFilePath) {
+          raise(new Error('No print artifact payload available for printer upload.'));
         }
 
-        await new Promise<void>((resolve) => {
-          window.setTimeout(resolve, pollMs);
+        throwIfCanceled();
+
+        const pathBase = printingArtifact.outputName.replace(/\.[^.]+$/i, '');
+        const networkMode = (activeNetworkUiAdapter.mode || '').trim();
+        if (!networkMode) {
+          raise(new Error('No network mode available for printer upload.'));
+        }
+      
+        // Build the printer host URL
+        const hostUrl = `http://${host}${port && port !== 80 ? `:${port}` : ''}`;
+
+        // Track upload progress and send via active plugin handler
+        let resolvedPlateId: number | null = null;
+      
+        const uploadResult = await uploadPrintJobWithProgress({
+          networkMode,
+          hostUrl,
+          zipBlob,
+          zipFilePath,
+          path: pathBase,
+          profileId: selectedMaterialId,
+          callbacks: {
+            onProgress: (event: PluginUploadProgressEvent) => {
+              if (isCancelRequested()) return;
+              const progress = event.percentComplete / 100;
+              const clampedProgress = Math.min(progress, 0.9999);
+              if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
+                window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
+                printingUploadProcessingHandoffTimeoutRef.current = null;
+              }
+              setPrintingSendProgress(clampedProgress);
+              setPrintingUploadDisplayProgress(clampedProgress);
+              setPrintingUploadTelemetry({
+                speed: event.uploadSpeed,
+                remaining: event.remainingTime,
+                transferred: event.transferred,
+              });
+            },
+            onStatusUpdate: (update) => {
+              if (isCancelRequested()) return;
+              if (update.stage === 'processing') {
+                setPrintingSendProgress(1);
+                setPrintingUploadDisplayProgress(1);
+                if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
+                  window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
+                }
+                printingUploadProcessingHandoffTimeoutRef.current = window.setTimeout(() => {
+                  printingUploadProcessingHandoffTimeoutRef.current = null;
+                  setPrintingUploadDialogStage('processing');
+                  setPrintingSendStageText(_(msg`Processing on device…`));
+                  setPrintingSendStatusText(formatUploadCompleteProcessing(_, activeNetworkUiAdapter.displayName));
+                  setPrintingUploadTelemetry(null);
+                  setPrintingDeviceProcessingStartedAtMs(Date.now());
+                }, 220);
+              } else if (update.stage === 'error') {
+                if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
+                  window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
+                  printingUploadProcessingHandoffTimeoutRef.current = null;
+                }
+                setPrintingSendStatusText(formatSendFailed(_, update.error || update.message));
+                setPrintingSendStageText(_(msg`Upload failed`));
+                setPrintingUploadDialogStage('failed');
+                setPrintingUploadTelemetry(null);
+                setPrintingSendProgress(0);
+                setPrintingUploadDisplayProgress(0);
+              }
+            },
+            onComplete: (plateId) => {
+              if (isCancelRequested()) return;
+              resolvedPlateId = plateId;
+            },
+          },
         });
 
         throwIfCanceled();
-      }
 
-      if (resolvedPlateId) {
-        setPrintingReadyPlateId(resolvedPlateId);
-      }
+        if (!uploadResult.ok) {
+          raise(new Error('Upload failed on printer backend'));
+        }
 
-      if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
-        window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
-        printingUploadProcessingHandoffTimeoutRef.current = null;
-      }
+        const startedAt = Date.now();
+        const timeoutMs = 10 * 60 * 1000;
+        const pollMs = 1250;
+        let metadataReady = false;
+        let pollFailureCount = 0;
 
-      if (metadataReady) {
-        setPrintingSendProgress(1);
-        setPrintingUploadDisplayProgress(1);
-        setPrintingSendStageText(_(msg`Ready to print`));
-        setPrintingUploadDialogStage('ready');
-        setPrintingDeviceProcessingStartedAtMs(null);
-        setPrintingUploadTelemetry(null);
-        setPrintingSendStatusText(formatImportComplete(_, resolvedPlateId));
-      } else {
-        setPrintingSendProgress(1);
-        setPrintingUploadDisplayProgress(1);
-        setPrintingSendStageText(_(msg`Device still processing`));
+        while ((Date.now() - startedAt) < timeoutMs) {
+          throwIfCanceled();
+          // A cancel thrown inside the poll counts as a failed poll; the check after the
+          // wait below is the one that ends the loop.
+          const poll = await attemptAsync(async () => {
+            const responseReady = await pluginNetworkFetch({
+              pluginId: printingMonitoringAdapter.pluginId,
+              operation: platesListOperation,
+              ipAddress: host,
+              port,
+              plateId: resolvedPlateId,
+              jobName: pathBase,
+            });
+
+            const readyPayload = await readJsonObject(responseReady);
+            const matchedPlate = readyPayload?.matchedPlate as Record<string, unknown> | null | undefined;
+            const matchedPlateId = Number(
+              (matchedPlate as any)?.PlateID
+              ?? (matchedPlate as any)?.plateId
+              ?? (matchedPlate as any)?.plate_id
+              ?? (matchedPlate as any)?.id,
+            );
+            if (!resolvedPlateId && Number.isFinite(matchedPlateId) && matchedPlateId > 0) {
+              resolvedPlateId = matchedPlateId;
+            }
+
+            throwIfCanceled();
+
+            return readyPayload?.metadataReady === true;
+          });
+          if (poll.ok) {
+            metadataReady = poll.value;
+            pollFailureCount = 0;
+
+            if (metadataReady) {
+              break;
+            }
+          } else {
+            pollFailureCount += 1;
+            if (pollFailureCount >= 6) {
+              raise(new Error('Lost connection while waiting for device processing.'));
+            }
+          }
+
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, pollMs);
+          });
+
+          throwIfCanceled();
+        }
+
+        if (resolvedPlateId) {
+          setPrintingReadyPlateId(resolvedPlateId);
+        }
+
+        if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
+          window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
+          printingUploadProcessingHandoffTimeoutRef.current = null;
+        }
+
+        if (metadataReady) {
+          setPrintingSendProgress(1);
+          setPrintingUploadDisplayProgress(1);
+          setPrintingSendStageText(_(msg`Ready to print`));
+          setPrintingUploadDialogStage('ready');
+          setPrintingDeviceProcessingStartedAtMs(null);
+          setPrintingUploadTelemetry(null);
+          setPrintingSendStatusText(formatImportComplete(_, resolvedPlateId));
+        } else {
+          setPrintingSendProgress(1);
+          setPrintingUploadDisplayProgress(1);
+          setPrintingSendStageText(_(msg`Device still processing`));
+          setPrintingUploadDialogStage('failed');
+          setPrintingDeviceProcessingStartedAtMs(null);
+          setPrintingUploadTelemetry(null);
+          setPrintingSendStatusText(formatUploadStillProcessing(_, resolvedPlateId));
+        }
+      });
+      if (!outcome.ok) {
+        const error = outcome.error;
+        if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
+          window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
+          printingUploadProcessingHandoffTimeoutRef.current = null;
+        }
+        const message = error instanceof Error ? error.message : _(msg`Unknown error`);
+        const canceled = printingSendCancelRequestedRef.current || /cancel|abort/i.test(message);
+        if (canceled) {
+          setPrintingSendStatusText(_(msg`Upload canceled. You can retry when ready.`));
+          setPrintingSendStageText(_(msg`Upload canceled`));
+        } else {
+          setPrintingSendStatusText(formatSendFailed(_, message));
+          setPrintingSendStageText(_(msg`Upload failed`));
+        }
         setPrintingUploadDialogStage('failed');
         setPrintingDeviceProcessingStartedAtMs(null);
         setPrintingUploadTelemetry(null);
-        setPrintingSendStatusText(formatUploadStillProcessing(_, resolvedPlateId));
+        setPrintingSendProgress(0);
+        setPrintingUploadDisplayProgress(0);
       }
-    } catch (error) {
-      if (printingUploadProcessingHandoffTimeoutRef.current !== null) {
-        window.clearTimeout(printingUploadProcessingHandoffTimeoutRef.current);
-        printingUploadProcessingHandoffTimeoutRef.current = null;
-      }
-      const message = error instanceof Error ? error.message : _(msg`Unknown error`);
-      const canceled = printingSendCancelRequestedRef.current || /cancel|abort/i.test(message);
-      if (canceled) {
-        setPrintingSendStatusText(_(msg`Upload canceled. You can retry when ready.`));
-        setPrintingSendStageText(_(msg`Upload canceled`));
-      } else {
-        setPrintingSendStatusText(formatSendFailed(_, message));
-        setPrintingSendStageText(_(msg`Upload failed`));
-      }
-      setPrintingUploadDialogStage('failed');
-      setPrintingDeviceProcessingStartedAtMs(null);
-      setPrintingUploadTelemetry(null);
-      setPrintingSendProgress(0);
-      setPrintingUploadDisplayProgress(0);
-    } finally {
+    }, () => {
       setPrintingSendBusy(false);
       printingSendCancelRequestedRef.current = false;
-    }
+    });
   }, [
     _,
     activeNetworkUiAdapter,
@@ -5490,6 +5228,7 @@ export default function Home() {
     printingMonitoringAdapter.pluginId,
     printingTargetMaterialOptions,
     slicedLayerHeightMm,
+    setPrintingTargetDeviceId,
   ]);
 
   const handleSendToPrinter = React.useCallback(async () => {
@@ -5523,6 +5262,8 @@ export default function Home() {
     printingArtifact,
     printingTargetDevice,
     requiresRemoteMaterialSelectionForUpload,
+    setPrintingTargetPickerMode,
+    setPrintingTargetPickerOpen,
   ]);
 
   const handleCancelSendToPrinter = React.useCallback(() => {
@@ -5533,7 +5274,7 @@ export default function Home() {
     setPrintingSendStatusText(_(msg`Canceling upload…`));
 
     if (activeNetworkUiAdapter?.pluginId === 'athena') {
-      void import('../../plugins/athena/network')
+      void importAthenaNetwork()
         .then((mod) => {
           if (typeof mod.abortUpload === 'function') {
             mod.abortUpload();
@@ -5547,7 +5288,8 @@ export default function Home() {
 
   const handlePrintNow = React.useCallback(async () => {
     if (!activePrinterProfile || !printingTargetDevice) return;
-    if (!printingMonitoringAdapter.pluginId || !printingMonitoringAdapter.operations?.start) return;
+    const startOperation = printingMonitoringAdapter.operations?.start;
+    if (!printingMonitoringAdapter.pluginId || !startOperation) return;
     if (printingTargetDevice.connected !== true) return;
     if (!printingReadyPlateId) return;
 
@@ -5563,36 +5305,40 @@ export default function Home() {
     setPrintingUploadDialogStage('starting');
     setPrintingDeviceProcessingStartedAtMs(null);
 
-    try {
-      const response = await pluginNetworkFetch({
-        pluginId: printingMonitoringAdapter.pluginId,
-        operation: printingMonitoringAdapter.operations.start,
-        ipAddress: host,
-        port,
-        plateId: printingReadyPlateId,
-      });
+    await withCleanupAsync(async () => {
+      const outcome = await attemptAsync(async () => {
+        const response = await pluginNetworkFetch({
+          pluginId: printingMonitoringAdapter.pluginId,
+          operation: startOperation,
+          ipAddress: host,
+          port,
+          plateId: printingReadyPlateId,
+        });
 
-      const payload = await readJsonObject(response);
-      if (response.ok && payload?.ok === true) {
-        setPrintingSendStageText(_(msg`Print started`));
-        setPrintingUploadDialogStage('started');
-        setPrintingSendStatusText(formatPrintStarted(_, printingReadyPlateId));
-        setPrintingUploadDialogOpen(false);
-        openPrintingMonitorForTargetDevice(printingTargetDevice.id);
-      } else {
-        const reason = typeof payload?.error === 'string' ? payload.error : `HTTP ${response.status}`;
+        const payload = await readJsonObject(response);
+        if (response.ok && payload?.ok === true) {
+          setPrintingSendStageText(_(msg`Print started`));
+          setPrintingUploadDialogStage('started');
+          setPrintingSendStatusText(formatPrintStarted(_, printingReadyPlateId));
+          setPrintingUploadDialogOpen(false);
+          openPrintingMonitorForTargetDevice(printingTargetDevice.id);
+        } else {
+          const reason = typeof payload?.error === 'string' ? payload.error : `HTTP ${response.status}`;
+          setPrintingSendStageText(_(msg`Start print failed`));
+          setPrintingUploadDialogStage('failed');
+          setPrintingSendStatusText(formatPrintStartFailed(_, reason));
+        }
+      });
+      if (!outcome.ok) {
+        const error = outcome.error;
+        const message = error instanceof Error ? error.message : _(msg`Unknown error`);
         setPrintingSendStageText(_(msg`Start print failed`));
         setPrintingUploadDialogStage('failed');
-        setPrintingSendStatusText(formatPrintStartFailed(_, reason));
+        setPrintingSendStatusText(formatPrintStartFailed(_, message));
       }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : _(msg`Unknown error`);
-      setPrintingSendStageText(_(msg`Start print failed`));
-      setPrintingUploadDialogStage('failed');
-      setPrintingSendStatusText(formatPrintStartFailed(_, message));
-    } finally {
+    }, () => {
       setPrintingPrintNowBusy(false);
-    }
+    });
   }, [_, activePrinterProfile, openPrintingMonitorForTargetDevice, printingMonitoringAdapter.operations, printingMonitoringAdapter.pluginId, printingReadyPlateId, printingTargetDevice]);
 
 
@@ -5618,6 +5364,7 @@ export default function Home() {
   const handleModelListContextMenu = React.useCallback((modelId: string, position: { x: number; y: number }) => {
     // Right-clicking a model row should target that model first.
     if (!scene.selectedModelIds.includes(modelId)) {
+      setSelectedBodies([]);
       scene.selectModel(modelId, 'single');
     }
     setEditorContextMenuPos(position);
@@ -5638,19 +5385,48 @@ export default function Home() {
   }, []);
 
   const handleModelSelection = React.useCallback((modelId: string, mode: 'single' | 'toggle' | 'add' = 'single') => {
+    // Selecting the model itself means the whole 3MF; a body is only ever chosen
+    // explicitly, from its own row.
+    setSelectedBodies([]);
     scene.selectModel(modelId, mode);
   }, [scene]);
 
+  // A body row selects its model too, so the canvas and menu agree on what is
+  // being worked on.
+  // A body selection belongs to the Models panel's Prepare workflow; leaving that
+  // mode returns to selecting the whole model, which is what Export and Printing act on.
+  React.useEffect(() => {
+    if (scene.mode !== 'prepare') {
+      setSelectedBodies([]);
+    }
+  }, [scene.mode]);
+
+  const handleSelectBody = React.useCallback((modelId: string, bodyIndex: number, mode: 'single' | 'toggle') => {
+    setSelectedBodies((prev) => {
+      if (mode === 'single') return [{ modelId, bodyIndex }];
+      const exists = prev.some((entry) => entry.modelId === modelId && entry.bodyIndex === bodyIndex);
+      return exists
+        ? prev.filter((entry) => !(entry.modelId === modelId && entry.bodyIndex === bodyIndex))
+        : [...prev, { modelId, bodyIndex }];
+    });
+    scene.selectModel(modelId, 'single');
+  }, [scene]);
+
+  const handleCloseBodyDrawer = React.useCallback((modelId: string) => {
+    setSelectedBodies((prev) => prev.filter((entry) => entry.modelId !== modelId));
+  }, []);
+
   const handleModelRangeSelection = React.useCallback((ids: string[], activeId: string, mode: 'replace' | 'add' = 'replace') => {
     if (ids.length === 0) return;
+    setSelectedBodies([]);
 
     if (mode === 'add') {
       scene.setSelectedModelIds((prev) => Array.from(new Set([...prev, ...ids])));
     } else {
       scene.setSelectedModelIds(ids);
     }
-    scene.setActiveModelId(activeId);
-  }, [scene]);
+    setActiveModelId(activeId);
+  }, [scene, setActiveModelId]);
 
   const handleGroupSelection = React.useCallback((groupId: string, mode: 'single' | 'add' = 'single') => {
     scene.selectGroup(groupId, mode);
@@ -5692,9 +5468,11 @@ export default function Home() {
         setHolePunchHoverPlacement(null);
         return;
       }
+      setSelectedBodies([]);
       scene.clearModelSelection();
       return;
     }
+    setSelectedBodies([]);
     scene.selectModel(modelId, options?.selectionMode ?? 'single');
   }, [scene, selectedHolePunchPlacementIds.length, transformMgr.transformMode]);
 
@@ -5733,8 +5511,8 @@ export default function Home() {
     const preferredActiveId = deduped.includes(scene.activeModelId ?? '')
       ? scene.activeModelId
       : deduped[0];
-    scene.setActiveModelId(preferredActiveId);
-  }, [scene]);
+    setActiveModelId(preferredActiveId);
+  }, [scene, setActiveModelId]);
 
   const isFiniteNumber = React.useCallback((n: number) => Number.isFinite(n) && !Number.isNaN(n), []);
 
@@ -5848,7 +5626,7 @@ export default function Home() {
         }
       : null;
 
-    const pendingTransform = transformMgr.pendingTransformRef.current;
+    const pendingTransform = pendingTransformRef.current;
     const afterTransform = explicitAfter ?? (
       (
         scene.activeModelId === pending.modelId
@@ -5913,7 +5691,7 @@ export default function Home() {
     pendingTransformHistoryRef.current = null;
     transformHistoryCommitRequestedRef.current = false;
     return true;
-  }, [captureTransformSupportSnapshot, invalidatePendingTransformHistory, isFiniteTransform, scene, transformMgr.pendingTransformRef, transformMgr.transform, transformsApproximatelyEqual]);
+  }, [captureTransformSupportSnapshot, invalidatePendingTransformHistory, isFiniteTransform, scene, pendingTransformRef, transformMgr.transform, transformsApproximatelyEqual]);
 
   const scheduleCommitPendingTransformHistory = React.useCallback((frameDelay = 1) => {
     const scheduledNonce = ++transformHistoryCommitNonceRef.current;
@@ -5946,6 +5724,14 @@ export default function Home() {
   // setters exist further down this component.
   const historyOriginRef = React.useRef<HistoryOrigin>({ appMode: 'prepare', transformMode: 'select' });
   const restoreHistoryOriginRef = React.useRef<(origin: HistoryOrigin) => void>(() => {});
+  /**
+   * The undone entry's selection, applied once the entry's own changes have rendered,
+   * and the selection when it was undone: an entry that restores its own (a scene
+   * snapshot) has moved it by then, and is left to it.
+   */
+  const pendingHistorySelectionRef = React.useRef<{ saved: HistorySelection | undefined; before: HistorySelection | undefined } | null>(null);
+  /** Set when an undo moved the selection, so the camera follows once it has. */
+  const historyFocusPendingRef = React.useRef(false);
 
   React.useEffect(() => setHistoryOriginProvider(() => historyOriginRef.current), []);
 
@@ -5956,6 +5742,10 @@ export default function Home() {
       // Transform gizmo is up should put the Cut tool back, not silently reshape
       // geometry the current tool can't even show.
       if (action.origin) restoreHistoryOriginRef.current(action.origin);
+      pendingHistorySelectionRef.current = {
+        saved: action.origin?.selection,
+        before: historyOriginRef.current.selection,
+      };
 
       pendingHistoryTransformResyncRef.current = true;
       invalidatePendingTransformHistory();
@@ -6035,8 +5825,8 @@ export default function Home() {
 
     pendingHistoryTransformResyncRef.current = false;
     invalidatePendingTransformHistory();
-    transformMgr.pendingTransformRef.current = null;
-    transformMgr.setIsTransforming(false);
+    pendingTransformRef.current = null;
+    setIsTransforming(false);
 
     cancelPendingHistoryTransformResyncFrames();
     const token = ++historyTransformResyncTokenRef.current;
@@ -6083,8 +5873,8 @@ export default function Home() {
     isFiniteTransform,
     scene.activeModel,
     scene.activeModelId,
-    transformMgr.pendingTransformRef,
-    transformMgr.setIsTransforming,
+    pendingTransformRef,
+    setIsTransforming,
     transformMgr.transformHook,
   ]);
 
@@ -6222,6 +6012,29 @@ export default function Home() {
       };
     };
 
+    if (action.startsWith('assign-material:')) {
+      const materialProfileId = action.slice('assign-material:'.length) || null;
+      if (editorContextMenuTargetIds.length > 0) {
+        const material = multiTankMaterialChoices.find((entry) => entry.id === materialProfileId);
+        const bodyTargets = liveSelectedBodies.filter((entry) => editorContextMenuTargetIds.includes(entry.modelId));
+        if (bodyTargets.length > 0) {
+          const byModel = new Map<string, number[]>();
+          for (const entry of bodyTargets) {
+            const list = byModel.get(entry.modelId);
+            if (list) list.push(entry.bodyIndex);
+            else byModel.set(entry.modelId, [entry.bodyIndex]);
+          }
+          for (const [modelId, bodyIndices] of byModel) {
+            scene.setModelBodyMaterial(modelId, bodyIndices, materialProfileId, material?.color);
+          }
+        } else {
+          scene.setModelMaterialProfile(editorContextMenuTargetIds, materialProfileId, material?.color);
+        }
+      }
+      closeEditorContextMenu();
+      return;
+    }
+
     switch (action) {
       case 'supports-toggle-curve': {
         const state = getSupportSnapshot();
@@ -6288,7 +6101,7 @@ export default function Home() {
           modelIds: scene.models.map((model) => model.id),
           selectedModelIds: scene.selectedModelIds,
           activeModelId: scene.activeModelId,
-        }, scene.deleteModels);
+        }, deleteModels);
         break;
       case 'copy':
         if (scene.selectedModelIds.length > 0) {
@@ -6305,30 +6118,7 @@ export default function Home() {
         }, scene.cutSelectedModels);
         break;
       case 'paste': {
-        const pastedIds = scene.pasteCopiedModelsAutoArrange(arrangeSpacingMm);
-        if (pastedIds.length > 0 && printingEstimatedResinMlRef.current != null) {
-          const pastedModel = scene.models.find((m) => pastedIds.includes(m.id));
-          if (pastedModel) {
-            const geom = pastedModel.geometry.geometry;
-            const pos = geom.getAttribute('position');
-            const idx = geom.getIndex();
-            const sourceKey = String(geom.userData?.resinVolumeSourceKey ?? geom.uuid);
-            const posVer = (pos as { version?: number; data?: { version?: number } }).version
-              ?? (pos as { version?: number; data?: { version?: number } }).data?.version ?? 0;
-            const idxVer = (idx as { version?: number } | null)?.version ?? 0;
-            const cacheKey = `${sourceKey}:${posVer}:${idxVer}`;
-            const cachedMl = printingBaseResinMlCacheRef.current.get(cacheKey) ?? null;
-            if (cachedMl != null) {
-              const sx = Math.abs(pastedModel.transform.scale.x || 1);
-              const sy = Math.abs(pastedModel.transform.scale.y || 1);
-              const sz = Math.abs(pastedModel.transform.scale.z || 1);
-              const addedMl = cachedMl * sx * sy * sz;
-              const nextTotal = (printingEstimatedResinMlRef.current - supportAndRaftResinMl) + addedMl + supportAndRaftResinMl;
-              printingEstimatedResinMlRef.current = nextTotal;
-              setPrintingEstimatedResinMl(nextTotal);
-            }
-          }
-        }
+        scene.pasteCopiedModelsAutoArrange(arrangeSpacingMm);
         break;
       }
       case 'undo-repairs': {
@@ -6410,21 +6200,30 @@ export default function Home() {
         break;
     }
     closeEditorContextMenu();
-  }, [arrangeSpacingMm, closeEditorContextMenu, scene]);
+  }, [
+    arrangeSpacingMm,
+    closeEditorContextMenu,
+    editorContextMenuSupportTarget,
+    editorContextMenuTargetIds,
+    liveSelectedBodies,
+    multiTankMaterialChoices,
+    scene,
+    deleteModels,
+  ]);
 
   React.useEffect(() => {
     const refreshHistoryDebug = () => {
+      // The panel is the only reader, and this copies up to 600 events into
+      // React state — a root re-render of this component on every push, even
+      // with the panel closed.
+      if (!isHistoryDebugOpenRef.current) return;
       setHistoryDebugEvents(getHistoryDebugEvents());
       setHistoryStackCounts({ undo: getUndoCount(), redo: getRedoCount() });
-      // Sizes only while the panel is open: both walk every entry, and the debug
-      // log updates on every push.
-      if (isHistoryDebugOpenRef.current) {
-        setHistoryStackBytes(getHistoryStackBytes());
-        setSceneSnapshotBytes(getSceneSnapshotRegistryBytes());
-      }
+      setHistoryStackBytes(getHistoryStackBytes());
+      setSceneSnapshotBytes(getSceneSnapshotRegistryBytes());
     };
 
-    refreshHistoryDebug();
+    if (isHistoryDebugOpenRef.current) refreshHistoryDebug();
 
     const unsubHistory = subscribeHistory(refreshHistoryDebug);
     const unsubHistoryDebug = subscribeHistoryDebug(refreshHistoryDebug);
@@ -6437,8 +6236,11 @@ export default function Home() {
 
   React.useEffect(() => {
     isHistoryDebugOpenRef.current = isHistoryDebugOpen;
+    setHistoryDebugDetailsEnabled(isHistoryDebugOpen);
     // Opening the panel must not wait for the next push to show a number.
     if (isHistoryDebugOpen) {
+      setHistoryDebugEvents(getHistoryDebugEvents());
+      setHistoryStackCounts({ undo: getUndoCount(), redo: getRedoCount() });
       setHistoryStackBytes(getHistoryStackBytes());
       setSceneSnapshotBytes(getSceneSnapshotRegistryBytes());
     }
@@ -6507,6 +6309,7 @@ export default function Home() {
     let wasSliceMetrics = false;
     let wasPrintMonitor = false;
     let wasPrintRtsp = false;
+    let wasRenderProfiler = false;
 
     const unsubscribe = hotkeyStore.subscribe((state) => {
       const isDiagnosticsActive = isActionActiveSync('DEBUG', 'DIAGNOSTICS');
@@ -6515,6 +6318,7 @@ export default function Home() {
       const isSliceMetricsActive = isActionActiveSync('DEBUG', 'SLICE_METRICS');
       const isPrintMonitorActive = isActionActiveSync('DEBUG', 'PRINT_MONITOR');
       const isPrintRtspActive = isActionActiveSync('DEBUG', 'PRINT_RTSP');
+      const isRenderProfilerActive = isActionActiveSync('DEBUG', 'RENDER_PROFILER');
 
       if (isDiagnosticsActive && !wasDiagnostics) {
         setIsDiagnosticsOpen((prev) => !prev);
@@ -6540,6 +6344,9 @@ export default function Home() {
           setIsPrintingMonitorRtspDebugOpen((prev) => !prev);
         }
       }
+      if (isRenderProfilerActive && !wasRenderProfiler) {
+        toggleRenderProfilerEnabled();
+      }
 
       wasDiagnostics = isDiagnosticsActive;
       wasHistory = isHistoryActive;
@@ -6547,6 +6354,7 @@ export default function Home() {
       wasSliceMetrics = isSliceMetricsActive;
       wasPrintMonitor = isPrintMonitorActive;
       wasPrintRtsp = isPrintRtspActive;
+      wasRenderProfiler = isRenderProfilerActive;
     });
 
     return unsubscribe;
@@ -6623,20 +6431,6 @@ export default function Home() {
         return;
       }
 
-      const shouldSuppressAutoLiftDuringSync =
-        scene.activeModel.ignoreAutoLift && displayActiveModelId !== scene.activeModelId;
-      const shouldDisableAutoSnap =
-        shouldSuppressAutoLiftDuringSync || scene.activeModel.manualZMoveOverride === true;
-
-      // Some imported models need to keep their stored transform when first synced into
-      // the live transform manager. Only suppress auto-lift for that initial sync pass;
-      // once synchronized, the Modify tab settings should work normally again.
-      if (shouldDisableAutoSnap) {
-        transformMgr.transformHook.setAutoSnapEnabled(false);
-      } else {
-        transformMgr.transformHook.setAutoSnapEnabled(true);
-      }
-
       // 1. Update transform manager to match model ONLY if different
       // This prevents infinite loop when model object reference changes but values are same
       const currentT = transformMgr.transform;
@@ -6675,7 +6469,7 @@ export default function Home() {
     // transient values (pendingTransformRef is set from SceneCanvas drag updates).
     // If isTransforming ever lingers true without a pending gizmo payload, we still
     // need manual Transform panel edits to persist and reflow support geometry.
-    if (transformMgr.isTransforming && transformMgr.pendingTransformRef.current) return;
+    if (transformMgr.isTransforming && pendingTransformRef.current) return;
 
     // Skip if handleTransformEnd already flushed the final transform synchronously.
     // The persistence effect would otherwise re-apply the delta because React state
@@ -6688,7 +6482,7 @@ export default function Home() {
     // Mirror mode/session writes model transforms explicitly through raw scene
     // updates. Persistence during this window can race and re-apply stale
     // reflected transforms after finalize.
-    if (transformMgr.transformMode === 'mirror' || mirror.mirrorSessionRef.current) {
+    if (transformMgr.transformMode === 'mirror' || mirrorSessionRef.current) {
       return;
     }
 
@@ -6731,11 +6525,25 @@ export default function Home() {
         Math.abs(current.rotation.y - modelTransform.rotation.y) > EPSILON ||
         Math.abs(current.rotation.z - modelTransform.rotation.z) > EPSILON;
       const scaleChanged = current.scale.distanceToSquared(modelTransform.scale) > EPSILON;
+      /**
+       * Only a transform that is not a rigid translation changes the supports'
+       * relation to the model: rotation and scale re-resolve contacts against the
+       * surface. A plain drag is a translation, and its undo step is the same
+       * delta — so it needs the two transforms, not a second copy of a
+       * 20,000-entity support store. Two clones per gesture is what made the
+       * pointerup of a drag hitch.
+       *
+       * A Z change counts too, but only on the gesture's first update: that is
+       * the one moment the store still holds the pre-drag state, so a snapshot
+       * taken there is exact. Later updates take the delta path.
+       */
+      const zChanged = Math.abs(current.position.z - modelTransform.position.z) > EPSILON;
+      const needsSupportState = rotChanged || scaleChanged || zChanged;
 
       if (posChanged || rotChanged || scaleChanged) {
         const pending = pendingTransformHistoryRef.current;
         if (!pending || pending.modelId !== scene.activeModelId) {
-          const beforeSupportSnapshot = captureTransformSupportSnapshot();
+          const beforeSupportSnapshot = needsSupportState ? captureTransformSupportSnapshot() : null;
           pendingTransformHistoryRef.current = {
             modelId: scene.activeModelId,
             before: {
@@ -6749,7 +6557,7 @@ export default function Home() {
               scale: current.scale.clone(),
             },
             description: pending?.description,
-            supportBefore: beforeSupportSnapshot.support,
+            supportBefore: beforeSupportSnapshot?.support,
           };
         } else {
           pending.after = {
@@ -6759,13 +6567,12 @@ export default function Home() {
           };
         }
 
-        const isDirectTransformPath = !transformMgr.pendingTransformRef.current;
+        const isDirectTransformPath = !pendingTransformRef.current;
         scene.updateModelTransform(scene.activeModelId, current);
 
-        const afterSupportSnapshot = captureTransformSupportSnapshot();
         const pendingAfter = pendingTransformHistoryRef.current;
-        if (pendingAfter && pendingAfter.modelId === scene.activeModelId) {
-          pendingAfter.supportAfter = afterSupportSnapshot.support;
+        if (needsSupportState && pendingAfter && pendingAfter.modelId === scene.activeModelId) {
+          pendingAfter.supportAfter = captureTransformSupportSnapshot().support;
         }
 
         if (isDirectTransformPath) {
@@ -6813,17 +6620,17 @@ export default function Home() {
   // Keep this callback stable during active drags to avoid callback-identity
   // churn feeding back into gizmo drag listeners/effects.
   const handleTransformChange = React.useCallback((pos: THREE.Vector3, rot: THREE.Euler, scl: THREE.Vector3) => {
-    transformMgr.setIsTransforming(true);
+    setIsTransforming(true);
     if (isScaleGestureRef.current) {
-      // Scale gizmos already preserve the starting bottom; auto-snap would replace that Z.
-      transformMgr.pendingTransformRef.current = { pos: pos.clone(), rot: rot.clone(), scl: scl.clone() };
+      // Scale gizmos already hold the starting bottom; the live snap would recompute the same Z.
+      pendingTransformRef.current = { pos: pos.clone(), rot: rot.clone(), scl: scl.clone() };
       transformMgr.transformHook.setPosition(pos.x, pos.y, pos.z);
       transformMgr.transformHook.setRotation(rot.x, rot.y, rot.z);
       transformMgr.transformHook.setScale(scl.x, scl.y, scl.z);
       return;
     }
-    transformMgr.onTransformChange(pos, rot, scl);
-  }, [transformMgr.onTransformChange, transformMgr.pendingTransformRef, transformMgr.setIsTransforming, transformMgr.transformHook]);
+    onTransformChange(pos, rot, scl);
+  }, [onTransformChange, pendingTransformRef, setIsTransforming, transformMgr.transformHook]);
 
   // 3. Slicing (Global context - operates on scene bounds, not just active model)
   const hasAnyEntries = React.useCallback((record: Record<string, unknown>) => {
@@ -6858,33 +6665,7 @@ export default function Home() {
   // Compute an accurate max Z from actual geometry vertices to match the slicing
   // engine's own max-Z computation.  The legacy sceneBounds path uses
   // Box3.applyMatrix4 which overestimates the envelope for rotated models.
-  const accurateMaxZ = React.useMemo(() => {
-    let maxZ = 0;
-    for (const model of slicingModels) {
-      const position = model.geometry.geometry.getAttribute('position');
-      if (!position) continue;
-      const center = model.geometry.center;
-      const t = model.transform;
-      const matrix = new THREE.Matrix4().compose(
-        t.position,
-        quaternionFromGlobalEuler(t.rotation),
-        t.scale,
-      );
-      const me = matrix.elements;
-      // worldZ = me[2]*vcx + me[6]*vcy + me[10]*vcz + me[14]
-      const a = me[2], b = me[6], c = me[10], d = me[14];
-      const src = position.array as Float32Array | number[];
-      const count = position.count;
-      for (let i = 0; i < count; i++) {
-        const vx = src[i * 3] - center.x;
-        const vy = src[i * 3 + 1] - center.y;
-        const vz = src[i * 3 + 2] - center.z;
-        const worldZ = a * vx + b * vy + c * vz + d;
-        if (worldZ > maxZ) maxZ = worldZ;
-      }
-    }
-    return maxZ;
-  }, [slicingModels]);
+  const accurateMaxZ = React.useMemo(() => modelsWorldMaxZ(slicingModels), [slicingModels]);
 
   const fallbackZRange = React.useMemo(() => ({
     min: hasSupportOrRaftGeometry ? 0 : (scene.sceneBounds?.min.z ?? 0),
@@ -7110,13 +6891,17 @@ export default function Home() {
 
   // Populate the import/export manager deps now that the slicing manager and the
   // select-all model state exist (breaks the TDZ/dependency cycle, mirrors the
-  // hollowing manager). Render-time assignment so mount-time effects see real values.
-  importExportDepsRef.current = {
-    isDesktopRuntime,
-    slicing: { layerIndex: slicing.layerIndex, setLayerIndex: slicing.setLayerIndex },
-    isSelectAllModelsActive,
-    setIsSelectAllModelsActive,
-  };
+  // hollowing manager). An insertion effect runs before every layout and passive
+  // effect of the commit, children's included, so mount-time effects see real values;
+  // assigned in render, it would keep Home out of the React Compiler.
+  React.useInsertionEffect(() => {
+    importExportDepsRef.current = {
+      isDesktopRuntime,
+      slicing: { layerIndex: slicing.layerIndex, setLayerIndex: slicing.setLayerIndex },
+      isSelectAllModelsActive,
+      setIsSelectAllModelsActive,
+    };
+  });
 
   React.useEffect(() => {
     const targetMicron = Math.max(1, Math.round(crossSectionLayerHeightMm * 1000));
@@ -7160,6 +6945,7 @@ export default function Home() {
     }
 
     previousSceneModeRef.current = currentMode;
+    setPreviousSceneMode(currentMode);
   }, [scene.mode, scene.activeModelId, scene.setSelectedModelIds, slicing.layerIndex, slicing.numLayers, slicing.setLayerIndex]);
 
 
@@ -7167,7 +6953,7 @@ export default function Home() {
   React.useEffect(() => {
     if (scene.models.length === 0 && scene.mode === 'printing') {
       // Reset to prepare mode if we delete the last model while in printing
-      scene.setMode('prepare');
+      setMode('prepare');
       slicedPlates.clear();
     }
   }, [scene.models.length, scene.mode, scene, slicedPlates]);
@@ -7182,7 +6968,7 @@ export default function Home() {
       isProfileModalOpenRef.current = isOpen;
       if (!isOpen && pendingPrintingKickRef.current) {
         pendingPrintingKickRef.current = false;
-        scene.setMode('prepare');
+        setMode('prepare');
         setShowPrintingResliceModal(true);
       }
     };
@@ -7197,7 +6983,7 @@ export default function Home() {
       if (isProfileModalOpenRef.current) {
         pendingPrintingKickRef.current = true;
       } else {
-        scene.setMode('prepare');
+        setMode('prepare');
         setShowPrintingResliceModal(true);
       }
     }
@@ -7341,7 +7127,7 @@ export default function Home() {
 
   const handleModeChange = React.useCallback((nextMode: typeof scene.mode) => {
     if (scene.models.length === 0 && nextMode !== 'prepare') {
-      scene.setMode('prepare');
+      setMode('prepare');
       return;
     }
     // A sliced bed anywhere is enough to enter the printing workspace: the preview follows the
@@ -7354,8 +7140,8 @@ export default function Home() {
       setShowPrintingResliceModal(true);
       return;
     }
-    scene.setMode(nextMode);
-  }, [hasSlicedPlate, isActiveSliceStale, scene]);
+    setMode(nextMode);
+  }, [hasSlicedPlate, isActiveSliceStale, scene, setMode]);
 
   const handleAddPrinterFromOnboarding = React.useCallback(() => {
     openProfileSettingsModal('printer', { openPrinterLibrary: true });
@@ -7432,14 +7218,15 @@ export default function Home() {
   const buildVolumeBounds = React.useMemo(() => {
     if (!scene.view3dSettings.enabled) return null;
 
-    const width = scene.view3dSettings.widthMm;
-    const depth = scene.view3dSettings.depthMm;
-    const minX = scene.view3dSettings.originMode === 'front_left' ? 0 : -width * 0.5;
-    const minY = scene.view3dSettings.originMode === 'front_left' ? 0 : -depth * 0.5;
+    const { minX, minY, maxX, maxY } = plateLocalRect({
+      widthMm: scene.view3dSettings.widthMm,
+      depthMm: scene.view3dSettings.depthMm,
+      originMode: scene.view3dSettings.originMode,
+    });
 
     return new THREE.Box3(
       new THREE.Vector3(minX, minY, 0),
-      new THREE.Vector3(minX + width, minY + depth, scene.view3dSettings.maxZMm),
+      new THREE.Vector3(maxX, maxY, scene.view3dSettings.maxZMm),
     );
   }, [
     scene.view3dSettings.depthMm,
@@ -7516,6 +7303,9 @@ export default function Home() {
     ) {
       return EMPTY_SUPPORT_BOUNDS_BY_MODEL_ID;
     }
+
+    const cached = supportBoundsCache.get(supportStateSnapshot);
+    if (cached && cached.raft === raftSettingsSnapshot) return cached.bounds;
 
     const boundsByModelId = new Map<string, THREE.Box3>();
 
@@ -7640,6 +7430,7 @@ export default function Home() {
       expand(modelId, knot.pos, Math.max(0.001, (knot.diameter ?? 1.2) / 2));
     }
 
+    supportBoundsCache.set(supportStateSnapshot, { raft: raftSettingsSnapshot, bounds: boundsByModelId });
     return boundsByModelId;
   }, [
     scene.mode,
@@ -7907,16 +7698,58 @@ export default function Home() {
       suppressTransformPersistenceCycles(10);
       finalizeMirrorSessionRef.current();
     }
-    transformMgr.setTransformMode(nextMode);
-  }, [suppressTransformPersistenceCycles, transformMgr.transformMode, transformMgr.setTransformMode]);
+    setTransformMode(nextMode);
+  }, [suppressTransformPersistenceCycles, transformMgr.transformMode, setTransformMode]);
 
   // Keep the history origin mirror current, and wire the restore now that both
   // setters exist. The restore is assigned on every render (no dep array) so it
   // always closes over today's mode — a stale closure would switch to the tool
   // that was current when the effect last ran.
   React.useEffect(() => {
-    historyOriginRef.current = { appMode: scene.mode, transformMode: transformMgr.transformMode };
-  }, [scene.mode, transformMgr.transformMode]);
+    historyOriginRef.current = {
+      appMode: scene.mode,
+      transformMode: transformMgr.transformMode,
+      selection: { activeModelId: scene.activeModelId, modelIds: [...scene.selectedModelIds] },
+    };
+  }, [scene.mode, transformMgr.transformMode, scene.activeModelId, scene.selectedModelIds]);
+
+  // Bring back the models the undone entry was made on. Run on the tick the history
+  // subscriber bumps, not in the subscriber: an undo that restores a deleted model
+  // only has it in `scene.models` once that render lands.
+  // Only the tick starts this; the rest is read as it stands when it fires.
+  const restorePendingHistorySelection = React.useEffectEvent(() => {
+    const pending = pendingHistorySelectionRef.current;
+    pendingHistorySelectionRef.current = null;
+    if (!pending) return;
+    const current = { activeModelId: scene.activeModelId, modelIds: scene.selectedModelIds };
+    if (pending.before && !sameHistorySelection(pending.before, current)) {
+      historyFocusPendingRef.current = true;
+      return;
+    }
+    const byId = new Map(scene.models.map((model) => [model.id, model] as const));
+    const next = resolveHistorySelection(
+      pending.saved,
+      current,
+      (id) => {
+        const model = byId.get(id);
+        return Boolean(model) && !isSceneModelPlateLocked(model!);
+      },
+    );
+    if (!next) return;
+    scene.setSelectedModelIds(next.modelIds);
+    setActiveModelId(next.activeModelId);
+    historyFocusPendingRef.current = true;
+  });
+  React.useEffect(() => {
+    restorePendingHistorySelection();
+  }, [historyTransformResyncTick]);
+
+  // Then frame it, the way F does, once the camera controller has the new selection.
+  React.useEffect(() => {
+    if (!historyFocusPendingRef.current) return;
+    historyFocusPendingRef.current = false;
+    window.dispatchEvent(new Event('camera-fit-request'));
+  }, [scene.activeModelId, scene.selectedModelIds]);
 
   const historyOriginToolPendingRef = React.useRef(false);
 
@@ -7925,7 +7758,7 @@ export default function Home() {
       if (isAppMode(origin.appMode) && origin.appMode !== scene.mode) {
         // The workspace switch must not put back the workspace's remembered tool over this one.
         historyOriginToolPendingRef.current = isTransformMode(origin.transformMode);
-        scene.setMode(origin.appMode);
+        setMode(origin.appMode);
       }
       if (isTransformMode(origin.transformMode) && origin.transformMode !== transformMgr.transformMode) {
         setTransformModeWithMirrorFinalize(origin.transformMode);
@@ -7984,13 +7817,13 @@ export default function Home() {
 
   useDeleteHotkey();
   useCameraProjectionHotkey();
-  // The map is a ref, so it never subscribes this component: `cavityGeometryVersion`
-  // is the reactive half and has to be in the deps, or the answer is whatever it
-  // was on the last render and interior view stays available after the hollow that
-  // justified it is reset.
+  // Read from the manager's copy of the cavity map, not the ref: a ref never
+  // subscribes this component, so the answer would be whatever it was on the last
+  // render and interior view would stay available after the hollow that justified
+  // it is reset.
   const hasCavityGeometry = React.useMemo(
-    () => (scene.activeModel ? cavityGeometryByModelIdRef.current.has(scene.activeModel.id) : false),
-    [scene.activeModel, cavityGeometryVersion],
+    () => (scene.activeModel ? cavityGeometryByModelId.has(scene.activeModel.id) : false),
+    [scene.activeModel, cavityGeometryByModelId],
   );
   useInteriorViewHotkey(
     () => setInteriorView((prev) => !prev),
@@ -8014,8 +7847,8 @@ export default function Home() {
   React.useEffect(() => {
     if (scene.models.length > 0) return;
     if (scene.mode === 'prepare') return;
-    scene.setMode('prepare');
-  }, [scene.mode, scene.models.length, scene.setMode]);
+    setMode('prepare');
+  }, [scene.mode, scene.models.length, setMode]);
 
   // Visible models with unapplied hole punches and/or unapplied hollowing.
   // Hidden models are ignored entirely — they neither open the warning nor get
@@ -8032,12 +7865,12 @@ export default function Home() {
     const hollowIds: string[] = [];
     for (const model of scene.models) {
       if (!model.visible) continue;
-      const unapplied = getUnappliedModifiers(scene.getModelMeshModifiers(model.id));
+      const unapplied = getUnappliedModifiers(getModelMeshModifiers(model.id));
       if (unapplied.holePunches) holeIds.push(model.id);
       if (unapplied.hollowing) hollowIds.push(model.id);
     }
     return { holeIds, hollowIds };
-  }, [scene.models, scene.getModelMeshModifiers]);
+  }, [scene.models, getModelMeshModifiers]);
 
   const getVisibleModelIdsWithUnappliedHoles = React.useCallback(
     (): string[] => getVisibleModelIdsWithUnappliedModifiers().holeIds,
@@ -8054,9 +7887,9 @@ export default function Home() {
     if (queue.length === 0) return;
     holePunchApplyAllQueueRef.current = queue.slice(1);
     setApplyAllHolePunchProgress({ done: 0, total: queue.length });
-    scene.setActiveModelId(queue[0]);
+    setActiveModelId(queue[0]);
     setPendingHolePunchAutoApplyModelId(queue[0]);
-  }, [getVisibleModelIdsWithUnappliedHoles, scene.setActiveModelId]);
+  }, [getVisibleModelIdsWithUnappliedHoles, setActiveModelId]);
 
   // Guide the user to the per-model hole-punch UI (Support → Hollowing tool).
   const handleGoToHollowTool = React.useCallback(() => {
@@ -8064,11 +7897,11 @@ export default function Home() {
     const { holeIds, hollowIds } = getVisibleModelIdsWithUnappliedModifiers();
     const firstPending = holeIds[0] ?? hollowIds[0];
     if (firstPending) {
-      scene.setActiveModelId(firstPending);
+      setActiveModelId(firstPending);
     }
-    scene.setMode('support');
+    setMode('support');
     setTransformModeWithMirrorFinalize('hollowing');
-  }, [getVisibleModelIdsWithUnappliedModifiers, scene.setActiveModelId, scene.setMode, setTransformModeWithMirrorFinalize]);
+  }, [getVisibleModelIdsWithUnappliedModifiers, setActiveModelId, setMode, setTransformModeWithMirrorFinalize]);
 
   // The modal reports which action the user picked; the page performs it and
   // answers any waiting caller (Generate Supports). The export flow opens the
@@ -8139,7 +7972,7 @@ export default function Home() {
     const pendingIds = [...new Set([...holeIds, ...hollowIds])];
     if (pendingIds.length === 0) return Promise.resolve(true);
     if (scene.activeModelId === null || !pendingIds.includes(scene.activeModelId)) {
-      scene.setActiveModelId(pendingIds[0]);
+      setActiveModelId(pendingIds[0]);
     }
     setUnappliedModifierPromptPurpose('supports');
     unappliedHolePunchResolveRef.current = resolveUnappliedModifier;
@@ -8147,7 +7980,7 @@ export default function Home() {
     return new Promise<boolean>((resolve) => {
       pendingModifierDecisionResolve.current = resolve;
     });
-  }, [getVisibleModelIdsWithUnappliedModifiers, resolveUnappliedModifier, scene.activeModelId, scene.setActiveModelId]);
+  }, [getVisibleModelIdsWithUnappliedModifiers, resolveUnappliedModifier, scene.activeModelId, setActiveModelId]);
 
   React.useEffect(() => {
     if (scene.mode !== 'export') return;
@@ -8168,7 +8001,7 @@ export default function Home() {
       // Only nudge when the active model isn't already one that needs baking, so
       // this doesn't fight a deliberate selection or loop on re-run.
       if (scene.activeModelId === null || !unbakedHoleModelIds.includes(scene.activeModelId)) {
-        scene.setActiveModelId(unbakedHoleModelIds[0]);
+        setActiveModelId(unbakedHoleModelIds[0]);
       }
     }
 
@@ -8182,13 +8015,13 @@ export default function Home() {
     if (!scene.activeModelId) {
       const firstVisible = visibleModels[0] ?? scene.models[0];
       if (firstVisible) {
-        scene.setActiveModelId(firstVisible.id);
+        setActiveModelId(firstVisible.id);
       }
     }
 
     // Select all visible models for export workspace tinting
     scene.setSelectedModelIds(visibleIds);
-  }, [scene.mode, scene.activeModelId, scene.models, scene.setActiveModelId, getVisibleModelIdsWithUnappliedHoles, applyAllHolePunchProgress, resolveUnappliedModifier]);
+  }, [scene.mode, scene.activeModelId, scene.models, setActiveModelId, scene.setSelectedModelIds, getVisibleModelIdsWithUnappliedHoles, applyAllHolePunchProgress, resolveUnappliedModifier]);
 
 
   // Advance the "Apply to All" queue once the current model's bake settles.
@@ -8212,9 +8045,9 @@ export default function Home() {
     setApplyAllHolePunchProgress((previous) => (
       previous ? { ...previous, done: previous.done + 1 } : previous
     ));
-    scene.setActiveModelId(nextModelId);
+    setActiveModelId(nextModelId);
     setPendingHolePunchAutoApplyModelId(nextModelId);
-  }, [applyAllHolePunchProgress, isApplyingHolePunch, pendingHolePunchAutoApplyModelId, scene.setActiveModelId]);
+  }, [applyAllHolePunchProgress, isApplyingHolePunch, pendingHolePunchAutoApplyModelId, setActiveModelId]);
 
   // When entering arrange mode with exactly one visible model, auto-select it.
   React.useEffect(() => {
@@ -8268,21 +8101,18 @@ export default function Home() {
     return 'tint';
   }, [isSupportSpotlightHoldActive, scene.mode]);
 
-  const isTransitioningOutOfPrinting = scene.mode !== 'printing' && previousSceneModeRef.current === 'printing';
+  const isTransitioningOutOfPrinting = scene.mode !== 'printing' && previousSceneMode === 'printing';
 
-  const sceneClipLower = React.useMemo(() => {
-    if (isTemporarilyDisablingCrossSectionForThumbnail) return null;
-    if (!isCrossSectionEnabled) return null;
-    if (scene.mode === 'printing' || isTransitioningOutOfPrinting) return null;
-    return slicing.clipLower;
-  }, [isCrossSectionEnabled, isTemporarilyDisablingCrossSectionForThumbnail, isTransitioningOutOfPrinting, scene.mode, slicing.clipLower]);
-
-  const sceneClipUpper = React.useMemo(() => {
-    if (isTemporarilyDisablingCrossSectionForThumbnail) return null;
-    if (!isCrossSectionEnabled) return null;
-    if (scene.mode === 'printing' || isTransitioningOutOfPrinting) return null;
-    return slicing.clipUpper;
-  }, [isCrossSectionEnabled, isTemporarilyDisablingCrossSectionForThumbnail, isTransitioningOutOfPrinting, scene.mode, slicing.clipUpper]);
+  // The scene reads the clip from its own store, so a slider drag does not
+  // re-render this page. The switch below is the only thing that gates it.
+  React.useEffect(() => {
+    setSceneClipGate(
+      !isTemporarilyDisablingCrossSectionForThumbnail
+      && isCrossSectionEnabled
+      && scene.mode !== 'printing'
+      && !isTransitioningOutOfPrinting,
+    );
+  }, [isCrossSectionEnabled, isTemporarilyDisablingCrossSectionForThumbnail, isTransitioningOutOfPrinting, scene.mode]);
 
   const effectiveHoverTintStrengthForScene = React.useMemo(() => {
     return scene.mode === 'printing' ? 0 : scene.hoverTintStrength;
@@ -8307,6 +8137,24 @@ export default function Home() {
     return scene.selectedModelIds;
   }, [scene.mode, scene.selectedModelIds]);
 
+  /**
+   * The cavity map the scene reads, rebuilt only when a cavity actually changes.
+   *
+   * The ref cannot be handed to the scene directly: its identity never changes,
+   * so a consumer keyed on "the inputs moved" would never see an update. But a
+   * fresh Map per render is worse — the Prepare merged-support cache keys on this
+   * map, so every unrelated render (a tool switch, a selection) invalidated the
+   * walk and re-merged every model, which is a second of work landing on the
+   * camera transition that triggered it. The manager's copy of the map is replaced
+   * on every mutation of the ref, so it is the correct trigger.
+   */
+  const sceneCanvasCavityGeometryByModelId = React.useMemo(
+    () => new Map(
+      Array.from(cavityGeometryByModelId.entries()).map(([id, entry]) => [id, entry.geometry]),
+    ),
+    [cavityGeometryByModelId],
+  );
+
   React.useEffect(() => {
     if (scene.mode !== 'support') return;
     if (scene.activeModelId) return;
@@ -8314,9 +8162,9 @@ export default function Home() {
 
     const firstVisible = scene.models.find((model) => model.visible) ?? scene.models[0];
     if (firstVisible) {
-      scene.setActiveModelId(firstVisible.id);
+      setActiveModelId(firstVisible.id);
     }
-  }, [scene.mode, scene.activeModelId, scene.models, scene.setActiveModelId]);
+  }, [scene.mode, scene.activeModelId, scene.models, setActiveModelId]);
 
   React.useEffect(() => {
     if (scene.mode !== 'support') return;
@@ -8334,14 +8182,14 @@ export default function Home() {
 
     scene.setSelectedModelIds([keptId]);
     if (scene.activeModelId !== keptId) {
-      scene.setActiveModelId(keptId);
+      setActiveModelId(keptId);
     }
   }, [
     scene.mode,
     scene.selectedModelIds,
     scene.models,
     scene.activeModelId,
-    scene.setActiveModelId,
+    setActiveModelId,
     scene.setSelectedModelIds,
     scene.clearModelSelection,
   ]);
@@ -8372,14 +8220,14 @@ export default function Home() {
     const fallback = scene.models.find((model) => model.visible) ?? scene.models[0];
     if (!fallback) return;
 
-    scene.setActiveModelId(fallback.id);
+    setActiveModelId(fallback.id);
     scene.setSelectedModelIds([fallback.id]);
   }, [
     scene.mode,
     scene.models,
     scene.activeModelId,
     scene.selectedModelIds,
-    scene.setActiveModelId,
+    setActiveModelId,
     scene.setSelectedModelIds,
   ]);
 
@@ -8467,34 +8315,33 @@ export default function Home() {
     }
     : {};
 
-  const renderId = useRef(0);
   const postRotateLiftScheduledRef = useRef(false);
-  renderId.current++;
 
   // Glue Logic: Transform End Hook
   // When rotation ends, we must clear scan data as it invalidates the scan
-  const applyPostRotateLift = () => {
+  const applyPostRotateLift = (): ModelTransform | null => {
     if (!scene.activeModelId) {
-      transformMgr.pendingTransformRef.current = null;
-      return;
+      pendingTransformRef.current = null;
+      return null;
     }
 
     if (postRotateLiftScheduledRef.current) {
-      return;
+      return null;
     }
     postRotateLiftScheduledRef.current = true;
 
     // Run immediately: onRotateEnd already writes the latest transform into
     // pendingTransformRef, so performAutoSnap can safely use current values.
-    try {
-      transformMgr.performAutoSnap();
+    return withCleanup(() => {
+      const snapped = transformMgr.performAutoSnap(pendingTransformHistoryRef.current?.before);
       // handleTransformEnd flushes the raw rotated transform first so support
-      // geometry can catch up. Once auto-lift adjusts Z, we need to let the
-      // normal persistence effect write that lifted result back to the model.
+      // geometry can catch up. Once the reseat adjusts Z, we need to let the
+      // normal persistence effect write that result back to the model.
       transformEndFlushedRef.current = false;
-    } finally {
+      return snapped;
+    }, () => {
       postRotateLiftScheduledRef.current = false;
-    }
+    });
   };
 
   const handleTransformEnd = (
@@ -8503,6 +8350,7 @@ export default function Home() {
     options?: { skipStoreCommit?: boolean; spawnPlateForDrop?: boolean },
   ) => {
     isScaleGestureRef.current = false;
+    transformMgr.setSnapEnabled(true);
     const stampNow = () => ({ perfMs: performance.now(), epochMs: Date.now() });
     const releasePerf = performance.now();
 
@@ -8516,8 +8364,8 @@ export default function Home() {
     }
 
     if (options?.skipStoreCommit) {
-      transformMgr.setIsTransforming(false);
-      transformMgr.pendingTransformRef.current = null;
+      setIsTransforming(false);
+      pendingTransformRef.current = null;
       invalidatePendingTransformHistory();
       return;
     }
@@ -8546,33 +8394,46 @@ export default function Home() {
       updated: false,
       supportsChanged: false,
       kickstandsChanged: false,
+      supportLocalFramePreserved: false,
     };
     const expectedModelTransforms: Array<{ modelId: string; transform: ModelTransform }> = [];
+
+    // Reseat before the store write, so the committed transform is the one the
+    // model will rest at. Committing the raw rotation first and correcting it
+    // afterwards leaves the mesh and gizmo a write apart, which reads as a jump
+    // when a re-render lands between them.
+    const snappedAfter = operation === 'rotate' ? applyPostRotateLift() : null;
 
     // Flush the final model transform into the store synchronously so
     // transformSupportsForModel() recalculates all support positions before
     // we reset the visual drag-group matrix. This eliminates the 1-frame
     // flash where supports snap back to their pre-drag positions.
     if (scene.activeModelId && displayActiveModelId === scene.activeModelId) {
-      const pending = transformMgr.pendingTransformRef.current;
+      const pending = pendingTransformRef.current;
       const pendingHistory = pendingTransformHistoryRef.current;
-      const current = (
-        finalTransform && isFiniteTransform(finalTransform)
-      )
+      const current = snappedAfter
         ? {
-            position: finalTransform.position.clone(),
-            rotation: finalTransform.rotation.clone(),
-            scale: finalTransform.scale.clone(),
+            position: snappedAfter.position.clone(),
+            rotation: snappedAfter.rotation.clone(),
+            scale: snappedAfter.scale.clone(),
           }
         : (
-          pending && isFiniteTransform({ position: pending.pos, rotation: pending.rot, scale: pending.scl })
+          finalTransform && isFiniteTransform(finalTransform)
         )
           ? {
-              position: pending.pos.clone(),
-              rotation: pending.rot.clone(),
-              scale: pending.scl.clone(),
+              position: finalTransform.position.clone(),
+              rotation: finalTransform.rotation.clone(),
+              scale: finalTransform.scale.clone(),
             }
-          : transformMgr.transform;
+          : (
+            pending && isFiniteTransform({ position: pending.pos, rotation: pending.rot, scale: pending.scl })
+          )
+            ? {
+                position: pending.pos.clone(),
+                rotation: pending.rot.clone(),
+                scale: pending.scl.clone(),
+              }
+            : transformMgr.transform;
       if (isFiniteTransform(current)) {
         if (!finalTransform) {
           transformDebugTimelineRef.current.liveCalculatedAt = stampNow();
@@ -8598,6 +8459,12 @@ export default function Home() {
           rotation: current.rotation.clone(),
           scale: current.scale.clone(),
         };
+        const expectSupportTransform = scene.mode === 'prepare';
+        if (expectSupportTransform) {
+          // Set before the store write: a discrete update can flush the cache
+          // hook before this handler returns.
+          skipNextPrepareMergedSupportRebuild();
+        }
         transformCommitResult = scene.updateModelTransform(
           scene.activeModelId,
           committedTransform,
@@ -8605,6 +8472,10 @@ export default function Home() {
           spawnedPlateId ? { landedPlateId: spawnedPlateId } : undefined,
         );
         transformDebugTimelineRef.current.storeUpdatedAt = stampNow();
+
+        if (expectSupportTransform && (!transformCommitResult.updated || !transformCommitResult.supportLocalFramePreserved)) {
+          cancelPrepareMergedSupportRebuildSkip();
+        }
 
         if (transformCommitResult.updated) {
           expectedModelTransforms.push({
@@ -8678,18 +8549,17 @@ export default function Home() {
       pendingTransformHistoryRef.current.description = modelTransformLabel(operation, targetModelName);
     }
 
-    transformMgr.setIsTransforming(false);
+    setIsTransforming(false);
 
     if (operation === 'rotate') {
       islands.clearScanData();
-      applyPostRotateLift();
     } else {
-      // Scale keeps the gizmo's preserved bottom instead of running post-rotation auto-snap.
-      transformMgr.pendingTransformRef.current = null;
+      // Scale keeps the gizmo's preserved bottom instead of running post-rotation reseat.
+      pendingTransformRef.current = null;
     }
 
     if (pendingTransformHistoryRef.current && targetModelId && pendingTransformHistoryRef.current.modelId === targetModelId) {
-      const pendingTransform = transformMgr.pendingTransformRef.current;
+      const pendingTransform = pendingTransformRef.current;
       const afterFromPending = (
         pendingTransform
         && isFiniteTransform({
@@ -8733,8 +8603,16 @@ export default function Home() {
         ? !transformsApproximatelyEqual(pendingTransformHistoryRef.current.before, existingAfter)
         : false;
 
+      const afterFromSnap = snappedAfter && isFiniteTransform(snappedAfter)
+        ? {
+            position: snappedAfter.position.clone(),
+            rotation: snappedAfter.rotation.clone(),
+            scale: snappedAfter.scale.clone(),
+          }
+        : null;
+
       if (!existingAfterIsMeaningful) {
-        pendingTransformHistoryRef.current.after = afterFromFinal ?? afterFromPending ?? afterFromTransform ?? existingAfter ?? undefined;
+        pendingTransformHistoryRef.current.after = afterFromSnap ?? afterFromFinal ?? afterFromPending ?? afterFromTransform ?? existingAfter ?? undefined;
       }
 
       const afterSupportSnapshot = captureTransformSupportSnapshot();
@@ -8828,24 +8706,24 @@ export default function Home() {
   }, [captureTransformSupportSnapshot, scene]);
 
   /**
-   * Seats the models the way a single model is seated after a rotation: lowest point at the lift
-   * distance with Auto on, on the plate with it off. A model whose Z was set by hand (or that came
-   * in from a project with its own Z) is left where it is, as it would be on its own.
+   * Holds each model's own bottom through a rotation or scale. `beforeEntries` is the state the
+   * edit started from, so a run of live edits cannot drift: a model lifted for supports keeps its
+   * gap, one on the plate stays on the plate, and a project's stored height is left alone.
    */
-  const seatSelectionOnPlate = React.useCallback((
+  const holdSelectionBottoms = React.useCallback((
     entries: Array<{ id: string; transform: ModelTransform }>,
+    beforeEntries: Array<{ id: string; transform: ModelTransform }>,
   ) => {
-    const targetZ = transformMgr.autoLift ? transformMgr.liftDistance : 0;
     const modelById = new Map(scene.models.map((model) => [model.id, model]));
-    const seatable = entries.flatMap((entry) => {
+    const beforeById = new Map(beforeEntries.map((entry) => [entry.id, entry.transform]));
+    return entries.map((entry) => {
       const model = modelById.get(entry.id);
-      return model && model.manualZMoveOverride !== true ? [{ ...entry, geometry: model.geometry }] : [];
+      const before = beforeById.get(entry.id);
+      return model && before
+        ? { ...entry, transform: alignModelToLift({ ...model, transform: before }, entry.transform, transformMgr.liftDistance) }
+        : entry;
     });
-    const seated = new Map(
-      buildLiftDropUpdates(seatable, seatable.map((entry) => entry.id), targetZ).map((entry) => [entry.id, entry]),
-    );
-    return entries.map((entry) => seated.get(entry.id) ?? entry);
-  }, [scene.models, transformMgr.autoLift, transformMgr.liftDistance]);
+  }, [scene.models, transformMgr.liftDistance]);
 
   const handleGizmoTransformGroupCommit = React.useCallback((payload: {
     operation: 'move' | 'rotate' | 'scale';
@@ -8868,25 +8746,36 @@ export default function Home() {
       );
     };
 
-    const changedEntries = payload.entries
-      .filter((entry) => isFiniteTransform(entry.after) && hasMeaningfulChange(entry.before, entry.after))
-      .map((entry) => ({
-        id: entry.modelId,
-        transform: {
-          position: entry.after.position.clone(),
-          rotation: entry.after.rotation.clone(),
-          scale: entry.after.scale.clone(),
-        },
-      }));
-    // Only rotation seats the selection; scale already preserves each model's original bottom.
+    const changed = payload.entries
+      .filter((entry) => isFiniteTransform(entry.after) && hasMeaningfulChange(entry.before, entry.after));
+    const changedEntries = changed.map((entry) => ({
+      id: entry.modelId,
+      transform: {
+        position: entry.after.position.clone(),
+        rotation: entry.after.rotation.clone(),
+        scale: entry.after.scale.clone(),
+      },
+    }));
+    const beforeEntries = changed.map((entry) => ({
+      id: entry.modelId,
+      transform: {
+        position: entry.before.position.clone(),
+        rotation: entry.before.rotation.clone(),
+        scale: entry.before.scale.clone(),
+      },
+    }));
+    // Only rotation reseats the selection; scale already holds each model's original bottom.
     if (payload.operation === 'rotate' && changedEntries.length > 0) islands.clearScanData();
-    const updates = payload.operation === 'rotate' ? seatSelectionOnPlate(changedEntries) : changedEntries;
+    const updates = payload.operation === 'rotate'
+      ? holdSelectionBottoms(changedEntries, beforeEntries)
+      : changedEntries;
 
     if (updates.length === 0) {
       beginSupportDragSyncTransaction([], {
         updated: false,
         supportsChanged: false,
         kickstandsChanged: false,
+        supportLocalFramePreserved: false,
       });
       return;
     }
@@ -8918,7 +8807,7 @@ export default function Home() {
 
     setSupportRenderRefreshNonce((value) => value + 1);
     skipNextTransformEndCommitRef.current = null;
-  }, [beginSupportDragSyncTransaction, isFiniteTransform, islands, scene, seatSelectionOnPlate, transformMgr.transformHook]);
+  }, [beginSupportDragSyncTransaction, isFiniteTransform, islands, scene, holdSelectionBottoms, transformMgr.transformHook]);
 
   const commitPendingSelectionPositionHistory = React.useCallback(() => {
     const pending = pendingSelectionPositionHistoryRef.current;
@@ -9028,32 +8917,23 @@ export default function Home() {
       .filter((entry) => targetIdSet.has(entry.id));
   }, []);
 
-  const preserveSelectionBottoms = React.useCallback((
-    entries: Array<{ id: string; transform: ModelTransform }>,
-    beforeEntries: Array<{ id: string; transform: ModelTransform }>,
-  ) => {
-    const modelById = new Map(scene.models.map((model) => [model.id, model]));
-    const beforeById = new Map(beforeEntries.map((entry) => [entry.id, entry.transform]));
-    return entries.map((entry) => {
-      const model = modelById.get(entry.id);
-      const before = beforeById.get(entry.id);
-      return model && before
-        ? { ...entry, transform: preserveModelBottom({ ...model, transform: before }, entry.transform) }
-        : entry;
-    });
-  }, [scene.models]);
-
   const handlePositionSelectedModels = React.useCallback((x: number, y: number, z: number) => {
     const targetIds = getSelectionTargetIds();
     if (targetIds.length === 0) return;
 
     ensurePendingSelectionHistory(targetIds, 'move');
+    // A typed Z is a manual placement: the model keeps that height instead of
+    // tracking the lift distance.
+    const currentOrigin = getSelectionPositionOrigin(scene.models, targetIds);
+    if (!currentOrigin || Math.abs(z - currentOrigin.z) > 1e-6) {
+      setModelsAutoLift(targetIds, false);
+    }
     applySelectionPositionUpdates(buildSelectionPositionUpdates(
       scene.models,
       targetIds,
       new THREE.Vector3(x, y, z),
     ), { pushHistory: false });
-  }, [applySelectionPositionUpdates, ensurePendingSelectionHistory, getSelectionTargetIds, scene.models]);
+  }, [applySelectionPositionUpdates, ensurePendingSelectionHistory, getSelectionTargetIds, scene.models, setModelsAutoLift]);
 
   const handleRotateSelectedModels = React.useCallback((x: number, y: number, z: number) => {
     const activeModel = scene.activeModel;
@@ -9092,17 +8972,21 @@ export default function Home() {
     islands.clearScanData();
     const targetIds = getSelectionTargetIds();
     applySelectionPositionUpdates(
-      seatSelectionOnPlate(getSelectionTransformEntries(targetIds)),
+      holdSelectionBottoms(
+        getSelectionTransformEntries(targetIds),
+        getPendingSelectionStartEntries(targetIds),
+      ),
       { pushHistory: false },
     );
     commitPendingSelectionPositionHistory();
   }, [
     applySelectionPositionUpdates,
     commitPendingSelectionPositionHistory,
+    getPendingSelectionStartEntries,
     getSelectionTargetIds,
     getSelectionTransformEntries,
     islands,
-    seatSelectionOnPlate,
+    holdSelectionBottoms,
   ]);
 
   const handleScaleSelectedModels = React.useCallback((x: number, y: number, z: number) => {
@@ -9120,7 +9004,7 @@ export default function Home() {
 
     ensurePendingSelectionHistory(targetIds, 'scale');
     const beforeEntries = getPendingSelectionStartEntries(targetIds);
-    applySelectionPositionUpdates(preserveSelectionBottoms(scaleSelectionFromActive(
+    applySelectionPositionUpdates(holdSelectionBottoms(scaleSelectionFromActive(
       beforeEntries,
       activeModel.id,
       new THREE.Vector3(x, y, z),
@@ -9130,7 +9014,7 @@ export default function Home() {
     ensurePendingSelectionHistory,
     getPendingSelectionStartEntries,
     getSelectionTargetIds,
-    preserveSelectionBottoms,
+    holdSelectionBottoms,
     requestDestructiveTransformSupportDeletion,
     scene.activeModel,
   ]);
@@ -9145,9 +9029,7 @@ export default function Home() {
     const beforeEntries = getSelectionTransformEntries(targetIds);
     const resetEntries = resetSelectionTransforms(beforeEntries, { [reset]: true });
     if (reset === 'rotation') islands.clearScanData();
-    applySelectionPositionUpdates(reset === 'rotation'
-      ? seatSelectionOnPlate(resetEntries)
-      : preserveSelectionBottoms(resetEntries, beforeEntries));
+    applySelectionPositionUpdates(holdSelectionBottoms(resetEntries, beforeEntries));
   }, [
     _,
     applySelectionPositionUpdates,
@@ -9155,9 +9037,8 @@ export default function Home() {
     getSelectionTargetIds,
     getSelectionTransformEntries,
     islands,
-    preserveSelectionBottoms,
     requestDestructiveTransformSupportDeletion,
-    seatSelectionOnPlate,
+    holdSelectionBottoms,
   ]);
 
   const selectionPositionOrigin = React.useMemo(() => {
@@ -9176,27 +9057,47 @@ export default function Home() {
       selectedModelIds: scene.selectedModelIds,
       activeModelId: scene.activeModelId,
     });
-    const targetCenter = scene.view3dSettings.originMode === 'front_left'
-      ? new THREE.Vector2(scene.view3dSettings.widthMm * 0.5, scene.view3dSettings.depthMm * 0.5)
-      : new THREE.Vector2(0, 0);
+    // The middle of the plate being worked on: on plate 3, centring the selection
+    // used to send it to the middle of plate 1.
+    const { x, y } = plateCenterFor({
+      frames: scene.plateFrames,
+      plateId: scene.activePlateId,
+      footprint: {
+        widthMm: scene.view3dSettings.widthMm,
+        depthMm: scene.view3dSettings.depthMm,
+        originMode: scene.view3dSettings.originMode,
+      },
+    });
+    const targetCenter = new THREE.Vector2(x, y);
     applySelectionPositionUpdates(buildCenterSelectionUpdates(scene.models, targetIds, targetCenter));
   }, [
     applySelectionPositionUpdates,
     scene.activeModelId,
+    scene.activePlateId,
     scene.models,
+    scene.plateFrames,
     scene.selectedModelIds,
     scene.view3dSettings.depthMm,
     scene.view3dSettings.originMode,
     scene.view3dSettings.widthMm,
   ]);
 
-  const placeSelectedModelsAtWorldZ = React.useCallback((targetLowestWorldZ: number) => {
+  const placeSelectedModelsAtWorldZ = React.useCallback((
+    targetLowestWorldZ: number,
+    autoLift: boolean,
+    liftRestoreMm?: number | null,
+  ) => {
     const targetIds = resolveModelActionTargetIds({
       modelIds: scene.models.map((model) => model.id),
       selectedModelIds: scene.selectedModelIds,
       activeModelId: scene.activeModelId,
     });
-    const updates = buildLiftDropUpdates(scene.models, targetIds, targetLowestWorldZ);
+    const updates = buildLiftDropUpdates(scene.models, targetIds, targetLowestWorldZ)
+      .map((update) => ({
+        ...update,
+        autoLift,
+        ...(liftRestoreMm !== undefined ? { liftRestoreMm } : {}),
+      }));
     if (updates.length === 0) return;
 
     invalidatePendingTransformHistory();
@@ -9218,41 +9119,54 @@ export default function Home() {
   }, [invalidatePendingTransformHistory, scene, suppressTransformPersistenceCycles, transformMgr.transformHook]);
 
   const handleLiftSelectedModels = React.useCallback(() => {
-    placeSelectedModelsAtWorldZ(transformMgr.liftDistance);
-  }, [placeSelectedModelsAtWorldZ, transformMgr.liftDistance]);
+    // Remember where each model was, so turning auto-lift off returns it there.
+    applySelectionPositionUpdates(buildLiftModeUpdates(
+      scene.models,
+      getSelectionTargetIds(),
+      true,
+      transformMgr.liftDistance,
+    ));
+  }, [applySelectionPositionUpdates, getSelectionTargetIds, scene.models, transformMgr.liftDistance]);
 
   const handleDropSelectedModels = React.useCallback(() => {
-    placeSelectedModelsAtWorldZ(0);
+    placeSelectedModelsAtWorldZ(PLATE_CLEARANCE_MM, false, null);
   }, [placeSelectedModelsAtWorldZ]);
 
-  const disableAutoLiftForManualZMove = React.useCallback(() => {
-    if (!scene.activeModelId) return;
-    for (const modelId of getSelectionTargetIds()) {
-      scene.setModelManualZMoveOverride(modelId, true);
-    }
-    transformMgr.disableAutoLiftForManualZMove();
-  }, [getSelectionTargetIds, scene, transformMgr]);
+  /** A manual Z drag sets the height itself; the live snap stands down for that gesture. */
+  const disableSnapForManualZMove = React.useCallback(() => {
+    transformMgr.setSnapEnabled(false);
+  }, [transformMgr]);
 
-  // Auto applies to the whole selection: every selected model is snapped again, and with
-  // several selected they are lifted or dropped together, as a single model is on its own.
-  const handleAutoLiftChange = React.useCallback((enabled: boolean) => {
+  const getCavityGeometryForModel = React.useCallback(
+    (modelId: string) => cavityGeometryByModelIdRef.current.get(modelId)?.geometry ?? null,
+    [cavityGeometryByModelIdRef],
+  );
+
+  /** Whether every model in the selection follows the lift distance. */
+  const selectionLifted = React.useMemo(() => {
     const targetIds = getSelectionTargetIds();
-    // Placed before the overrides are cleared: the placement writes from the models as they
-    // stand, which would put the overrides back.
-    if (targetIds.length > 1) {
-      placeSelectedModelsAtWorldZ(enabled ? transformMgr.liftDistance : 0);
-    }
-    for (const modelId of targetIds) {
-      scene.setModelManualZMoveOverride(modelId, false);
-    }
-    transformMgr.setAutoLift(enabled);
-  }, [getSelectionTargetIds, placeSelectedModelsAtWorldZ, scene, transformMgr]);
+    if (targetIds.length === 0) return false;
+    const modelById = new Map(scene.models.map((model) => [model.id, model]));
+    return targetIds.every((id) => {
+      const model = modelById.get(id);
+      return model ? isModelAutoLifted(model) : false;
+    });
+  }, [getSelectionTargetIds, scene.models]);
+
+  const handleAutoLiftChange = React.useCallback((enabled: boolean) => {
+    applySelectionPositionUpdates(buildLiftModeUpdates(
+      scene.models,
+      getSelectionTargetIds(),
+      enabled,
+      transformMgr.liftDistance,
+    ));
+  }, [applySelectionPositionUpdates, getSelectionTargetIds, scene.models, transformMgr.liftDistance]);
 
   /** Whether the bed a model stands on refuses edits. */
   const isModelPlateLocked = React.useCallback((modelId: string) => {
     const model = scene.models.find((candidate) => candidate.id === modelId);
-    return model ? scene.isModelPlateLocked(model) : false;
-  }, [scene.isModelPlateLocked, scene.models]);
+    return model ? isSceneModelPlateLocked(model) : false;
+  }, [isSceneModelPlateLocked, scene.models]);
 
   const notifyPlateLocked = React.useCallback(() => {
     notifyPlateLockedRef.current();
@@ -9307,7 +9221,9 @@ export default function Home() {
     const targetModelName = (scene.activeModel.name ?? scene.activeModelId).trim();
 
     if (operation === 'move' && details?.axis === 'z') {
-      disableAutoLiftForManualZMove();
+      disableSnapForManualZMove();
+      // A Z drag is a manual placement too, for every model it moves.
+      setModelsAutoLift(getSelectionTargetIds(), false);
     }
 
     if (!pendingTransformHistoryRef.current || pendingTransformHistoryRef.current.modelId !== scene.activeModelId) {
@@ -9329,7 +9245,7 @@ export default function Home() {
 
     isScaleGestureRef.current = operation === 'scale';
     return true;
-  }, [captureTransformSupportSnapshot, disableAutoLiftForManualZMove, requestDestructiveTransformSupportDeletion, scene.activeModel, scene.activeModelId, scene.models, scene.selectedModelIds]);
+  }, [captureTransformSupportSnapshot, disableSnapForManualZMove, getSelectionTargetIds, isModelPlateLocked, requestDestructiveTransformSupportDeletion, scene.activeModel, scene.activeModelId, scene.models, scene.selectedModelIds, setModelsAutoLift]);
 
   const ensurePendingTransformHistoryForActiveModel = React.useCallback((operation: 'move' | 'rotate' | 'scale') => {
     if (!scene.activeModelId || !scene.activeModel) return;
@@ -9402,7 +9318,14 @@ export default function Home() {
     }
 
     islands.clearScanData();
-    applyPostRotateLift();
+    const snapped = applyPostRotateLift();
+    if (snapped && pendingTransformHistoryRef.current) {
+      pendingTransformHistoryRef.current.after = {
+        position: snapped.position.clone(),
+        rotation: snapped.rotation.clone(),
+        scale: snapped.scale.clone(),
+      };
+    }
     commitPendingTransformHistory();
   };
 
@@ -9434,6 +9357,44 @@ export default function Home() {
     };
   }, [scene]);
 
+  // A deferred BVH build or chunk-store encode is a single blocking call; it
+  // cannot be interrupted once started, but it must not *start* under a gesture.
+  // The camera already pauses the queue; a pointer press pauses it too, and the
+  // reason set keeps one owner's resume from restarting it under the other.
+  React.useEffect(() => {
+    const pauseForPointer = () => {
+      if (backgroundWorkResumeTimeoutRef.current !== null) {
+        window.clearTimeout(backgroundWorkResumeTimeoutRef.current);
+        backgroundWorkResumeTimeoutRef.current = null;
+      }
+      scene.setBackgroundGeometryWorkPaused(true, 'pointer');
+    };
+
+    const resumeAfterPointer = () => {
+      if (backgroundWorkResumeTimeoutRef.current !== null) {
+        window.clearTimeout(backgroundWorkResumeTimeoutRef.current);
+      }
+      backgroundWorkResumeTimeoutRef.current = window.setTimeout(() => {
+        backgroundWorkResumeTimeoutRef.current = null;
+        scene.setBackgroundGeometryWorkPaused(false, 'pointer');
+      }, 350);
+    };
+
+    window.addEventListener('pointerdown', pauseForPointer, true);
+    window.addEventListener('pointerup', resumeAfterPointer, true);
+    window.addEventListener('pointercancel', resumeAfterPointer, true);
+    return () => {
+      window.removeEventListener('pointerdown', pauseForPointer, true);
+      window.removeEventListener('pointerup', resumeAfterPointer, true);
+      window.removeEventListener('pointercancel', resumeAfterPointer, true);
+      if (backgroundWorkResumeTimeoutRef.current !== null) {
+        window.clearTimeout(backgroundWorkResumeTimeoutRef.current);
+        backgroundWorkResumeTimeoutRef.current = null;
+      }
+      scene.setBackgroundGeometryWorkPaused(false, 'pointer');
+    };
+  }, [scene]);
+
   React.useEffect(() => {
     const unregister = registerDeleteHandler(
       () => scene.mode === 'prepare' && scene.selectedModelIds.length > 0,
@@ -9444,7 +9405,7 @@ export default function Home() {
         if (isSelectAllModelsActive) {
           void scene.deleteModelsAndExtraPlates(ids);
         } else {
-          void scene.deleteModels(ids);
+          void deleteModels(ids);
         }
         setIsSelectAllModelsActive(false);
       },
@@ -9508,18 +9469,18 @@ export default function Home() {
     // Duplicate — that left the previews permanently empty, so nothing ghosted and Confirm
     // Duplicate had nothing to confirm.)
     if (scene.mode !== 'prepare' || transformMgr.transformMode !== 'duplicate') {
-      setDuplicatePreviewTransforms([]);
+      setDuplicatePreviewTransforms(clearList);
       setDuplicateSourcePreviewTransform(null);
-      setDuplicateGhostPlateOffsets([]);
+      setDuplicateGhostPlateOffsets(clearList);
       return () => {
         cancelled = true;
       };
     }
 
     if (!scene.activeModel) {
-      setDuplicatePreviewTransforms([]);
+      setDuplicatePreviewTransforms(clearList);
       setDuplicateSourcePreviewTransform(null);
-      setDuplicateGhostPlateOffsets([]);
+      setDuplicateGhostPlateOffsets(clearList);
       return () => {
         cancelled = true;
       };
@@ -9528,9 +9489,9 @@ export default function Home() {
     const model = scene.activeModel;
 
     if (duplicateLayoutMode === 'auto' && duplicatePrecisionMode === 'high_precision') {
-      setDuplicatePreviewTransforms([]);
+      setDuplicatePreviewTransforms(clearList);
       setDuplicateSourcePreviewTransform(null);
-      setDuplicateGhostPlateOffsets([]);
+      setDuplicateGhostPlateOffsets(clearList);
       return () => {
         cancelled = true;
       };
@@ -9545,7 +9506,7 @@ export default function Home() {
 
     if (duplicateLayoutMode === 'array') {
       // A manual array is laid where the user asked for it, so it asks for no beds.
-      setDuplicateGhostPlateOffsets([]);
+      setDuplicateGhostPlateOffsets(clearList);
 
       const countX = Math.max(1, Math.round(duplicateArrayCountX));
       const countY = Math.max(1, Math.round(duplicateArrayCountY));
@@ -9575,15 +9536,10 @@ export default function Home() {
       // Spacing may be negative (nesting); clamp so a step never collapses.
       const spacing = Math.max(-Math.min(width, depth) + 0.1, duplicateSpacingMm);
 
-      const rawDupMinX = scene.view3dSettings.originMode === 'front_left' ? 0 : -scene.view3dSettings.widthMm * 0.5;
-      const rawDupMaxX = rawDupMinX + scene.view3dSettings.widthMm;
-      const rawDupMinY = scene.view3dSettings.originMode === 'front_left' ? 0 : -scene.view3dSettings.depthMm * 0.5;
-      const rawDupMaxY = rawDupMinY + scene.view3dSettings.depthMm;
-      const dupSm = scene.view3dSettings.safetyMarginMm;
-      const minX = rawDupMinX + Math.max(0, dupSm?.left ?? 0);
-      const maxX = rawDupMaxX - Math.max(0, dupSm?.right ?? 0);
-      const minY = rawDupMinY + Math.max(0, dupSm?.front ?? 0);
-      const maxY = rawDupMaxY - Math.max(0, dupSm?.back ?? 0);
+      const { minX, maxX, minY, maxY } = plateBuildArea({
+        footprint: scene.view3dSettings,
+        safetyMarginMm: scene.view3dSettings.safetyMarginMm,
+      });
 
       const plateWidth = Math.max(1, maxX - minX);
       const plateDepth = Math.max(1, maxY - minY);
@@ -9685,17 +9641,17 @@ export default function Home() {
       const remaining = Math.max(0, totalCount - chosenCenters.length);
       const perBed = Math.max(1, maxCols * maxRows);
       const ghostBeds = remaining > 0 ? Math.ceil(remaining / perBed) : 0;
-      const footprint = { widthMm: scene.view3dSettings.widthMm, depthMm: scene.view3dSettings.depthMm };
       const ghostOffsets: Array<{ dxMm: number; dyMm: number }> = [];
       let placedOnGhostBeds = 0;
+      const ghostSlots = appendedPlateSlots({
+        plates: scene.plates,
+        count: ghostBeds,
+        footprint: scene.view3dSettings,
+        ordering: scene.plateOrdering,
+      });
 
-      for (let bed = 0; bed < ghostBeds; bed += 1) {
-        const offset = plateCascadeOffsetMm(
-          scene.plates.length + bed,
-          footprint,
-          scene.plates.length + ghostBeds,
-          scene.plateOrdering,
-        );
+      for (const { dxMm, dyMm } of ghostSlots) {
+        const offset = { dxMm, dyMm };
         ghostOffsets.push(offset);
 
         // Nearest the middle of that bed first, which is where the eye looks for them.
@@ -9724,9 +9680,9 @@ export default function Home() {
     }
 
     if (slots.length <= 1) {
-      setDuplicatePreviewTransforms([]);
+      setDuplicatePreviewTransforms(clearList);
       setDuplicateSourcePreviewTransform(null);
-      setDuplicateGhostPlateOffsets([]);
+      setDuplicateGhostPlateOffsets(clearList);
       return;
     }
 
@@ -9783,6 +9739,7 @@ export default function Home() {
     scene.models,
     scene.mode,
     scene.plateOffsetFor,
+    scene.plateOrdering,
     scene.plates,
     scene.view3dSettings.depthMm,
     scene.view3dSettings.originMode,
@@ -9794,16 +9751,12 @@ export default function Home() {
   const handlePlaceOnFaceAnimationStart = React.useCallback(() => {
     ensurePendingTransformHistoryForActiveModel('rotate');
 
-    // Place-On-Face is an orientation-to-plate operation, so it should
-    // restore gravity/auto-snap behavior even if manual Z translation had
-    // previously disabled it.
-    if (scene.activeModelId) {
-      scene.setModelManualZMoveOverride(scene.activeModelId, false);
-    }
-    transformMgr.transformHook.setAutoSnapEnabled(true);
+    // Place-On-Face is an orientation-to-plate operation, so it restores the
+    // live snap even if a manual Z drag had stood it down for that gesture.
+    transformMgr.setSnapEnabled(true);
 
-    transformMgr.setIsTransforming(true);
-  }, [ensurePendingTransformHistoryForActiveModel, scene, transformMgr]);
+    setIsTransforming(true);
+  }, [ensurePendingTransformHistoryForActiveModel, transformMgr, setIsTransforming]);
 
   const persistActiveModelModifiers = React.useCallback((
     next: ModelMeshModifiers | undefined,
@@ -9930,7 +9883,7 @@ export default function Home() {
             const visibleIds = scene.models.filter((model) => model.visible).map((model) => model.id);
             if (visibleIds.length > 0) {
               scene.setSelectedModelIds(visibleIds);
-              scene.setActiveModelId(visibleIds[0]);
+              setActiveModelId(visibleIds[0]);
             }
             setIsSelectAllModelsActive(true);
           }
@@ -9950,32 +9903,9 @@ export default function Home() {
 
       if (isVJustPressed && !active.has('alt')) {
         if (scene.mode === 'prepare' && scene.canPasteModel) {
-          const pastedIds = scene.pasteCopiedModelsAutoArrange(arrangeSpacingMm);
-          // Paste shares geometry with the source — add its cached volume directly
-          // instead of waiting for the async resin effect loop.
-          if (pastedIds.length > 0 && printingEstimatedResinMlRef.current != null) {
-            const pastedModel = scene.models.find((m) => pastedIds.includes(m.id));
-            if (pastedModel) {
-              const geom = pastedModel.geometry.geometry;
-              const pos = geom.getAttribute('position');
-              const idx = geom.getIndex();
-              const sourceKey = String(geom.userData?.resinVolumeSourceKey ?? geom.uuid);
-              const posVer = (pos as { version?: number; data?: { version?: number } }).version
-                ?? (pos as { version?: number; data?: { version?: number } }).data?.version ?? 0;
-              const idxVer = (idx as { version?: number } | null)?.version ?? 0;
-              const cacheKey = `${sourceKey}:${posVer}:${idxVer}`;
-              const cachedMl = printingBaseResinMlCacheRef.current.get(cacheKey) ?? null;
-              if (cachedMl != null) {
-                const sx = Math.abs(pastedModel.transform.scale.x || 1);
-                const sy = Math.abs(pastedModel.transform.scale.y || 1);
-                const sz = Math.abs(pastedModel.transform.scale.z || 1);
-                const addedMl = cachedMl * sx * sy * sz;
-                const nextTotal = (printingEstimatedResinMlRef.current - supportAndRaftResinMl) + addedMl + supportAndRaftResinMl;
-                printingEstimatedResinMlRef.current = nextTotal;
-                setPrintingEstimatedResinMl(nextTotal);
-              }
-            }
-          }
+          // A paste shares its source's volume key, so the estimate counts it
+          // from the cache on the next render.
+          scene.pasteCopiedModelsAutoArrange(arrangeSpacingMm);
         }
       }
 
@@ -9999,10 +9929,6 @@ export default function Home() {
     syncHolePunchPanelFromSelection,
     arrangeSpacingMm,
     handleTopBarSaveScene,
-    printingEstimatedResinMlRef,
-    supportAndRaftResinMl,
-    printingBaseResinMlCacheRef,
-    setPrintingEstimatedResinMl
   ]);
 
   // Relocated from the early state block: depends on hollowPreview which is now
@@ -10022,35 +9948,37 @@ export default function Home() {
       if (scene.shaderType !== 'overhang_heatmap') {
         preOverhangViewTypeRef.current = scene.shaderType;
       }
-      scene.setShaderType('overhang_heatmap');
+      setShaderType('overhang_heatmap');
       return;
     }
     const previous = preOverhangViewTypeRef.current;
-    scene.setShaderType(previous === 'overhang_heatmap' ? 'soft_clay' : previous);
-  }, [scene.shaderType, scene.setShaderType]);
+    setShaderType(previous === 'overhang_heatmap' ? 'soft_clay' : previous);
+  }, [scene.shaderType, setShaderType]);
 
   // Populate the hollowing manager deps now that the hole-punch manager and
-  // shared callbacks exist (breaks the TDZ/dependency cycle).
-  hollowingDepsRef.current = {
-    showOperationError,
-    setShowDamagedModelDialog,
-    beginFinalizing,
-    clearFinalizing,
-    nextPaint,
-    persistActiveModelModifiers,
-    setPendingModifierResetAction,
-    setInteriorView,
-    computeAutoHolePunchDepthMmForGeometry,
-    setHolePunchState,
-    setHolePunchPlacements,
-    holePunchPlacementsRef,
-    setPendingHolePunchAutoApplyModelId,
-    setPendingBlockerResetState,
-    setSelectedHolePunchPlacementIds,
-    setHoveredHolePunchPlacementId,
-    setHolePunchHoverPlacement,
-    interiorView,
-  };
+  // shared callbacks exist (breaks the TDZ/dependency cycle). In an insertion
+  // effect for the same reason as the import/export deps above.
+  React.useInsertionEffect(() => {
+    hollowingDepsRef.current = {
+      showOperationError,
+      setShowDamagedModelDialog,
+      beginFinalizing,
+      clearFinalizing,
+      nextPaint,
+      persistActiveModelModifiers,
+      setPendingModifierResetAction,
+      setInteriorView,
+      computeAutoHolePunchDepthMmForGeometry,
+      setHolePunchState,
+      setHolePunchPlacements,
+      holePunchPlacementsRef,
+      setPendingHolePunchAutoApplyModelId,
+      setPendingBlockerResetState,
+      setSelectedHolePunchPlacementIds,
+      setHoveredHolePunchPlacementId,
+      setHolePunchHoverPlacement,
+    };
+  });
 
   const handleConfirmModifierReset = React.useCallback(() => {
     const action = pendingModifierResetAction;
@@ -10101,7 +10029,7 @@ export default function Home() {
         openFaceSelected: next.mode === 'shell_open_face' ? false : true,
       },
     }, { historyDescription: HOLLOWING_SETTINGS_LABEL });
-  }, [defaultHollowingState, hollowingState, pendingBlockerResetState, persistActiveModelModifiers, scene.activeModel]);
+  }, [defaultHollowingState, hollowingState, pendingBlockerResetState, persistActiveModelModifiers, scene.activeModel, setBlockedHollowVoxelIndices, setEditingBlockedHollowVoxelIndices, setHollowingDraftEnabled, setHollowingState, setIsShellOpenFaceSelected]);
 
 
   const handleToolRailHover = React.useCallback((mode: TransformMode | null) => {
@@ -10144,16 +10072,19 @@ export default function Home() {
 
   React.useEffect(() => {
     const activeModel = scene.activeModel;
+    // This runs on every transform step (the active model is a new object each
+    // time), so every set below hands back the previous value when nothing
+    // changed; otherwise each step re-renders Home and the effects under it.
     if (!activeModel) {
-      setHolePunchPlacements([]);
-      setSelectedHolePunchPlacementIds([]);
+      setHolePunchPlacements(clearList);
+      setSelectedHolePunchPlacementIds(clearList);
       setHolePunchHoverPlacement(null);
       setHollowingState(defaultHollowingState);
       setIsShellOpenFaceSelected(true);
       setHollowingDraftEnabled(false);
       setHollowingEditMode(false);
-      setBlockedHollowVoxelIndices([]);
-      setEditingBlockedHollowVoxelIndices([]);
+      setBlockedHollowVoxelIndices(clearList);
+      setEditingBlockedHollowVoxelIndices(clearList);
       setHolePunchState(defaultHolePunchState);
       return;
     }
@@ -10168,6 +10099,7 @@ export default function Home() {
     // dropping X/Z-axis rotation (around the cylinder's own axis) applied via
     // the gizmo — without this the gizmo rotation snaps back on release.
     setHolePunchPlacements((previous) => {
+      if (previous.length === 0 && persistedPlacements.length === 0) return previous;
       const prevById = new Map(previous.map((p) => [p.id, p]));
       return persistedPlacements.map((placement) => {
         const prev = prevById.get(placement.id);
@@ -10211,13 +10143,8 @@ export default function Home() {
       setHolePunchHoverPlacement(null);
     }
 
-    if (persistedHollowing?.enabled) {
-      setHollowingDraftEnabled(true);
-      setHollowingState(nextHollowingPanelState);
-    } else {
-      setHollowingDraftEnabled(false);
-      setHollowingState(nextHollowingPanelState);
-    }
+    setHollowingDraftEnabled(Boolean(persistedHollowing?.enabled));
+    setHollowingState((previous) => keepIfShallowEqual(previous, nextHollowingPanelState));
     // If the persisted data lacks voxelSizeMm (old voxelResolution format), the
     // blocked indices were computed at a fixed resolution that doesn't map to the
     // current voxel-size-based grid — clear them to avoid corrupt previews.
@@ -10229,12 +10156,12 @@ export default function Home() {
     const persistedBlockedIndices = blockersFromOldFormat
       ? (console.warn('[Hollowing] Cleared blockers from old voxelResolution format — incompatible with current voxel-size grid.'), [])
       : (persistedHollowing?.blockedVoxelIndices ?? []);
-    setBlockedHollowVoxelIndices(persistedBlockedIndices);
+    setBlockedHollowVoxelIndices((previous) => replaceList(previous, persistedBlockedIndices));
     // Preserve edit mode state: don't reset editing indices or exit edit mode
     // when a hollowing parameter change (e.g. shell thickness or voxel resolution)
     // triggers this sync effect through the model modifier update.
     if (!hollowingEditModeRef.current) {
-      setEditingBlockedHollowVoxelIndices(persistedBlockedIndices);
+      setEditingBlockedHollowVoxelIndices((previous) => replaceList(previous, persistedBlockedIndices));
       setHollowingEditMode(false);
     }
 
@@ -10250,18 +10177,19 @@ export default function Home() {
           nextCanUseAutoHolePunchDepth,
         );
       } else if (persistedPlacements.length === 0) {
-        setHolePunchState((previousState) => ({
+        setHolePunchState((previousState) => keepIfShallowEqual(previousState, {
           radiusMm: previousState.radiusMm,
           depthMm: getDefaultHolePunchDepthMm(nextHollowingPanelState.shellThicknessMm),
           depthMode: nextCanUseAutoHolePunchDepth ? previousState.depthMode : 'manual',
         }));
       } else {
-        setHolePunchState((previousState) => ({
+        setHolePunchState((previousState) => keepIfShallowEqual(previousState, {
           ...previousState,
           depthMode: nextCanUseAutoHolePunchDepth ? previousState.depthMode : 'manual',
         }));
       }
-      return nextSelectedIds;
+      // The filter only drops ids, so the same length means the same list.
+      return nextSelectedIds.length === previous.length ? previous : nextSelectedIds;
     });
   }, [
     canUseAutoHolePunchDepth,
@@ -10369,6 +10297,7 @@ export default function Home() {
     activeGeometry: scene.activeModel?.geometry.geometry ?? null,
     activeGeometryKey: scene.activeModel?.id ?? null,
     activeModelId: scene.activeModel?.id ?? null,
+    activeModelScale: scene.activeModel ? scene.activeModel.transform.scale.toArray() : null,
     commitParts: React.useCallback((parts: THREE.BufferGeometry[]) => {
       const target = scene.activeModel;
       if (!target) {
@@ -10394,10 +10323,14 @@ export default function Home() {
   // click toggles a parity bit and applies a negative-scale transform — the GPU
   // renders the flip immediately. On exit we run one combined bake against the
   // accumulated parity bits and reset the scale to positive.
+  // A brush stroke over faces longer than the brush splits them and replaces the mesh.
+  useMeshSmoothingGeometryReplacement(scene);
+
   const mirror = useMirrorManager({
     scene,
     transformMgr,
     mirrorToolActive,
+    mirrorSessionRef,
     suppressTransformPersistenceCycles,
     requestDestructiveTransformSupportDeletionWithContinuation,
   });
@@ -10449,7 +10382,7 @@ export default function Home() {
         hasModels={scene.models.length > 0}
         hasPrintingData={hasPrintingWorkspaceData}
         viewType={scene.shaderType}
-        onViewTypeChange={scene.setShaderType}
+        onViewTypeChange={setShaderType}
         overhangViewActive={scene.shaderType === 'overhang_heatmap'}
         onOverhangViewChange={toggleOverhangView}
         hideWorkflowControls={onboardingMounted && wizardActive}
@@ -10476,58 +10409,63 @@ export default function Home() {
 
       <FloatingPanelStack
         leftInsetPx={scene.models.length > 0 && (scene.mode === 'prepare' || scene.mode === 'support') && toolLayout === 'vertical' ? TOOL_RAIL_WIDTH_PX : 0}
+        rightInsetPx={scene.models.length > 0 && scene.mode !== 'printing' ? 48 : 0}
         railIsColumn={toolLayout === 'vertical'}
       >
         {scene.mode === 'prepare' ? (
           <>
-            {PreparePanelStack({
-              scene: scene,
-              transformMgr: transformMgr,
-              arrange: arrange,
-              organicCut: organicCut,
-              outsidePlateModelIds: outsidePlateModelIds,
-              modelsPanelVisible: modelsPanelShown,
-              modelsPanelCollapsible: toolLayout === 'horizontal',
-              handleModelSelection: handleModelSelection,
-              handleModelRangeSelection: handleModelRangeSelection,
-              handleGroupSelection: handleGroupSelection,
-              handleGroupSelectedModels: handleGroupSelectedModels,
-              handleUngroupSelectedModels: handleUngroupSelectedModels,
-              handleUngroupFolder: handleUngroupFolder,
-              handleSplitImportGroup: handleSplitImportGroup,
-              handleRenameFolder: handleRenameFolder,
-              handleRenameModel: handleRenameModel,
-              handleModelListContextMenu: handleModelListContextMenu,
-              handleRepairModel: handleRepairModel,
-              handleOpenModelSupportsInfo: handleOpenModelSupportsInfo,
-              handleAddModels: () => { void handleOpenMeshDialog(); },
-              showEmptySceneDialog: showEmptySceneDialog,
-              importOverlayState: importOverlayState,
-              modelStatsBottomClearancePx: modelStatsBottomClearancePx,
-              ensurePendingTransformHistoryForActiveModel: ensurePendingTransformHistoryForActiveModel,
-              requestDestructiveTransformSupportDeletion: requestDestructiveTransformSupportDeletion,
-              handleRotationComplete: handleRotationComplete,
-              handleAutoLiftChange: handleAutoLiftChange,
-              selectionPositionOrigin: selectionPositionOrigin,
-              handlePositionSelectedModels: handlePositionSelectedModels,
-              commitPendingSelectionPositionHistory: commitPendingSelectionPositionHistory,
-              handleCenterSelectedModels: handleCenterSelectedModels,
-              handleLiftSelectedModels: handleLiftSelectedModels,
-              handleDropSelectedModels: handleDropSelectedModels,
-              handleRotateSelectedModels: handleRotateSelectedModels,
-              handleSelectionTransformCommit: handleSelectionTransformCommit,
-              handleScaleSelectedModels: handleScaleSelectedModels,
-              handleResetSelectedModels: handleResetSelectedModels,
-              selectionRotationMode: selectionRotationMode,
-              setSelectionRotationMode: setSelectionRotationMode,
-              scheduleCommitPendingTransformHistory: scheduleCommitPendingTransformHistory,
-              uniformScaling: uniformScaling,
-              setUniformScaling: setUniformScaling,
-              localTransformSpace: localTransformSpace,
-              setLocalTransformSpace: setLocalTransformSpace,
-              arrangeSpacingMm: arrangeSpacingMm,
-              setArrangeSpacingMm: setArrangeSpacingMm,
-              orientationPanel: autoRotationExperimentEnabled
+            <PreparePanelStack
+              scene={scene}
+              transformMgr={transformMgr}
+              arrange={arrange}
+              organicCut={organicCut}
+              outsidePlateModelIds={outsidePlateModelIds}
+              modelsPanelVisible={modelsPanelShown}
+              modelsPanelCollapsible={toolLayout === 'horizontal'}
+              handleModelSelection={handleModelSelection}
+              selectedBodyKeys={selectedBodyKeys}
+              handleSelectBody={handleSelectBody}
+              handleCloseBodyDrawer={handleCloseBodyDrawer}
+              handleModelRangeSelection={handleModelRangeSelection}
+              handleGroupSelection={handleGroupSelection}
+              handleGroupSelectedModels={handleGroupSelectedModels}
+              handleUngroupSelectedModels={handleUngroupSelectedModels}
+              handleUngroupFolder={handleUngroupFolder}
+              handleSplitImportGroup={handleSplitImportGroup}
+              handleRenameFolder={handleRenameFolder}
+              handleRenameModel={handleRenameModel}
+              handleModelListContextMenu={handleModelListContextMenu}
+              handleRepairModel={handleRepairModel}
+              handleOpenModelSupportsInfo={handleOpenModelSupportsInfo}
+              handleAddModels={() => { void handleOpenMeshDialog(); }}
+              showEmptySceneDialog={showEmptySceneDialog}
+              importOverlayState={importOverlayState}
+              modelStatsBottomClearancePx={modelStatsBottomClearancePx}
+              ensurePendingTransformHistoryForActiveModel={ensurePendingTransformHistoryForActiveModel}
+              requestDestructiveTransformSupportDeletion={requestDestructiveTransformSupportDeletion}
+              handleRotationComplete={handleRotationComplete}
+              autoLift={selectionLifted}
+              handleAutoLiftChange={handleAutoLiftChange}
+              selectionPositionOrigin={selectionPositionOrigin}
+              handlePositionSelectedModels={handlePositionSelectedModels}
+              commitPendingSelectionPositionHistory={commitPendingSelectionPositionHistory}
+              handleCenterSelectedModels={handleCenterSelectedModels}
+              handleLiftSelectedModels={handleLiftSelectedModels}
+              handleDropSelectedModels={handleDropSelectedModels}
+              handleRotateSelectedModels={handleRotateSelectedModels}
+              handleSelectionTransformCommit={handleSelectionTransformCommit}
+              handleScaleSelectedModels={handleScaleSelectedModels}
+              handleResetSelectedModels={handleResetSelectedModels}
+              selectionRotationMode={selectionRotationMode}
+              setSelectionRotationMode={setSelectionRotationMode}
+              scheduleCommitPendingTransformHistory={scheduleCommitPendingTransformHistory}
+              uniformScaling={uniformScaling}
+              setUniformScaling={setUniformScaling}
+              localTransformSpace={localTransformSpace}
+              setLocalTransformSpace={setLocalTransformSpace}
+              arrangeSpacingMm={arrangeSpacingMm}
+              setArrangeSpacingMm={setArrangeSpacingMm}
+              orientationPanel={autoRotationExperimentEnabled
                 ? {
                   activeModelId: scene.activeModelId ?? undefined,
                   activeModelName: scene.activeModel?.name,
@@ -10536,47 +10474,47 @@ export default function Home() {
                   onBeforeOrientApply: requestOrientSupportDeletionWithContinuation,
                   onOrientationReport: showOrientationToast,
                 }
-                : null,
-            })}
+                : null}
+            />
           </>
         ) : scene.mode === 'analysis' ? (
           <>
-            {AnalysisPanelStack({
-              scene: scene,
-              slicing: slicing,
-              islands: islands,
-            })}
+            <AnalysisPanelStack
+              scene={scene}
+              slicing={slicing}
+              islands={islands}
+            />
           </>
         ) : scene.mode === 'export' ? (
           <>
-            {ExportPanelStack({
-              scene: scene,
-              slicing: slicing,
-              supportsRef: supportsRef,
-              captureExportThumbnailPng: captureSliceThumbnailPng,
-              handleExportSuccess: handleExportSuccess,
-              showOperationError: showOperationError,
-              estimatedSlicerLayerCount: estimatedSlicerLayerCount,
-              excludedSliceModelIds: excludedSliceModelIds,
-              crossSectionLayerHeightMm: crossSectionLayerHeightMm,
-              estimatedVolumeMlLabel: estimatedVolumeMlLabel,
-              handleSliceRunStartedForPrinting: handleSliceRunStartedForPrinting,
-              handleSlicingFinishedForPrinting: handleSlicingFinishedForPrinting,
-              handleSliceArtifactReady: handleSliceArtifactReady,
-              handleSlicePlateSliced: handleSlicePlateSliced,
-              handleSlicingBenchmarkComplete: handleSlicingBenchmarkComplete,
-              triggerSliceExportRef: triggerSliceExportRef,
-              shouldAutoSliceOnExportEntry: shouldAutoSliceOnExportEntry,
-              shouldReturnToPrintingAfterSliceRef: shouldReturnToPrintingAfterSliceRef,
-              setIsSlicingBusy: setIsSlicingBusy,
-              canSliceAndUpload: canSliceAndUpload,
-              canSliceAndPrint: canSliceAndPrint,
-              sliceIntentRef: sliceIntentRef,
-              handleBeforeSliceStart: handleBeforeSliceStart,
-              handlePreSliceSceneSave: handlePreSliceSceneSave,
-              preSliceFileDestinationPathRef: preSliceFileDestinationPathRef,
-              setIsExporting: setIsExporting,
-            })}
+            <ExportPanelStack
+              scene={scene}
+              slicing={slicing}
+              supportsRef={supportsRef}
+              captureExportThumbnailPng={captureSliceThumbnailPng}
+              handleExportSuccess={handleExportSuccess}
+              showOperationError={showOperationError}
+              estimatedSlicerLayerCount={estimatedSlicerLayerCount}
+              excludedSliceModelIds={excludedSliceModelIds}
+              crossSectionLayerHeightMm={crossSectionLayerHeightMm}
+              estimatedVolumeMlLabel={estimatedVolumeMlLabel}
+              handleSliceRunStartedForPrinting={handleSliceRunStartedForPrinting}
+              handleSlicingFinishedForPrinting={handleSlicingFinishedForPrinting}
+              handleSliceArtifactReady={handleSliceArtifactReady}
+              handleSlicePlateSliced={handleSlicePlateSliced}
+              handleSlicingBenchmarkComplete={handleSlicingBenchmarkComplete}
+              triggerSliceExportRef={triggerSliceExportRef}
+              shouldAutoSliceOnExportEntry={shouldAutoSliceOnExportEntry}
+              shouldReturnToPrintingAfterSliceRef={shouldReturnToPrintingAfterSliceRef}
+              setIsSlicingBusy={setIsSlicingBusy}
+              canSliceAndUpload={canSliceAndUpload}
+              canSliceAndPrint={canSliceAndPrint}
+              sliceIntentRef={sliceIntentRef}
+              handleBeforeSliceStart={handleBeforeSliceStart}
+              handlePreSliceSceneSave={handlePreSliceSceneSave}
+              preSliceFileDestinationPathRef={preSliceFileDestinationPathRef}
+              setIsExporting={setIsExporting}
+            />
           </>
 
         ) : scene.mode === 'support' ? (
@@ -10590,6 +10528,9 @@ export default function Home() {
               scene={scene}
               outsidePlateModelIds={outsidePlateModelIds}
               handleModelSelection={handleModelSelection}
+              selectedBodyKeys={selectedBodyKeys}
+              handleSelectBody={handleSelectBody}
+              handleCloseBodyDrawer={handleCloseBodyDrawer}
               handleModelRangeSelection={handleModelRangeSelection}
               handleGroupSelection={handleGroupSelection}
               handleGroupSelectedModels={handleGroupSelectedModels}
@@ -10622,9 +10563,10 @@ export default function Home() {
                   islands={islandsPoc}
                   hasGeometry={!!scene.geom}
                   activeModelId={scene.activeModelId ?? undefined}
-                  autoLift={transformMgr.autoLift}
+                  autoLift={selectionLifted}
                   onAutoLiftChange={handleAutoLiftChange}
                   onBeforeRun={requestModifierDecisionBeforeSupports}
+                  getCavityGeometry={getCavityGeometryForModel}
                 />
               </div>
             )}
@@ -10678,71 +10620,96 @@ export default function Home() {
           </>
         ) : scene.mode === 'printing' ? (
           <>
-            {PrintingPanelStack({
-              printingArtifact: printingArtifact,
-              printingOutputSizeLabel: printingOutputSizeLabel,
-              activePrinterProfile: activePrinterProfile,
-              printingResinName: printingResinName,
-              estimatedPrintTimeLabel: estimatedPrintTimeLabel,
-              estimatedVolumeMlLabel: estimatedVolumeMlLabel,
-              canDownloadPrintArtifact: canDownloadPrintArtifact,
-              canSendToPrinter: canSendToPrinter,
-              printingSendBusy: printingSendBusy,
-              printingSendStatusText: printingSendStatusText,
-              sendToPrinterButtonLabel: sendToPrinterButtonLabel,
-              printableConnectedPrinterFleet: printableConnectedPrinterFleet,
-              setPrintingTargetPickerMode: setPrintingTargetPickerMode,
-              setPrintingTargetPickerOpen: setPrintingTargetPickerOpen,
-              handleDownloadPrintArtifact: handleDownloadPrintArtifact,
-              handleSendToPrinter: handleSendToPrinter,
-              handleCancelSendToPrinter: handleCancelSendToPrinter,
-              completedSliceIntent: completedSliceIntent,
-              completedSaveDestinationPath: completedSaveDestinationPath,
-            })}
+            <PrintingPanelStack
+              printingArtifact={printingArtifact}
+              printingOutputSizeLabel={printingOutputSizeLabel}
+              activePrinterProfile={activePrinterProfile}
+              printingResinName={printingResinName}
+              estimatedPrintTimeLabel={estimatedPrintTimeLabel}
+              estimatedVolumeMlLabel={estimatedVolumeMlLabel}
+              canDownloadPrintArtifact={canDownloadPrintArtifact}
+              fileExportable={canExportSliceFile}
+              canSendToPrinter={canSendToPrinter}
+              printingSendBusy={printingSendBusy}
+              printingSendStatusText={printingSendStatusText}
+              sendToPrinterButtonLabel={sendToPrinterButtonLabel}
+              printableConnectedPrinterFleet={printableConnectedPrinterFleet}
+              setPrintingTargetPickerMode={setPrintingTargetPickerMode}
+              setPrintingTargetPickerOpen={setPrintingTargetPickerOpen}
+              handleDownloadPrintArtifact={handleDownloadPrintArtifact}
+              handleSendToPrinter={handleSendToPrinter}
+              handleCancelSendToPrinter={handleCancelSendToPrinter}
+              completedSliceIntent={completedSliceIntent}
+              completedSaveDestinationPath={completedSaveDestinationPath}
+            />
           </>
         ) : (
           <>
           </>
         )}
 
-        {SharedPanelStack({
-          scene: scene,
-          slicing: slicing,
-          transformMgr: transformMgr,
-          handleSceneLayerScrubStart: handleSceneLayerScrubStart,
-          handleSceneLayerScrubEnd: handleSceneLayerScrubEnd,
-          isCrossSectionEnabled: isCrossSectionEnabled,
-          handleToggleCrossSection: handleToggleCrossSection,
-          isTransformDebugOverlayOpen: isTransformDebugOverlayOpen,
-          setIsTransformDebugOverlayOpen: setIsTransformDebugOverlayOpen,
-          displayActiveModelId: displayActiveModelId,
-          transformDebugStats: transformDebugStats,
-          supportDebugStats: supportDebugStats,
-          formatDebugVec3: formatDebugVec3,
-          formatDebugVec3Like: formatDebugVec3Like,
-          formatDebugNumber: formatDebugNumber,
-          formatDebugTime: formatDebugTime,
-          formatDebugLatencyMs: formatDebugLatencyMs,
-          printingPreviewTotalLayers: printingPreviewTotalLayers,
-          printingSelectedLayer: printingSelectedLayer,
-          printingDisplayedLayer: printingDisplayedLayer,
-          isPrintingLayerScrubbing: isPrintingLayerScrubbing,
-          shouldShowScrubPreview: shouldShowScrubPreview,
-          printingSendProgress: printingSendProgress,
-          printingSendBusy: printingSendBusy,
-          printingSendStageText: printingSendStageText,
-          printingLayerPreviewUrlAt: layerPreviewUrlAt,
-          printingLayerPreviewCount: layerPreviewCount,
-          printingArtifact: printingArtifact,
-          printingUploadDialogOpen: printingUploadDialogOpen,
-          printingUploadDialogStage: printingUploadDialogStage,
-          printingUploadDisplayProgress: printingUploadDisplayProgress,
-          printingReadyPlateId: printingReadyPlateId,
-          printingPrintNowBusy: printingPrintNowBusy,
-          printingSendStatusText: printingSendStatusText,
-          printingSlicingBenchmark: printingSlicingBenchmark,
-        })}
+        <SharedPanelStack
+          scene={scene}
+          transformMgr={transformMgr}
+          isTransformDebugOverlayOpen={isTransformDebugOverlayOpen}
+          setIsTransformDebugOverlayOpen={setIsTransformDebugOverlayOpen}
+          displayActiveModelId={displayActiveModelId}
+          transformDebugStats={transformDebugStats}
+          supportDebugStats={supportDebugStats}
+          formatDebugVec3={formatDebugVec3}
+          formatDebugVec3Like={formatDebugVec3Like}
+          formatDebugNumber={formatDebugNumber}
+          formatDebugTime={formatDebugTime}
+          formatDebugLatencyMs={formatDebugLatencyMs}
+          printingPreviewTotalLayers={printingPreviewTotalLayers}
+          printingSelectedLayer={printingSelectedLayer}
+          printingDisplayedLayer={printingDisplayedLayer}
+          isPrintingLayerScrubbing={isPrintingLayerScrubbing}
+          shouldShowScrubPreview={shouldShowScrubPreview}
+          printingSendProgress={printingSendProgress}
+          printingSendBusy={printingSendBusy}
+          printingSendStageText={printingSendStageText}
+          printingLayerPreviewUrlAt={layerPreviewUrlAt}
+          printingLayerPreviewCount={layerPreviewCount}
+          printingArtifact={printingArtifact}
+          printingUploadDialogOpen={printingUploadDialogOpen}
+          printingUploadDialogStage={printingUploadDialogStage}
+          printingUploadDisplayProgress={printingUploadDisplayProgress}
+          printingReadyPlateId={printingReadyPlateId}
+          printingPrintNowBusy={printingPrintNowBusy}
+          printingSendStatusText={printingSendStatusText}
+          printingSlicingBenchmark={printingSlicingBenchmark}
+        />
       </FloatingPanelStack>
+
+      {scene.models.length > 0 && scene.mode !== 'printing' && (
+        <div
+          className="absolute right-0 z-10 pointer-events-auto"
+          style={{ top: 'calc(var(--topbar-height) + 6px)', bottom: 6, width: 48 }}
+        >
+          <CrossSliderPanel
+            layerIndex={slicing.layerIndex}
+            maxLayers={slicing.numLayers}
+            onLayerIndexChange={slicing.setLayerIndex}
+            onScrubStart={() => {
+              handleSceneLayerScrubStart();
+              slicing.beginScrub();
+            }}
+            onScrubEnd={() => {
+              handleSceneLayerScrubEnd();
+              slicing.endScrub();
+            }}
+            currentHeightMm={slicing.currentHeightMm}
+            maxHeightMm={slicing.heightMm}
+            lowerLayerIndex={slicing.lowerLayerIndex}
+            onLowerLayerIndexChange={slicing.setLowerLayerIndex}
+            lowerCurrentHeightMm={slicing.lowerCurrentHeightMm}
+            crossSectionEnabled={isCrossSectionEnabled}
+            onToggleCrossSection={handleToggleCrossSection}
+            layerHeightMm={slicing.layerHeightMm}
+          />
+        </div>
+      )}
 
       <div className="absolute inset-0 z-0 flex">
         <div
@@ -10814,8 +10781,6 @@ export default function Home() {
             activeModelId={sceneCanvasActiveModelId}
             visualActiveModelId={sceneCanvasVisualActiveModelId}
             selectedModelIds={sceneCanvasSelectedModelIds}
-            clipLower={sceneClipLower}
-            clipUpper={sceneClipUpper}
             meshColor={scene.meshColor}
             meshVisible={scene.meshVisible}
             shaderType={effectiveShaderType}
@@ -10828,7 +10793,7 @@ export default function Home() {
             interiorView={interiorView}
             plates={scene.plates}
             plateFrames={scene.plateFrames}
-            resolveModelPlateId={scene.resolveModelPlateId}
+            resolveModelPlateId={resolveModelPlateId}
             activePlateId={scene.activePlateId}
             plateViewRunId={scene.plateViewRunId}
             onActivatePlate={scene.activatePlate}
@@ -10840,6 +10805,8 @@ export default function Home() {
             // pointing at nothing.
             showPlateName={scene.models.length > 0}
             showPlateWidgets={scene.models.length > 0}
+            allowMultiPlate={activePrinterAllowsMultiPlate}
+            plateShape={activePrinterProfile?.plateShape === 'circle' ? 'circle' : 'rectangle'}
             onArrangePlate={() => {
               // The regular arrange, at the settings this button is for: 1mm apart with
               // Z-rotation allowed, and to this plate alone — it is the plate's own
@@ -10851,23 +10818,22 @@ export default function Home() {
             plateOrdering={scene.plateOrdering}
             plateLocked={scene.plateLocked}
             onTogglePlateLock={() => scene.setPlateLocked(!scene.plateLocked)}
-            plateClearTitle={scene.plates.length > 1 && scene.activePlateId !== scene.plates[0]?.id
+            plateClearTitle={plateCanBeRemoved({ plates: scene.plates, plateId: scene.activePlateId })
               ? _(msg({ message: 'Delete this plate', comment: 'Tooltip on the bin beside the build plate when the plate can go: it removes the bed and the models standing on it. Undo brings them back.' }))
               : _(msg({ message: 'Clear build plate', comment: 'Tooltip on the bin beside the build plate, which removes every model on it. Undo brings them back.' }))}
             onClearPlate={() => {
               const plateId = scene.activePlateId;
-              const isFirstPlate = plateId === scene.plates[0]?.id;
-              const intent = scene.plates.length > 1 && !isFirstPlate ? 'delete' : 'clear';
-              // An empty bed has nothing to lose, so it goes straight away; the
-              // confirmation is for the models a delete takes with it.
-              if (intent === 'delete'
-                && !scene.models.some((model) => scene.resolveModelPlateId(model) === plateId)) {
-                scene.removePlate(plateId);
+              const intent = plateCanBeRemoved({ plates: scene.plates, plateId }) ? 'delete' : 'clear';
+              // An empty bed has nothing to lose: a delete takes it straight away, and
+              // a clear has nothing to do. The confirmation is for the models either
+              // one takes with it.
+              if (modelsOnPlate({ models: scene.models, plateId, frames: scene.plateFrames }).length === 0) {
+                if (intent === 'delete') scene.removePlate(plateId);
                 return;
               }
               setPlateTrashIntent(intent);
             }}
-            cavityGeometryByModelId={new Map(Array.from(cavityGeometryByModelIdRef.current.entries()).map(([id, entry]) => [id, entry.geometry]))}
+            cavityGeometryByModelId={sceneCanvasCavityGeometryByModelId}
             disableRaycast={transformMgr.isTransforming}
             hideCrossSectionCap={false}
             onCameraChange={handleCameraChange}
@@ -10913,9 +10879,7 @@ export default function Home() {
             uniformScaling={uniformScaling}
             localTransformSpace={localTransformSpace}
             selectionRotationMode={selectionRotationMode}
-            autoLift={transformMgr.autoLift}
             liftDistance={transformMgr.liftDistance}
-            autoSnapEnabled={transformMgr.autoSnapEnabled}
             isModelPlateLocked={isModelPlateLocked}
             onBlockedByPlateLock={notifyPlateLocked}
             onTransformStart={handleTransformStart}
@@ -10959,11 +10923,14 @@ export default function Home() {
             higherContrastModelEdges={workspaceCameraSettings.higherContrastModelEdges}
             blockerEditMode={hollowingEditMode}
             selectionColor={themeMeshHighlightColors.selection}
+            multiMaterialMode={activePrinterProfile?.materialMode === 'multiTank'}
+            selectedBodies={liveSelectedBodies}
             hoverColor={themeMeshHighlightColors.hover}
             hoverTintStrength={effectiveHoverTintStrengthForScene}
             selectedTintStrength={effectiveSelectedTintStrengthForScene}
             supportsRef={supportsRef}
             supportDragGroupRef={supportDragGroupRef}
+            printingPlateSupports={printingPlateSupports}
             holdSupportDragDelta={holdSupportDragDeltaUntilSupportSync}
             supportDragTransactionId={supportDragTransactionId}
             customPrepareLassoSelection={{
@@ -11042,7 +11009,6 @@ export default function Home() {
             supportRenderRefreshNonce={supportRenderRefreshNonce}
             gizmoResetNonce={gizmoResetNonce}
             historyTransformResyncToken={historyTransformResyncTick}
-            isLayerScrubbing={scene.mode === 'printing' ? isPrintingLayerScrubbing : isSceneLayerScrubbing}
             arrangeArrayPreviewItems={arrangeArrayPreviewItems}
             hideDuplicateSourceDuringApply={isDuplicating}
             view3dSettings={scene.view3dSettings}
@@ -11149,9 +11115,9 @@ export default function Home() {
             printingPreviewTargetResolution={printingPreviewTargetResolution}
             activePrinterProfile={activePrinterProfile}
             printingPreviewVisualTransform={printingPreviewVisualTransform}
-            models={printingScrubPreviewModels}
-            supportDragGroupRef={supportDragGroupRef}
-            supportRenderRefreshNonce={supportRenderRefreshNonce}
+            models={printingScrubScope.models}
+            supportGroupRef={printingScrubSupportGroupRef}
+            supportVersion={printingScrubSupportVersion}
             printingPreviewScrubUpscaleTransform={printingPreviewScrubUpscaleTransform}
             printingPreviewPngUrlForDisplay={printingPreviewPngUrlForDisplay}
             isPrintingPngLoaded={isPrintingPngLoaded}
@@ -11210,6 +11176,8 @@ export default function Home() {
       {/* The cut's own right-click menu and its waypoint hover hint. */}
       <OrganicCutOverlay session={organicCut} toolActive={organicCutToolActive} />
 
+      <RenderProfilerOverlay />
+
       <DiagnosticsModals
         clearHistory={clearHistory}
         clearHistoryDebugEvents={clearHistoryDebugEvents}
@@ -11242,43 +11210,11 @@ export default function Home() {
         activePrinterProfile={activePrinterProfile}
         canPrintNow={canPrintNow}
         canSendToPrinter={canSendToPrinter}
-        cancelPrintingMonitorWebcamReadinessCheck={cancelPrintingMonitorWebcamReadinessCheck}
-        dashboardMonitorDevices={dashboardMonitorDevices}
-        executeDeleteMonitorRecentPlate={executeDeleteMonitorRecentPlate}
-        executePrintingMonitorControlAction={executePrintingMonitorControlAction}
-        executePrintingMonitorFeatureToggle={executePrintingMonitorFeatureToggle}
-        executePrintingMonitorSdcpDebugCommand={executePrintingMonitorSdcpDebugCommand}
-        executeStartMonitorRecentPlate={executeStartMonitorRecentPlate}
-        handleCopyPrintingMonitorDebugBundle={handleCopyPrintingMonitorDebugBundle}
-        handleDeleteMonitorRecentPlate={handleDeleteMonitorRecentPlate}
+        fileExportable={canExportSliceFile}
         handlePrintNow={handlePrintNow}
-        handlePrintingMonitorControlAction={handlePrintingMonitorControlAction}
-        handlePrintingMonitorStoragePathChange={handlePrintingMonitorStoragePathChange}
-        handleResetPrintingMonitorWebcamStreamSlot={handleResetPrintingMonitorWebcamStreamSlot}
-        handleSavePrintingMonitorWebcamSnapshot={handleSavePrintingMonitorWebcamSnapshot}
         handleSendToPrinter={handleSendToPrinter}
-        handleStartMonitorRecentPlate={handleStartMonitorRecentPlate}
-        hasPrintingMonitorFleet={hasPrintingMonitorFleet}
-        isPreSliceTargetPicker={isPreSliceTargetPicker}
-        isPrintingMonitorDebugOpen={isPrintingMonitorDebugOpen}
-        isPrintingMonitorPolling={isPrintingMonitorPolling}
-        isPrintingMonitorPrinterMenuOpen={isPrintingMonitorPrinterMenuOpen}
-        isPrintingMonitorRecentPlatesLoading={isPrintingMonitorRecentPlatesLoading}
-        isPrintingMonitorRtspDebugOpen={isPrintingMonitorRtspDebugOpen}
-        isPrintingMonitorSelectedPrinterOffline={isPrintingMonitorSelectedPrinterOffline}
-        isPrintingMonitorStatusRequestInFlight={isPrintingMonitorStatusRequestInFlight}
-        isPrintingMonitorThumbnailLoaded={isPrintingMonitorThumbnailLoaded}
-        isPrintingMonitorWebcamLoaded={isPrintingMonitorWebcamLoaded}
-        isPrintingMonitorWebcamResetBusy={isPrintingMonitorWebcamResetBusy}
-        isPrintingMonitorWebcamSnapshotSaving={isPrintingMonitorWebcamSnapshotSaving}
-        isPrintingMonitorWithinSlowResponseGrace={isPrintingMonitorWithinSlowResponseGrace}
-        isPrintingTargetMaterialsLoading={isPrintingTargetMaterialsLoading}
         modeBeforePrintingRef={modeBeforePrintingRef}
-        monitorSelectableDevices={monitorSelectableDevices}
-        monitorWebcamDisplayAspectRatio={monitorWebcamDisplayAspectRatio}
-        monitorWebcamTransform={monitorWebcamTransform}
-        monitoringDevice={monitoringDevice}
-        openPrintingMonitorForTargetDevice={openPrintingMonitorForTargetDevice}
+        monitor={monitor}
         performSendToPrinter={performSendToPrinter}
         preSlicePrintConfirmOpen={preSlicePrintConfirmOpen}
         preSlicePrintConfirmResolverRef={preSlicePrintConfirmResolverRef}
@@ -11289,112 +11225,25 @@ export default function Home() {
         printingDialogIsIndeterminate={printingDialogIsIndeterminate}
         printingDialogProgressPercent={printingDialogProgressPercent}
         printingDialogStageLabel={printingDialogStageLabel}
-        printingMonitorActionBusy={printingMonitorActionBusy}
-        printingMonitorActionStatus={printingMonitorActionStatus}
-        printingMonitorAnyActionBusy={printingMonitorAnyActionBusy}
-        printingMonitorCanExpandWebcam={printingMonitorCanExpandWebcam}
-        printingMonitorCancelButtonAnimating={printingMonitorCancelButtonAnimating}
-        printingMonitorCancelButtonDisabled={printingMonitorCancelButtonDisabled}
-        printingMonitorControlPendingAction={printingMonitorControlPendingAction}
-        printingMonitorDashboardSnapshots={printingMonitorDashboardSnapshots}
-        printingMonitorDebugBundle={printingMonitorDebugBundle}
-        printingMonitorDebugCopyState={printingMonitorDebugCopyState}
-        printingMonitorDebugPanels={printingMonitorDebugPanels}
-        printingMonitorDetailWebcamExpanded={printingMonitorDetailWebcamExpanded}
-        printingMonitorDisplayCurrentLayer={printingMonitorDisplayCurrentLayer}
-        printingMonitorDisplayMaterialProfile={printingMonitorDisplayMaterialProfile}
-        printingMonitorDisplayProgressPct={printingMonitorDisplayProgressPct}
-        printingMonitorDisplayTotalLayers={printingMonitorDisplayTotalLayers}
-        printingMonitorEmergencyStopDisabled={printingMonitorEmergencyStopDisabled}
-        printingMonitorHasActivePrint={printingMonitorHasActivePrint}
-        printingMonitorHasCamera={printingMonitorHasCamera}
-        printingMonitorHeaderBottomLabel={printingMonitorHeaderBottomLabel}
-        printingMonitorHeaderTitle={printingMonitorHeaderTitle}
-        printingMonitorHeaderTopLabel={printingMonitorHeaderTopLabel}
-        printingMonitorHeaderUsesFleetLabelOrder={printingMonitorHeaderUsesFleetLabelOrder}
-        printingMonitorInlineWebcamUrl={printingMonitorInlineWebcamUrl}
-        printingMonitorIsPauseTransition={printingMonitorIsPauseTransition}
-        printingMonitorLastFeatureToggleResponse={printingMonitorLastFeatureToggleResponse}
-        printingMonitorLeftColumnRef={printingMonitorLeftColumnRef}
-        printingMonitorModalOpen={printingMonitorModalOpen}
-        printingMonitorModalWidthClass={printingMonitorModalWidthClass}
-        printingMonitorPauseButtonAnimating={printingMonitorPauseButtonAnimating}
-        printingMonitorPauseButtonDisabled={printingMonitorPauseButtonDisabled}
-        printingMonitorPendingConfirmation={printingMonitorPendingConfirmation}
-        printingMonitorPlatesStoragePath={printingMonitorPlatesStoragePath}
-        printingMonitorPrinterMenuRef={printingMonitorPrinterMenuRef}
-        printingMonitorPrinterThumbnailSrc={printingMonitorPrinterThumbnailSrc}
-        printingMonitorRecentPlates={printingMonitorRecentPlates}
-        printingMonitorRecentPlatesError={printingMonitorRecentPlatesError}
-        printingMonitorRelayAutoRetryCountRef={printingMonitorRelayAutoRetryCountRef}
-        printingMonitorRelayAutoRetryTimeoutRef={printingMonitorRelayAutoRetryTimeoutRef}
-        printingMonitorRelayBaseWsUrl={printingMonitorRelayBaseWsUrl}
-        printingMonitorRelayDebugTransport={printingMonitorRelayDebugTransport}
-        printingMonitorRelayReclaimDebug={printingMonitorRelayReclaimDebug}
-        printingMonitorRtspDebugSummary={printingMonitorRtspDebugSummary}
-        printingMonitorRtspSourceUrl={printingMonitorRtspSourceUrl}
-        printingMonitorSlowResponseGraceRemainingSec={printingMonitorSlowResponseGraceRemainingSec}
-        printingMonitorSnapshot={printingMonitorSnapshot}
-        printingMonitorThumbnailDisplayUrl={printingMonitorThumbnailDisplayUrl}
-        printingMonitorThumbnailUrl={printingMonitorThumbnailUrl}
-        printingMonitorUsesTwoColumnDetailLayout={printingMonitorUsesTwoColumnDetailLayout}
-        printingMonitorViewMode={printingMonitorViewMode}
-        printingMonitorWebcamCanResetStreamSlot={printingMonitorWebcamCanResetStreamSlot}
-        printingMonitorWebcamDisplayPresentation={printingMonitorWebcamDisplayPresentation}
-        printingMonitorWebcamLoadError={printingMonitorWebcamLoadError}
-        printingMonitorWebcamSectionRef={printingMonitorWebcamSectionRef}
-        printingMonitorWebcamStatusPresentation={printingMonitorWebcamStatusPresentation}
-        printingMonitorWebcamUrl={printingMonitorWebcamUrl}
-        printingMonitorWebcamUsesRelayWs={printingMonitorWebcamUsesRelayWs}
-        printingMonitorWebcamViewportRef={printingMonitorWebcamViewportRef}
-        printingMonitoringAdapter={printingMonitoringAdapter}
         printingPrintNowBusy={printingPrintNowBusy}
         printingProcessingElapsedLabel={printingProcessingElapsedLabel}
         printingReadyPlateId={printingReadyPlateId}
         printingSendBusy={printingSendBusy}
         printingSendStatusText={printingSendStatusText}
-        printingTargetDevice={printingTargetDevice}
-        printingTargetDeviceId={printingTargetDeviceId}
-        printingTargetMaterialError={printingTargetMaterialError}
-        printingTargetMaterialGroups={printingTargetMaterialGroups}
-        printingTargetMaterialId={printingTargetMaterialId}
-        printingTargetMaterialOptions={printingTargetMaterialOptions}
-        printingTargetPickerOpen={printingTargetPickerOpen}
         printingUploadDialogOpen={printingUploadDialogOpen}
         printingUploadDialogStage={printingUploadDialogStage}
         printingUploadTelemetry={printingUploadTelemetry}
-        refreshPrintingMonitorRecentPlates={refreshPrintingMonitorRecentPlates}
-        requiresRemoteMaterialSelectionForUpload={requiresRemoteMaterialSelectionForUpload}
         scene={scene}
-        schedulePrintingMonitorMjpegReadinessCheck={schedulePrintingMonitorMjpegReadinessCheck}
-        setIsPrintingMonitorDebugOpen={setIsPrintingMonitorDebugOpen}
-        setIsPrintingMonitorPrinterMenuOpen={setIsPrintingMonitorPrinterMenuOpen}
-        setIsPrintingMonitorPrinterThumbnailFailed={setIsPrintingMonitorPrinterThumbnailFailed}
-        setIsPrintingMonitorRtspDebugOpen={setIsPrintingMonitorRtspDebugOpen}
-        setIsPrintingMonitorWebcamLoaded={setIsPrintingMonitorWebcamLoaded}
         setPreSlicePrintConfirmOpen={setPreSlicePrintConfirmOpen}
-        setPrintingMonitorDeviceId={setPrintingMonitorDeviceId}
-        setPrintingMonitorModalOpen={setPrintingMonitorModalOpen}
-        setPrintingMonitorPendingConfirmation={setPrintingMonitorPendingConfirmation}
-        setPrintingMonitorViewMode={setPrintingMonitorViewMode}
-        setPrintingMonitorWebcamAspectRatio={setPrintingMonitorWebcamAspectRatio}
-        setPrintingMonitorWebcamExpanded={setPrintingMonitorWebcamExpanded}
-        setPrintingMonitorWebcamLoadError={setPrintingMonitorWebcamLoadError}
-        setPrintingTargetDeviceId={setPrintingTargetDeviceId}
-        setPrintingTargetMaterialId={setPrintingTargetMaterialId}
-        setPrintingTargetPickerMode={setPrintingTargetPickerMode}
-        setPrintingTargetPickerOpen={setPrintingTargetPickerOpen}
         setPrintingUploadDialogOpen={setPrintingUploadDialogOpen}
         setShouldAutoSliceOnExportEntry={setShouldAutoSliceOnExportEntry}
         setShowPrintingResliceModal={setShowPrintingResliceModal}
         setShowSliceCompletedModal={setShowSliceCompletedModal}
         shouldReturnToPrintingAfterSliceRef={shouldReturnToPrintingAfterSliceRef}
-        shouldShowPrintingMonitorSlowResponseCard={shouldShowPrintingMonitorSlowResponseCard}
         showPrintingResliceModal={showPrintingResliceModal}
         showSliceCompletedModal={showSliceCompletedModal}
         sliceCompletedModalData={sliceCompletedModalData}
         slicedLayerHeightMm={slicedLayerHeightMm}
-        triggerPrintingMonitorWebcamRetry={triggerPrintingMonitorWebcamRetry}
         uvToolsLaunchingPath={uvToolsLaunchingPath}
       />
 
@@ -11438,6 +11287,22 @@ export default function Home() {
         zipPickerState={zipPickerState}
       />
 
+      <SceneMaterialReassignModal
+        open={Boolean(materialReassignPrompt)}
+        previousPrinterName={materialReassignPrompt?.previousName ?? ''}
+        newPrinterName={materialReassignPrompt?.newName ?? ''}
+        mode={materialReassignPrompt?.mode ?? 'reassign'}
+        canReassign={(materialReassignPrompt?.options.length ?? 0) > 0}
+        rows={materialReassignPrompt?.rows ?? []}
+        options={materialReassignPrompt?.options ?? []}
+        tankRows={materialReassignPrompt?.tankRows ?? []}
+        canAssignTanks={materialReassignPrompt?.canAssignTanks ?? false}
+        onApply={applyMaterialReassignment}
+        onUnassign={unassignSceneMaterialsForPrinter}
+        onAssignTanks={assignSceneMaterialsToMatchingTanks}
+        onKeepPrevious={keepPreviousPrinterForMaterials}
+      />
+
       <ModifierModals
         handleCancelDestructiveTransform={handleCancelDestructiveTransform}
         handleConfirmBlockerReset={handleConfirmBlockerReset}
@@ -11470,122 +11335,6 @@ export default function Home() {
       />
 
       <GpuPerformanceWarningModal />
-
-      <TetrahedralRemeshConfirmModal
-        isOpen={tetSurfaceConfirmModelId !== null}
-        onCancel={() => setTetSurfaceConfirmModelId(null)}
-        onConfirm={() => {
-          const targetId = tetSurfaceConfirmModelId;
-          setTetSurfaceConfirmModelId(null);
-          if (targetId) {
-            setTetSurfaceCancelling(false);
-            setTetSurfaceToken(null);
-            setTetSurfaceProgress({ startedAt: performance.now(), phase: null, phases: [] });
-            void scene.tetSurfaceModelInPlace(targetId, TET_SURFACE_DEFAULT_OPTIONS, {
-              onToken: setTetSurfaceToken,
-              onProgress: (progress) => setTetSurfaceProgress((previous) => (
-                previous
-                  ? { ...previous, phase: progress, phases: [...previous.phases, progress] }
-                  : previous
-              )),
-            }).finally(() => {
-              setTetSurfaceProgress(null);
-              setTetSurfaceToken(null);
-              setTetSurfaceCancelling(false);
-            });
-          }
-        }}
-      />
-
-      {tetSurfaceProgress && (
-        <SurfacingProgressModal
-          state={tetSurfaceProgress}
-          cancelling={tetSurfaceCancelling}
-          presentation={{
-            title: _(msg`Remesh`),
-            subtitle: _(msg`Rebuilding the surface.`),
-            ariaLabel: _(msg`Remesh`),
-            progressAriaLabel: _(msg`Remesh progress`),
-            icon: Pyramid,
-            accent: '#d97706',
-            phaseLabel: (name) => translateTetSurfacePhase(name, _),
-            progressFraction: tetSurfaceProgressFraction,
-            notices: [
-              {
-                tone: 'info',
-                body: (
-                  <Trans>The rebuilt surface will replace this model in your current scene. Large models take longer, and some models cannot be rebuilt at all and are left untouched. You can undo this afterwards.</Trans>
-                ),
-              },
-            ],
-          }}
-          onStop={() => {
-            if (tetSurfaceCancelling || !tetSurfaceToken) return;
-            // Stops at the next phase boundary, so the model is left exactly as it was.
-            setTetSurfaceCancelling(true);
-            void cancelMeshRepair(tetSurfaceToken);
-          }}
-        />
-      )}
-
-
-      <ShrinkWrapConfirmModal
-        isOpen={shrinkWrapConfirmModelId !== null}
-        onCancel={() => setShrinkWrapConfirmModelId(null)}
-        onConfirm={() => {
-          const targetId = shrinkWrapConfirmModelId;
-          setShrinkWrapConfirmModelId(null);
-          if (targetId) {
-            setShrinkWrapCancelling(false);
-            setShrinkWrapToken(null);
-            setShrinkWrapProgress({ startedAt: performance.now(), phase: null, phases: [] });
-            void scene.solidRemeshModelInPlace(targetId, SOLID_REMESH_DEFAULT_OPTIONS, {
-              onToken: setShrinkWrapToken,
-              onProgress: (progress) => setShrinkWrapProgress((previous) => (
-                previous
-                  ? { ...previous, phase: progress, phases: [...previous.phases, progress] }
-                  : previous
-              )),
-            }).finally(() => {
-              setShrinkWrapProgress(null);
-              setShrinkWrapToken(null);
-              setShrinkWrapCancelling(false);
-            });
-          }
-        }}
-      />
-
-      {shrinkWrapProgress && (
-        <SurfacingProgressModal
-          state={shrinkWrapProgress}
-          cancelling={shrinkWrapCancelling}
-          presentation={{
-            title: _(msg`Shrink-Wrap`),
-            subtitle: _(msg`Resolving the surface into a solid.`),
-            ariaLabel: _(msg`Shrink-Wrap`),
-            progressAriaLabel: _(msg`Shrink-Wrap progress`),
-            icon: RefreshCw,
-            accent: '#2563eb',
-            phaseLabel: (name) => translateSolidRemeshPhase(name, _),
-            progressFraction: solidRemeshProgressFraction,
-            notices: [
-              {
-                tone: 'info',
-                body: (
-                  <Trans>The rebuilt surface will replace this model in your current scene. Large models take longer, and some models cannot be rebuilt at all and are left untouched. You can undo this afterwards.</Trans>
-                ),
-              },
-            ],
-          }}
-          onStop={() => {
-            if (shrinkWrapCancelling || !shrinkWrapToken) return;
-            // Stops at the next phase boundary, so the model is left exactly as it was.
-            setShrinkWrapCancelling(true);
-            void cancelMeshRepair(shrinkWrapToken);
-          }}
-        />
-      )}
-
 
       <MeshRepairModals
         isManualRepairing={isManualRepairing}
@@ -11663,6 +11412,54 @@ export default function Home() {
       )}
 
       <StructuredDialogModal
+        open={printerSceneConflictPreviousId !== null}
+        ariaLabel={_(msg`Multi-Material scene on a single-material printer`)}
+        title={_(msg`This scene is made for a multi-material printer`)}
+        subtitle={_(msg`Its materials stay hidden until you switch back`)}
+        icon={<AlertTriangle className="h-4 w-4" />}
+        iconTone="warning"
+        closeAriaLabel={_(msg`Keep the Multi-Tank printer`)}
+        onClose={keepMultiTankPrinter}
+        actions={(
+          <>
+            <Button
+              variant="secondary"
+              onClick={keepMultiTankPrinter}
+            >
+              <Trans>Cancel</Trans>
+            </Button>
+            <Button
+              variant="tinted-accent"
+              onClick={() => {
+                setPrinterSceneConflictPreviousId(null);
+                // Non-destructive: the assignments stay on the models and come back
+                // when a Multi-Tank printer is selected again. Only this choice is
+                // acknowledged, so picking the printer again does not re-ask.
+                setConflictAcknowledgedPrinterId(activePrinterProfile?.id ?? null);
+              }}
+            >
+              <Trans>Continue</Trans>
+            </Button>
+          </>
+        )}
+      >
+        <div className="space-y-2">
+          <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+            <Trans>
+              Its materials are split across several tanks, which the printer selected
+              now cannot print. The assignments stay with the scene and its models are
+              shown in their normal colour while this printer is selected.
+            </Trans>
+          </p>
+          <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+            <Trans>
+              Switch to a multi-material printer later and the assignments come back.
+            </Trans>
+          </p>
+        </div>
+      </StructuredDialogModal>
+
+      <StructuredDialogModal
         open={plateTrashIntent !== null}
         ariaLabel={plateTrashIntent === 'delete'
           ? _(msg`Confirm deleting the plate`)
@@ -11700,10 +11497,8 @@ export default function Home() {
                 //
                 // The plate, not the scene: with more than one bed, the bin empties
                 // the one you are working on and leaves the others alone.
-                void scene.deleteModels(
-                  scene.models
-                    .filter((model) => scene.resolveModelPlateId(model) === scene.activePlateId)
-                    .map((model) => model.id),
+                void deleteModels(
+                  modelsOnPlate({ models: scene.models, plateId: scene.activePlateId, frames: scene.plateFrames }).map((model) => model.id),
                 );
               }}
             >

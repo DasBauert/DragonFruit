@@ -1,5 +1,6 @@
 import React, { useMemo, useEffect } from 'react';
 import * as THREE from 'three';
+import { getSceneClipPlanes } from '@/features/slicing/sceneClipStore';
 import type { DetectedIsland } from '@/volumeAnalysis/Islands/types';
 import { steepFlatNeedsCoverage } from '@/supports/autoSupport/poseStability';
 
@@ -25,6 +26,13 @@ const MUTED_OPACITY = 0.12;
 const TOPPLE_COOL = new THREE.Color('#ffd28a');
 /** ...and the patch carrying the most: saturated orange-red. */
 const TOPPLE_HOT = new THREE.Color('#ff3d00');
+/**
+ * The patches are copied from the model's own triangles, but the viewport may draw
+ * its display mesh, the same surface split differently. Coplanar triangles on two
+ * tessellations do not round to the same depth, so without an offset the patch
+ * loses the depth test on scattered pixels.
+ */
+const OVER_DRAWN_MESH = { polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 } as const;
 
 /**
  * Per-vertex topple weight: the average of the load shares carried by the faces
@@ -138,6 +146,7 @@ interface IslandOverhangOverlayProps {
    *  floor keeps its contacts, because a large flat is the best anchoring
    *  surface the part has, so it is drawn at full strength too. */
   dragTotalMm3?: number;
+  /** Cross-section planes: the overlay must disappear with the solid it marks. */
 }
 
 export function IslandOverhangOverlay({
@@ -245,6 +254,7 @@ export function IslandOverhangOverlay({
       opacity: OVERHANG_OPACITY,
       side: THREE.DoubleSide,
       depthWrite: false,
+      ...OVER_DRAWN_MESH,
     });
     applyOverhangShader(material, true);
     return material;
@@ -256,6 +266,7 @@ export function IslandOverhangOverlay({
       opacity: MUTED_OPACITY,
       side: THREE.DoubleSide,
       depthWrite: false,
+      ...OVER_DRAWN_MESH,
     });
     applyOverhangShader(material, true);
     return material;
@@ -268,10 +279,22 @@ export function IslandOverhangOverlay({
       opacity: OVERHANG_OPACITY,
       side: THREE.DoubleSide,
       depthWrite: false,
+      ...OVER_DRAWN_MESH,
     });
     applyOverhangShader(material, false);
     return material;
   }, []);
+
+  // The scene's shared planes: stable identity and length, so a scrub moves
+  // their constants without recompiling these materials.
+  const clippingPlanes = getSceneClipPlanes();
+
+  useEffect(() => {
+    for (const material of [toppleMaterial, formationMaterial, mutedMaterial]) {
+      material.clippingPlanes = clippingPlanes;
+      material.needsUpdate = true;
+    }
+  }, [clippingPlanes, toppleMaterial, formationMaterial, mutedMaterial]);
 
   useEffect(() => {
     return () => {
@@ -293,7 +316,13 @@ export function IslandOverhangOverlay({
   if (built.meshes.length === 0 && !built.toppleGeometry && !built.mutedGeometry) return null;
 
   return (
-    <group position={[-centerOffset.x, -centerOffset.y, -centerOffset.z]}>
+    <group
+      position={[-centerOffset.x, -centerOffset.y, -centerOffset.z]}
+      // The overhang scan is an overlay on the model, not part of its solid.
+      // Feeding it to the cross-section stencil painted the cap over the
+      // cut-away region wherever an overhang was scanned.
+      userData={{ noStencil: true }}
+    >
       {built.meshes.map((b) => (
         <mesh key={b.id} geometry={b.geometry} renderOrder={1001} raycast={() => null}>
           <primitive object={formationMaterial} attach="material" />

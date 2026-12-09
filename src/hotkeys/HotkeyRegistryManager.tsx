@@ -19,7 +19,11 @@ try {
     }
 } catch (e) {}
 
-if (typeof EventTarget !== 'undefined') {
+// Development only. The guard tells library code from app code by the source
+// paths in the stack, and a production bundle has none: there `node_modules`
+// is just another chunk, so three's OrbitControls (which listens for keydown on
+// the document from `connect()`) was reported as a violation in every release.
+if (process.env.NODE_ENV !== 'production' && typeof EventTarget !== 'undefined') {
     const originalAddEventListener = EventTarget.prototype.addEventListener;
     EventTarget.prototype.addEventListener = function (
         this: EventTarget,
@@ -161,11 +165,13 @@ export function setupHotkeyListeners() {
 
         const isPrimaryModifier = getPrimaryModifierKey() === 'meta' ? e.metaKey : e.ctrlKey;
         
-        // Prevent browser default behaviors
+        // Prevent browser default behaviors. `p` is here because Ctrl+Shift+P is
+        // the profiler's binding and the platform reads it as Print; without the
+        // suppression the print dialog opens over the app instead.
         if (
             (isPrimaryModifier && ['s', 'a', 'c', 'v', 'z', 'y'].includes(key)) ||
             ['delete', 'backspace', 'arrowup', 'arrowdown'].includes(key) ||
-            (e.shiftKey && isPrimaryModifier && ['d', 'c', 'x', 'a', 'n', 'm', 'k'].includes(key))
+            (e.shiftKey && isPrimaryModifier && ['d', 'c', 'x', 'a', 'n', 'm', 'k', 'p'].includes(key))
         ) {
             e.preventDefault();
         }

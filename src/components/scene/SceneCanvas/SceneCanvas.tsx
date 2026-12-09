@@ -8,7 +8,7 @@ import { hotkeyStore, useActionActive } from '@/hotkeys/hotkeyStore';
 import dynamic from 'next/dynamic';
 import * as THREE from 'three';
 import { AlertTriangle } from 'lucide-react';
-import { OrbitControls } from '@react-three/drei';
+import { PivotOrbitControls, type PivotOrbitControlsHandle } from '@/components/scene/camera/PivotOrbitControls';
 import { ZUpGizmoViewcube } from './ZUpGizmoViewcube';
 import { ZUpGizmoHelper } from './ZUpGizmoHelper';
 import {
@@ -37,13 +37,14 @@ import type { ScanResults } from '@/volumeAnalysis/IslandScan/ScanOrchestrator';
 import type { TransformMode, ModelTransform } from '@/hooks/useModelTransform';
 import type { LimitationCode, SupportMode, WarningCode } from '@/supports/types';
 import { contactEndpointsFor, getSupportTypeDescriptor, hostKnotFieldsFor, INLINE_ROOT_TYPES, previewTypesByPriority, SUPPORT_COLLECTION_KEYS, SUPPORT_TYPES, type SupportTypeId } from '@/supports/supportTypeRegistry';
+import { changedSupportModels, EMPTY_SUPPORT_ENTITIES, EMPTY_SUPPORT_MODELS, getSupportModelIndex, type SupportModelIndex } from '@/supports/supportModelIndex';
+import { installPerfProfilerHandle, perfLayerEnabled, perfMark, perfMeasure } from '@/utils/perfProbe';
 import { EMPTY_PLACEMENT_ACTIVE, EMPTY_PLACEMENT_PREVIEWS, type SupportPlacementActive, type SupportPlacementPreviews } from '@/supports/rendering';
-import { collectRaftBaseCirclesByModel, raftFootprintSourceRefs, RAFT_UNASSIGNED_MODEL_KEY } from '@/supports/Rafts/Crenelated/raftFootprintCircles';
-import { collectSupportMarqueeShapes } from './supportMarqueeShapes';
+import { collectRaftBaseCirclesByModel, raftFootprintSourceRefs, RAFT_UNASSIGNED_MODEL_KEY, type RaftBaseCirclesByModel } from '@/supports/Rafts/Crenelated/raftFootprintCircles';
+import { collectSupportMarqueeShapes, type SupportMarqueeShape } from './supportMarqueeShapes';
 import type { SupportData } from '@/supports/rendering';
 import { subscribe as subscribeSupportState, getSnapshot as getSupportSnapshot } from '@/supports/state';
 import { getModelIdForSupportEntityId } from '@/supports/state';
-import FootprintBorderRenderer from '@/supports/Rafts/Crenelated/rendering/FootprintBorderRenderer';
 import type { PlateFootprintSource } from '@/supports/Rafts/Crenelated/geometry/modelPlateFootprint';
 import SliceSatBoundingMeshRenderer from '@/supports/Rafts/Crenelated/rendering/SliceSatBoundingMeshRenderer';
 import { getRaftSettings, subscribeToRaftStore } from '@/supports/Rafts/Crenelated/RaftState';
@@ -104,23 +105,36 @@ import {
   writeCornerOnlyWireframePositions,
 } from './SceneCanvasGeometry';
 import { ModelAttachedSupportLayer } from './ModelAttachedSupportLayer';
-import { FollowModelMove } from './FollowModelMove';
+import { usePrepareMergedSupportCache } from '@/supports/prepare/mergedSupportCache';
+import { PrepareMergedSupportMesh } from '@/supports/prepare/PrepareMergedSupportMesh';
+import { SupportShaderWarmup } from '@/supports/instanced/SupportShaderWarmup';
 import {
   CameraModeEntryFramingController,
+  CameraPoseRecorder,
   CameraProjectionController,
   HorizonLock,
   OrthoFrustumSync,
   OrthoPickRayAlignment,
   OrbitPivotIndicator,
   TrackpadGesturePoseApplier,
+  WheelZoomPoseApplier,
 } from './SceneCanvasCameraControllers';
 import {
   ORTHO_MAX_RADIUS,
   ORTHO_MIN_RADIUS,
-  dollyOrthoToCursor,
   orthoWheelRadiusScale,
 } from '@/components/scene/camera/orthoDolly';
+import {
+  WHEEL_ZOOM_POSE_RELEASE_MS,
+  applyWheelZoomToPose,
+  createWheelZoomPose,
+  perspectiveWheelRadiusScale,
+  seedWheelZoomPose,
+  type WheelZoomPose,
+} from '@/components/scene/camera/wheelZoomPose';
 import { useMarqueeSelectionHandlers } from './useMarqueeSelectionHandlers';
+import { getOptimisticSelectedModelId, setOptimisticSelectedModelId } from './optimisticModelSelection';
+import { FootprintOutlineGroup, type FootprintOutlineTarget } from './FootprintOutlineGroup';
 import {
   marqueeModeForDrag,
   marqueeRectForDrag,
@@ -131,15 +145,19 @@ import {
   type ProjectedMesh,
 } from './marqueeHitTest';
 import { PickingEmptySpaceHoverResetter, SceneRenderBindings } from './SceneCanvasInteractionBits';
+import { SceneRenderProfiler } from './SceneRenderProfiler';
+import { recordReactCommit } from '@/utils/debug/renderProfiler';
 
 import { PickingProviderWrapper, SelectionSync, useInteractionWarning } from './SceneSelectionAndPicking';
 import { CameraClipPlaneStabilizer, CameraProvider, EnableLocalClipping, Helpers, Lights, SceneMoodOverlay } from './SceneEnvironment';
 import { plateNumberPlaceholder } from '@/features/scene/plates/plateMessages';
-import { plateCascadeOffsetMm, type PlateOrdering } from '@/features/scene/plates/plateCascade';
+import type { PlateOrdering } from '@/features/scene/plates/plateCascade';
+import { appendedPlateSlots, plateFrameFor, plateLocalRect } from '@/features/scene/plates/plateLayout';
 import { modelAnswersPointer, modelPlateScope, sceneryModelIds, SCENERY_DIM, type PlateScope } from '@/features/scene/plates/plateInteractivity';
 import type { PlateFrame, ScenePlate } from '@/features/scene/useSceneCollectionManager';
 import { StlMesh } from './StlMesh';
 import { setClipBounds } from './clipBoundsStore';
+import { getSceneClip, subscribeSceneClip } from '@/features/slicing/sceneClipStore';
 import { setSupportPlacementGuideZ, useSupportPlacementGuideActive } from './supportPlacementGuideStore';
 import { setModelMesh } from '@/supports/autoSupport/meshStore';
 import { setSupportNavigationActive } from '@/supports/interaction/navigationActiveStore';
@@ -161,6 +179,14 @@ import {
   subscribeToCameraFeelSettings,
   type CameraFeelPreset,
 } from '@/components/settings/cameraFeelPreferences';
+import {
+  DEFAULT_CAMERA_ORBIT_PIVOT_SETTINGS,
+  getSavedCameraOrbitPivotSettings,
+  subscribeToCameraOrbitPivotSettings,
+} from '@/components/settings/cameraOrbitPivotPreferences';
+import { platePivotFromRay, type PlatePivotBounds } from '@/components/scene/camera/orbitPivot';
+import { CursorOrbitPivot } from '@/components/scene/camera/CursorOrbitPivot';
+
 import {
   DEFAULT_CAMERA_TRACKPAD_SETTINGS,
   getSavedCameraTrackpadSettings,
@@ -186,10 +212,10 @@ import {
   isBoundsOutsideVolume,
   shouldUsePreciseBoundsForTransform,
 } from '@/utils/modelBounds';
-import { computeLowestZ, countTriangles } from '@/utils/geometry';
+import { countTriangles } from '@/utils/geometry';
 import { quaternionFromGlobalEuler } from '@/utils/rotation';
 import { Toast } from '@/components/atoms';
-import { getCenteredPositions } from '@/utils/modelBounds';
+import { getCenteredPositionSource, type CenteredPositionSource } from '@/utils/modelBounds';
 import { emitImmediateModelHover } from '@/supports/interaction/pointerOcclusion';
 import { SupportPathfindingDebugHud, SupportPathfindingDebugOverlay } from '@/components/scene/SupportPathfindingDebugOverlay';
 import {
@@ -202,7 +228,7 @@ import { applyScaleFactor } from '@/components/gizmo/scale/applyScaleFactor';
 import { createWheelDeviceClassifier, type WheelDevice } from '@/components/scene/SceneCanvas/wheelDeviceClassifier';
 import { getSelectionGizmoCenter } from '@/features/scene/selectionPosition';
 import { rotateSelectionFromActive, type SelectionRotationMode } from '@/features/scene/selectionTransform';
-import { preserveModelBottom } from '@/features/scene/selectionLiftDrop';
+import { alignModelToLift, preserveModelBottom } from '@/features/scene/selectionLiftDrop';
 import { DEFAULT_LIFT_DISTANCE_MM } from '@/features/transform/liftDefaults';
 import { setPickRayFromCamera } from '@/components/scene/camera/pickRay';
 import {
@@ -214,8 +240,26 @@ import {
   type TrackpadGestureAction,
   type TrackpadGesturePose,
 } from '@/components/scene/camera/trackpadGesturePose';
+import { assignFields, attempt, attemptAsync, withCleanup, withCleanupAsync } from '@/utils/compilerControlFlow';
 
-const Canvas = dynamic(() => import('@react-three/fiber').then(m => m.Canvas), { ssr: false });
+// Dynamic imports live outside components: the React Compiler cannot lower `import()`.
+const loadFiber = () => import('@react-three/fiber');
+
+const Canvas = dynamic(() => loadFiber().then(m => m.Canvas), { ssr: false });
+
+/**
+ * Phase 1.8: every visible model's Prepare supports are drawn as one merged
+ * mesh parented inside that model's group, instead of the instanced proxy.
+ *
+ * One line, one revert: `false` restores the proxy for the supports everywhere
+ * (rafts and every other mode are on the same layers either way), and the
+ * attached active-model group draws supports and rafts together as it did
+ * before the merge existed.
+ */
+const PREPARE_MERGED_SUPPORTS = true;
+
+installPerfProfilerHandle();
+const EMPTY_STRING_LIST: readonly string[] = Object.freeze([]);
 
 type GhostPreviewTransform = {
   position: THREE.Vector3;
@@ -243,7 +287,7 @@ function formatOutOfBoundsLabel(
  * result is reused for every pointer move.
  */
 function projectModelMesh(
-  positions: Float32Array,
+  source: CenteredPositionSource,
   modelMatrix: THREE.Matrix4,
   camera: THREE.Camera,
   rect: DOMRect,
@@ -253,7 +297,12 @@ function projectModelMesh(
     .multiply(modelMatrix);
   const m = clip.elements;
 
-  const count = positions.length / 3;
+  const count = source.count;
+  const positions = source.array;
+  const itemSize = source.itemSize;
+  const centerX = source.center.x;
+  const centerY = source.center.y;
+  const centerZ = source.center.z;
   const xs = new Float32Array(count);
   const ys = new Float32Array(count);
 
@@ -264,9 +313,10 @@ function projectModelMesh(
   let dropped = false;
 
   for (let i = 0; i < count; i += 1) {
-    const px = positions[i * 3];
-    const py = positions[(i * 3) + 1];
-    const pz = positions[(i * 3) + 2];
+    const offset = i * itemSize;
+    const px = positions[offset] - centerX;
+    const py = positions[offset + 1] - centerY;
+    const pz = positions[offset + 2] - centerZ;
 
     const w = (m[3] * px) + (m[7] * py) + (m[11] * pz) + m[15];
     if (w <= 0) {
@@ -427,6 +477,15 @@ const CROSS_SECTION_CAP_DEBUG_STORAGE_KEY = 'df:cross-section-cap-debug:v4';
 const CROSS_SECTION_CAP_DEBUG_HOTKEY_ENABLED = false;
 const SUPPORT_PATHFINDING_DEBUG_DOUBLE_TAP_WINDOW_MS = 420;
 
+/**
+ * Minimum time between hovered-model state changes.
+ *
+ * One change re-renders this whole canvas and remounts the hovered footprint
+ * border. At display rate a sweep across twenty models paid that ~165 times a
+ * second; 50 ms keeps the hover responsive while bounding the cost.
+ */
+const HOVER_MODEL_MIN_INTERVAL_MS = 50;
+
 const DEFAULT_CROSS_SECTION_CAP_DEBUG_STATE: CrossSectionCapDebugPanelState = {
   enabled: false,
   top: {
@@ -447,6 +506,55 @@ const DEFAULT_CROSS_SECTION_CAP_DEBUG_STATE: CrossSectionCapDebugPanelState = {
   },
 };
 
+/**
+ * Whether two ordered lists of collection references are the same collections.
+ *
+ * A support-store write (a hover included) replaces the snapshot but not the
+ * collections, so a memo that reads collections can compare these and keep its
+ * result instead of re-walking every entity.
+ */
+function sameCollectionRefs(a: readonly unknown[] | null | undefined, b: readonly unknown[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * A ref to entry `id` of a map held in a ref, looked up whenever `.current` is
+ * read, so it follows a mesh that remounts under the same id. The getter lives
+ * at module level because the compiler cannot compile one inside a component.
+ */
+function lookupRef<T>(
+  refs: React.RefObject<Record<string, T | null>>,
+  id: string | null | undefined,
+): { readonly current: T | null } {
+  return {
+    get current() {
+      return id ? refs.current[id] ?? null : null;
+    },
+  };
+}
+
+/**
+ * The ref callback for `id`, made once and kept in `cache`, so a mesh is not
+ * detached and attached again on every render. The cache is written here rather
+ * than in the component, which the compiler would not compile.
+ */
+function cachedRefCallback<T>(
+  cache: Map<string, (node: T | null) => void>,
+  id: string,
+  assign: (id: string, node: T | null) => void,
+): (node: T | null) => void {
+  let callback = cache.get(id);
+  if (!callback) {
+    callback = (node) => assign(id, node);
+    cache.set(id, callback);
+  }
+  return callback;
+}
+
 export function SceneCanvas({
   models: modelsProp = [],
   activeModelId: activeModelIdProp,
@@ -454,8 +562,6 @@ export function SceneCanvas({
   selectedModelIds,
   // Legacy props kept for compatibility if needed
   geom,
-  clipLower,
-  clipUpper,
   meshColor, // Global fallback color? Each model has color.
   meshVisible,
   shaderType,
@@ -479,6 +585,8 @@ export function SceneCanvas({
   onPlateNameChange,
   showPlateName = true,
   showPlateWidgets = true,
+  allowMultiPlate = true,
+  plateShape = 'rectangle',
   plateLocked,
   onTogglePlateLock,
   onClearPlate,
@@ -517,9 +625,7 @@ export function SceneCanvas({
   uniformScaling = true,
   localTransformSpace = false,
   selectionRotationMode = 'group',
-  autoLift = false,
   liftDistance = DEFAULT_LIFT_DISTANCE_MM,
-  autoSnapEnabled = true,
   onTransformChange,
   onTransformStart,
   isModelPlateLocked,
@@ -547,6 +653,7 @@ export function SceneCanvas({
   blockSupportPlacement,
   supportsRef,
   supportDragGroupRef,
+  printingPlateSupports = null,
   holdSupportDragDelta,
   supportDragTransactionId = 0,
   renderSceneOverlays,
@@ -564,6 +671,8 @@ export function SceneCanvas({
   leafTipPosition,
   leafHoverPosition,
   selectionColor,
+  multiMaterialMode = false,
+  selectedBodies,
   hoverColor,
   hoverTintStrength,
   selectedTintStrength,
@@ -572,7 +681,6 @@ export function SceneCanvas({
   supportRenderRefreshNonce = 0,
   gizmoResetNonce = 0,
   historyTransformResyncToken = 0,
-  isLayerScrubbing = false,
   onRegisterExportThumbnailCapture,
   exportThumbnailRenderOptions,
   indicatorPlaneZ = null,
@@ -590,8 +698,6 @@ export function SceneCanvas({
   visualActiveModelId?: string | null;
   selectedModelIds?: string[];
   geom?: any;
-  clipLower?: number | null;
-  clipUpper?: number | null;
   meshColor?: string;
   meshVisible?: boolean;
   shaderType?: import('@/features/shaders/mesh').MeshShaderType;
@@ -626,6 +732,10 @@ export function SceneCanvas({
   showPlateName?: boolean;
   /** The add/lock/arrange/bin column beside the plate, hidden in an empty scene. */
   showPlateWidgets?: boolean;
+  /** False for a printer that works with one bed: no plate name or side controls. */
+  allowMultiPlate?: boolean;
+  /** The build plate's silhouette. */
+  plateShape?: 'rectangle' | 'circle';
   /** The plate lock, handed to the 3D helpers that draw it. */
   plateLocked?: boolean;
   onTogglePlateLock?: () => void;
@@ -681,9 +791,7 @@ export function SceneCanvas({
   localTransformSpace?: boolean;
   /** How the gizmo turns a multi-model selection: as one block, or each model in place. */
   selectionRotationMode?: SelectionRotationMode;
-  autoLift?: boolean;
   liftDistance?: number;
-  autoSnapEnabled?: boolean;
   onTransformChange?: (position: THREE.Vector3, rotation: THREE.Euler, scale: THREE.Vector3) => void;
   /** Whether a model's bed refuses edits, so a drag never starts on one. */
   isModelPlateLocked?: (modelId: string) => boolean;
@@ -739,6 +847,16 @@ export function SceneCanvas({
   blockSupportPlacement?: boolean;
   supportsRef?: React.RefObject<THREE.Group | null>;
   supportDragGroupRef?: React.RefObject<THREE.Group | null>;
+  /**
+   * The supports and rafts of one plate, for the printing workspace's scrub preview to
+   * cut: every model's but `excludeModelIds`', moved back by the plate's offset as its
+   * models are. Drawn hidden, under `groupRef`; null draws nothing (#867).
+   */
+  printingPlateSupports?: {
+    groupRef: React.RefObject<THREE.Group | null>;
+    excludeModelIds: string[];
+    offsetMm: { dxMm: number; dyMm: number };
+  } | null;
   holdSupportDragDelta?: boolean;
   supportDragTransactionId?: number;
   renderSceneOverlays?: (context: {
@@ -804,6 +922,14 @@ export function SceneCanvas({
   leafTipPosition?: { x: number; y: number; z: number } | null;
   leafHoverPosition?: { x: number; y: number; z: number } | null;
   selectionColor?: string;
+  /**
+   * The active printer splits its resin across tanks, so a model's colour is its
+   * material and a tint alone no longer reads as "selected". The selected model
+   * gains an outline as well.
+   */
+  multiMaterialMode?: boolean;
+  /** Selected 3MF bodies, by model, so the renderer can draw each one apart. */
+  selectedBodies?: ReadonlyArray<{ modelId: string; bodyIndex: number }>;
   hoverColor?: string;
   hoverTintStrength?: number;
   selectedTintStrength?: number;
@@ -814,7 +940,6 @@ export function SceneCanvas({
   supportRenderRefreshNonce?: number;
   gizmoResetNonce?: number;
   historyTransformResyncToken?: number;
-  isLayerScrubbing?: boolean;
   /**
    * Registered with the canvas so a caller outside it can take the shot. The optional bounds
    * frame a bed other than the one being worked on — a batch slices one bed after another while
@@ -831,6 +956,11 @@ export function SceneCanvas({
   onNewDeviceDetected?: (deviceId: string) => void;
 }) {
   const { _ } = useLingui();
+  // The cross-section clip lives outside React so a slider drag does not
+  // re-render the page (and with it every panel) once per tick.
+  const sceneClip = React.useSyncExternalStore(subscribeSceneClip, getSceneClip, getSceneClip);
+  const clipLower = sceneClip.lower;
+  const clipUpper = sceneClip.upper;
   const DROP_ANIMATION_DURATION_MS = 760;
   const selectedMarker = React.useMemo(() => {
     if (overlaySelectedIslandId == null || !islandMarkers) return null;
@@ -910,6 +1040,11 @@ export function SceneCanvas({
     () => getSavedCameraFeelSettings().preset,
     () => DEFAULT_CAMERA_FEEL_SETTINGS.preset,
   );
+  const cameraOrbitPivot = React.useSyncExternalStore(
+    subscribeToCameraOrbitPivotSettings,
+    () => getSavedCameraOrbitPivotSettings().pivot,
+    () => DEFAULT_CAMERA_ORBIT_PIVOT_SETTINGS.pivot,
+  );
   const cameraTrackpadSettings = React.useSyncExternalStore(
     subscribeToCameraTrackpadSettings,
     () => getSavedCameraTrackpadSettings().primaryAction,
@@ -941,8 +1076,8 @@ export function SceneCanvas({
   /** Whether any placement mode is live. Derived, so no type is named here. */
   const supportCreationModeActive = Object.values(placementActive).some(Boolean);
   const isPlacementActive = supportCreationModeActive || isJointCreationActive;
-  // The visual-settings panel is a fixed 48px-wide strip; the view cube offsets
-  // by its full extent so it never overlaps the floating panel.
+  // The cross-section slider is a fixed 48px-wide strip; the view cube offsets
+  // by its full extent so it never overlaps the strip.
   const nonPrintingViewCubeRightMargin = 48 + FLOATING_PANEL_RIGHT_INSET_PX + VIEW_CUBE_PANEL_GAP_PX + VIEW_CUBE_HALF_EXTENT_PX;
 
   const smoothingProcessing = React.useSyncExternalStore(
@@ -1035,56 +1170,38 @@ export function SceneCanvas({
     return map;
   }, [models]);
 
+  const meshRefs = React.useRef<Record<string, THREE.Group | null>>({});
+  const actualMeshRefs = React.useRef<Record<string, THREE.Mesh | null>>({});
+  const [meshGroupRefCallbacks] = React.useState(() => new Map<string, (node: THREE.Group | null) => void>());
+  const [actualMeshRefCallbacks] = React.useState(() => new Map<string, (node: THREE.Mesh | null) => void>());
+  const assignMeshGroupRef = React.useCallback((id: string, node: THREE.Group | null) => {
+    meshRefs.current[id] = node;
+  }, []);
+  const assignActualMeshRef = React.useCallback((id: string, node: THREE.Mesh | null) => {
+    actualMeshRefs.current[id] = node;
+    setModelMesh(id, node);
+  }, []);
+
   React.useEffect(() => {
     const modelIdSet = new Set(models.map((model) => model.id));
-    for (const id of Object.keys(meshGroupRefCallbacks.current)) {
+    for (const id of [...meshGroupRefCallbacks.keys()]) {
       if (!modelIdSet.has(id)) {
-        delete meshGroupRefCallbacks.current[id];
+        meshGroupRefCallbacks.delete(id);
         delete meshRefs.current[id];
       }
     }
-    for (const id of Object.keys(actualMeshRefCallbacks.current)) {
+    for (const id of [...actualMeshRefCallbacks.keys()]) {
       if (!modelIdSet.has(id)) {
-        delete actualMeshRefCallbacks.current[id];
+        actualMeshRefCallbacks.delete(id);
         delete actualMeshRefs.current[id];
       }
     }
-  }, [models]);
+  }, [actualMeshRefCallbacks, meshGroupRefCallbacks, models]);
 
   const alignLiveTransformToLift = React.useCallback((model: LoadedModel | null | undefined, candidate: ModelTransform | null) => {
     if (!model || !candidate) return candidate;
-    if (!autoSnapEnabled) return candidate;
-
-    const geometry = model.geometry?.geometry;
-    if (!geometry) return candidate;
-
-    const bbox = geometry.boundingBox ?? new THREE.Box3().setFromBufferAttribute(geometry.getAttribute('position') as THREE.BufferAttribute);
-    const center = bbox.getCenter(new THREE.Vector3());
-
-    const offsetMatrix = new THREE.Matrix4().makeTranslation(-center.x, -center.y, -center.z);
-    const rotScaleMatrix = new THREE.Matrix4();
-    rotScaleMatrix.compose(
-      new THREE.Vector3(0, 0, 0),
-      quaternionFromGlobalEuler(candidate.rotation),
-      candidate.scale,
-    );
-
-    const posMatrix = new THREE.Matrix4().makeTranslation(candidate.position.x, candidate.position.y, candidate.position.z);
-    const finalMatrix = posMatrix.multiply(rotScaleMatrix).multiply(offsetMatrix);
-    const lowestWorldZ = computeLowestZ(geometry, finalMatrix);
-    const targetZ = autoLift ? liftDistance : 0.001;
-    const offset = targetZ - lowestWorldZ;
-
-    if (!Number.isFinite(offset) || Math.abs(offset) <= 1e-5) {
-      return candidate;
-    }
-
-    return {
-      position: candidate.position.clone().add(new THREE.Vector3(0, 0, offset)),
-      rotation: candidate.rotation.clone(),
-      scale: candidate.scale.clone(),
-    };
-  }, [autoLift, autoSnapEnabled, liftDistance]);
+    return alignModelToLift(model, candidate, liftDistance);
+  }, [liftDistance]);
 
   /**
    * The models standing on another bed, which are scenery: drawn dimmed, and answering no
@@ -1122,13 +1239,7 @@ export function SceneCanvas({
 
   const colorActiveModelId = React.useMemo(() => committedActiveModelId, [committedActiveModelId]);
 
-  const meshRefs = React.useRef<Record<string, THREE.Group | null>>({});
-  const actualMeshRefs = React.useRef<Record<string, THREE.Mesh | null>>({});
-  const meshGroupRefCallbacks = React.useRef<Record<string, (node: THREE.Group | null) => void>>({});
-  const actualMeshRefCallbacks = React.useRef<Record<string, (node: THREE.Mesh | null) => void>>({});
 
-  const prevBranchHoverDotVisibleRef = React.useRef<boolean | null>(null);
-  const prevLeafHoverDotVisibleRef = React.useRef<boolean | null>(null);
   const supportPlacementGuideActive = useSupportPlacementGuideActive();
   const [supportHelpEnabled, setSupportHelpEnabled] = React.useState(() => getSupportPlacementHelpEnabled());
   React.useEffect(() => subscribeSupportPlacementHelp(() => setSupportHelpEnabled(getSupportPlacementHelpEnabled())), []);
@@ -1204,7 +1315,7 @@ export function SceneCanvas({
     const dragGroup = supportDragGroupRef?.current;
     if (dragGroup) {
       dragGroup.matrix.identity();
-      dragGroup.matrixAutoUpdate = true;
+      assignFields(dragGroup, { matrixAutoUpdate: true });
     }
     gizmoDragBeforeMatrixRef.current = null;
   }, [supportDragGroupRef]);
@@ -1360,14 +1471,7 @@ export function SceneCanvas({
   const rendererRef = React.useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = React.useRef<THREE.Scene | null>(null);
   const buildVolumeBoundsOverlayRef = React.useRef<THREE.Group | null>(null);
-  const orbitControlsRef = React.useRef<{
-    target: THREE.Vector3;
-    rotateSpeed: number;
-    panSpeed: number;
-    zoomSpeed: number;
-    update: () => void;
-    enabled?: boolean;
-  } | null>(null);
+  const orbitControlsRef = React.useRef<PivotOrbitControlsHandle | null>(null);
   const suppressNextCanvasClickRef = React.useRef(false);
   const orbitChangeRafRef = React.useRef<number | null>(null);
   const orbitChangeQueuedRef = React.useRef(false);
@@ -1383,6 +1487,11 @@ export function SceneCanvas({
   // interaction, which can end in the middle of a gesture.
   const trackpadPoseRef = React.useRef<TrackpadGesturePose | null>(null);
   const trackpadPoseLastEventAtRef = React.useRef(0);
+  // Where a wheel zoom wants the camera, and when it last asked. Same contract as
+  // the trackpad pose: `WheelZoomPoseApplier` owns the lifetime, and the wheel
+  // handler only ever folds events into the pose instead of moving the camera.
+  const wheelZoomPoseRef = React.useRef<WheelZoomPose | null>(null);
+  const wheelZoomPoseLastEventAtRef = React.useRef(0);
   // One classifier for both wheel handlers: they see the same events, and its
   // verdict is only stable if it watches the whole stream.
   const wheelDeviceClassifierRef = React.useRef(createWheelDeviceClassifier());
@@ -1424,26 +1533,35 @@ export function SceneCanvas({
   );
   const activeBuildVolumeSettings = view3dSettings ?? DEFAULT_VIEW3D_SETTINGS;
 
+  /** One plate's build volume in its own frame, before the cascade offset. */
+  const plateLocal = React.useMemo(() => plateLocalRect({
+    widthMm: activeBuildVolumeSettings.widthMm,
+    depthMm: activeBuildVolumeSettings.depthMm,
+    originMode: activeBuildVolumeSettings.originMode,
+  }), [activeBuildVolumeSettings.depthMm, activeBuildVolumeSettings.originMode, activeBuildVolumeSettings.widthMm]);
+
+  // The plate's footprint, for cursor-orbit pivots that land on empty space.
+  const platePivotBounds = React.useMemo<PlatePivotBounds>(() => {
+    const { minX, maxX, minY, maxY } = plateLocal;
+    return { minX, maxX, minY, maxY };
+  }, [plateLocal]);
+
   /** Where the active plate is in the world. No frames means one plate at the origin. */
   const activePlateFrame = React.useMemo(
-    () => plateFrames?.find((frame) => frame.id === activePlateId) ?? plateFrames?.[0],
+    () => plateFrameFor({ frames: plateFrames ?? [], plateId: activePlateId }),
     [plateFrames, activePlateId],
   );
 
   const buildVolumeCenterTarget = React.useMemo(() => {
-    const centerX = activeBuildVolumeSettings.originMode === 'front_left' ? activeBuildVolumeSettings.widthMm * 0.5 : 0;
-    const centerY = activeBuildVolumeSettings.originMode === 'front_left' ? activeBuildVolumeSettings.depthMm * 0.5 : 0;
     const centerZ = activeBuildVolumeSettings.maxZMm * 0.5;
     return new THREE.Vector3(
-      centerX + (activePlateFrame?.dxMm ?? 0),
-      centerY + (activePlateFrame?.dyMm ?? 0),
+      plateLocal.centerX + (activePlateFrame?.dxMm ?? 0),
+      plateLocal.centerY + (activePlateFrame?.dyMm ?? 0),
       centerZ,
     );
   }, [
-    activeBuildVolumeSettings.depthMm,
     activeBuildVolumeSettings.maxZMm,
-    activeBuildVolumeSettings.originMode,
-    activeBuildVolumeSettings.widthMm,
+    plateLocal,
     activePlateFrame?.dxMm,
     activePlateFrame?.dyMm,
   ]);
@@ -1456,21 +1574,11 @@ export function SceneCanvas({
    * volume's centre sits half way up the volume, and pivoting there leaves the plate low
    * in the view — fine for Home, which is framing the volume, not for moving to a bed.
    */
-  const plateViewTarget = React.useMemo(() => {
-    const centerX = activeBuildVolumeSettings.originMode === 'front_left' ? activeBuildVolumeSettings.widthMm * 0.5 : 0;
-    const centerY = activeBuildVolumeSettings.originMode === 'front_left' ? activeBuildVolumeSettings.depthMm * 0.5 : 0;
-    return new THREE.Vector3(
-      centerX + (activePlateFrame?.dxMm ?? 0),
-      centerY + (activePlateFrame?.dyMm ?? 0),
-      0,
-    );
-  }, [
-    activeBuildVolumeSettings.depthMm,
-    activeBuildVolumeSettings.originMode,
-    activeBuildVolumeSettings.widthMm,
-    activePlateFrame?.dxMm,
-    activePlateFrame?.dyMm,
-  ]);
+  const plateViewTarget = React.useMemo(() => new THREE.Vector3(
+    plateLocal.centerX + (activePlateFrame?.dxMm ?? 0),
+    plateLocal.centerY + (activePlateFrame?.dyMm ?? 0),
+    0,
+  ), [plateLocal, activePlateFrame?.dxMm, activePlateFrame?.dyMm]);
 
   /** What the camera controller needs to pan to the plate that was just picked. */
   const plateFocus = React.useMemo(
@@ -1484,6 +1592,7 @@ export function SceneCanvas({
   const hoveredMeshModelIdRef = React.useRef<string | null>(null);
   const hoverModelRafRef = React.useRef<number | null>(null);
   const pendingHoverModelIdRef = React.useRef<string | null>(null);
+  const lastHoverModelAppliedAtRef = React.useRef(0);
   const [hoveredRaftModelId, setHoveredRaftModelId] = React.useState<string | null>(null);
   const [hoveredSupportPointerModelId, setHoveredSupportPointerModelId] = React.useState<string | null>(null);
   const modelPickerEnabled = mode !== 'printing';
@@ -1500,6 +1609,22 @@ export function SceneCanvas({
     () => (modelPickerEnabled ? (hoveredMeshModelId ?? hoveredRaftModelId ?? hoveredSupportModelId) : null),
     [hoveredMeshModelId, hoveredRaftModelId, hoveredSupportModelId, modelPickerEnabled],
   );
+  /**
+   * The hover used by the footprint border. Mounting a border builds its raft
+   * footprint and schedules a silhouette; doing that for every model a fast
+   * sweep crosses is the churn, so the border follows a pointer that has settled
+   * for a moment instead of the raw hover.
+   */
+  const [settledHoveredModelId, setSettledHoveredModelId] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (hoveredModelId === null) {
+      setSettledHoveredModelId(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setSettledHoveredModelId(hoveredModelId), 140);
+    return () => window.clearTimeout(timer);
+  }, [hoveredModelId]);
+
   const onModelHoverPointChange = React.useCallback((point: THREE.Vector3 | null) => {
     lastHoveredModelPointRef.current = point;
   }, []);
@@ -1510,7 +1635,7 @@ export function SceneCanvas({
   React.useEffect(() => {
     return () => {
       if (hoverModelRafRef.current !== null) {
-        cancelAnimationFrame(hoverModelRafRef.current);
+        window.clearTimeout(hoverModelRafRef.current);
         hoverModelRafRef.current = null;
       }
     };
@@ -1521,7 +1646,7 @@ export function SceneCanvas({
 
     pendingHoverModelIdRef.current = null;
     if (hoverModelRafRef.current !== null) {
-      cancelAnimationFrame(hoverModelRafRef.current);
+      window.clearTimeout(hoverModelRafRef.current);
       hoverModelRafRef.current = null;
     }
 
@@ -1536,7 +1661,7 @@ export function SceneCanvas({
 
     pendingHoverModelIdRef.current = null;
     if (hoverModelRafRef.current !== null) {
-      cancelAnimationFrame(hoverModelRafRef.current);
+      window.clearTimeout(hoverModelRafRef.current);
       hoverModelRafRef.current = null;
     }
 
@@ -1546,35 +1671,65 @@ export function SceneCanvas({
     emitImmediateModelHover(null);
   }, [modelPickerEnabled]);
 
+  // Hover changes at most once per `HOVER_MODEL_MIN_INTERVAL_MS`, with the first
+  // change applied immediately and the last one trailing. A sweep across twenty
+  // models used to set this state on every frame; each set re-renders the whole
+  // canvas (and its support/raft layers) and remounts the hovered footprint
+  // border, which is what a fast sweep paid for.
+  const applyHoveredModel = React.useCallback((nextId: string | null) => {
+    lastHoverModelAppliedAtRef.current = performance.now();
+    hoveredMeshModelIdRef.current = nextId;
+    setHoveredMeshModelId((prev) => (prev === nextId ? prev : nextId));
+    if (nextId) {
+      setHoveredRaftModelId((prev) => (prev === null ? prev : null));
+      setHoveredSupportPointerModelId((prev) => (prev === null ? prev : null));
+    }
+  }, []);
+
   const onModelHoverModelChange = React.useCallback((id: string | null) => {
     if (!modelPickerEnabled) {
       pendingHoverModelIdRef.current = null;
       if (hoverModelRafRef.current !== null) {
-        cancelAnimationFrame(hoverModelRafRef.current);
+        window.clearTimeout(hoverModelRafRef.current);
         hoverModelRafRef.current = null;
       }
-      setHoveredMeshModelId((prev) => (prev === null ? prev : null));
+      applyHoveredModel(null);
       setHoveredRaftModelId((prev) => (prev === null ? prev : null));
       setHoveredSupportPointerModelId((prev) => (prev === null ? prev : null));
       return;
     }
 
     const nextId = id ?? null;
+    if (nextId === null) {
+      pendingHoverModelIdRef.current = null;
+      if (hoverModelRafRef.current !== null) {
+        window.clearTimeout(hoverModelRafRef.current);
+        hoverModelRafRef.current = null;
+      }
+      applyHoveredModel(null);
+      return;
+    }
+
+    const elapsed = performance.now() - lastHoverModelAppliedAtRef.current;
+    if (elapsed >= HOVER_MODEL_MIN_INTERVAL_MS) {
+      pendingHoverModelIdRef.current = null;
+      if (hoverModelRafRef.current !== null) {
+        window.clearTimeout(hoverModelRafRef.current);
+        hoverModelRafRef.current = null;
+      }
+      applyHoveredModel(nextId);
+      return;
+    }
+
     pendingHoverModelIdRef.current = nextId;
     if (hoverModelRafRef.current !== null) return;
-
-    hoverModelRafRef.current = requestAnimationFrame(() => {
+    hoverModelRafRef.current = window.setTimeout(() => {
       hoverModelRafRef.current = null;
       const pending = pendingHoverModelIdRef.current;
       pendingHoverModelIdRef.current = null;
-      if (pending === hoveredMeshModelIdRef.current) return;
-      setHoveredMeshModelId((prev) => (prev === pending ? prev : pending));
-      if (pending) {
-        setHoveredRaftModelId((prev) => (prev === null ? prev : null));
-        setHoveredSupportPointerModelId((prev) => (prev === null ? prev : null));
-      }
-    });
-  }, [modelPickerEnabled]);
+      applyHoveredModel(pending);
+    }, HOVER_MODEL_MIN_INTERVAL_MS - elapsed);
+  }, [applyHoveredModel, modelPickerEnabled]);
 
   React.useEffect(() => {
     const handleModelPointerHoverImmediate = (event: Event) => {
@@ -1593,7 +1748,7 @@ export function SceneCanvas({
         if (modelId) {
           pendingHoverModelIdRef.current = null;
           if (hoverModelRafRef.current !== null) {
-            cancelAnimationFrame(hoverModelRafRef.current);
+            window.clearTimeout(hoverModelRafRef.current);
             hoverModelRafRef.current = null;
           }
           setHoveredMeshModelId((prev) => (prev === null ? prev : null));
@@ -1612,7 +1767,7 @@ export function SceneCanvas({
         if (modelId) {
           pendingHoverModelIdRef.current = null;
           if (hoverModelRafRef.current !== null) {
-            cancelAnimationFrame(hoverModelRafRef.current);
+            window.clearTimeout(hoverModelRafRef.current);
             hoverModelRafRef.current = null;
           }
           setHoveredMeshModelId((prev) => (prev === null ? prev : null));
@@ -1635,18 +1790,65 @@ export function SceneCanvas({
     };
   }, [modelPickerEnabled, onModelHoverModelChange]);
 
+  // Clicking a model in the viewport must tint it on the next frame, not after
+  // the page has re-rendered around the new selection. The meshes subscribe to
+  // the optimistic id themselves, while the selection update that every panel
+  // reads is a transition, so the browser can paint the tint before that render
+  // runs. Cleared as soon as the real selection lands (or after the store's
+  // fallback timeout if the plate refuses it), so it never becomes a second
+  // source of truth.
+  // The selection at click time, so a same-contents array (the store's own
+  // normalisation rewrites one during the transition) cannot be mistaken for
+  // the real selection and clear the hint early.
+  const selectionAtOptimisticRef = React.useRef<readonly string[] | null>(null);
+  const selectedModelIdsRef = React.useRef<readonly string[]>(selectedModelIds ?? []);
+  selectedModelIdsRef.current = selectedModelIds ?? [];
+
+  React.useEffect(() => {
+    const optimisticId = getOptimisticSelectedModelId();
+    if (!optimisticId) return;
+    if (selectedModelIds?.length === 1 && selectedModelIds[0] === optimisticId) {
+      selectionAtOptimisticRef.current = null;
+      setOptimisticSelectedModelId(null);
+      return;
+    }
+    const previous = selectionAtOptimisticRef.current;
+    const unchanged = previous !== null
+      && previous.length === (selectedModelIds?.length ?? 0)
+      && previous.every((id, index) => id === selectedModelIds?.[index]);
+    if (unchanged) return;
+    // A different selection landed: it owns the tint now.
+    selectionAtOptimisticRef.current = null;
+    setOptimisticSelectedModelId(null);
+  }, [selectedModelIds]);
+
+  const selectModelFromScene = React.useCallback((modelId: string | null, options?: { selectionMode?: 'single' | 'toggle' | 'add' }) => {
+    if (!onActiveModelChange) return;
+    const selectionMode = options?.selectionMode ?? 'single';
+    if (modelId && selectionMode === 'single' && !isModelPlateLocked?.(modelId)) {
+      selectionAtOptimisticRef.current = selectedModelIdsRef.current;
+      setOptimisticSelectedModelId(modelId);
+      React.startTransition(() => onActiveModelChange(modelId, options));
+      return;
+    }
+    if (!modelId) setOptimisticSelectedModelId(null);
+    onActiveModelChange(modelId, options);
+  }, [isModelPlateLocked, onActiveModelChange]);
+
   const selectModelFromPointerHit = React.useCallback((modelId: string | null | undefined) => {
     if (mode !== 'prepare') return;
     if (!modelId || !onActiveModelChange) return;
+    // A press on the transformed model belongs to its gizmo, as on the model mesh.
+    if (transformMode === 'transform' && modelId === activeModelId) return;
 
-    onActiveModelChange(modelId);
+    selectModelFromScene(modelId);
     window.__modelClickGuardUntil = performance.now() + 48;
     window.dispatchEvent(new CustomEvent('model-clicked', { detail: { modelId } }));
     window.__modelClickedThisFrame = true;
     window.setTimeout(() => {
       window.__modelClickedThisFrame = false;
     }, 0);
-  }, [mode, onActiveModelChange]);
+  }, [activeModelId, mode, onActiveModelChange, selectModelFromScene, transformMode]);
 
   React.useEffect(() => {
     const handleSupportModelPointerSelect = (event: Event) => {
@@ -1675,6 +1877,7 @@ export function SceneCanvas({
   );
 
   const [isCameraBelowBuildPlate, setIsCameraBelowBuildPlate] = React.useState(false);
+  const [isCameraFocusTransitionActive, setCameraFocusTransitionActive] = React.useState(false);
   const [buildPlateOpacity, setBuildPlateOpacity] = React.useState(1);
   const [outOfBoundsStripeColor, setOutOfBoundsStripeColor] = React.useState<string>('#b6ff2e');
   const [gizmoColors, setGizmoColors] = React.useState({
@@ -1739,22 +1942,17 @@ export function SceneCanvas({
    * same footprint. Null without a plate list, which is the single-plate path.
    */
   const nextPlateFrame = React.useMemo(() => {
-    const last = plateFrames?.[plateFrames.length - 1];
-    if (!last) return null;
-    const widthMm = last.maxX - last.minX;
-    const depthMm = last.maxY - last.minY;
+    if (!plateFrames || plateFrames.length === 0) return null;
     // The ghost is the plate this scene would have next, so the grid is numbered
     // against one more plate than there is: that is where it will actually land.
-    const { dxMm, dyMm } = plateCascadeOffsetMm(
-      last.index + 1,
-      { widthMm, depthMm },
-      plateFrames.length + 1,
-      plateOrdering,
-    );
-    const minX = last.minX - last.dxMm + dxMm;
-    const minY = last.minY - last.dyMm + dyMm;
-    return { dxMm, dyMm, minX, minY, maxX: minX + widthMm, maxY: minY + depthMm };
-  }, [plateFrames, plateOrdering]);
+    const [next] = appendedPlateSlots({
+      plates: plateFrames,
+      count: 1,
+      footprint: activeBuildVolumeSettings,
+      ordering: plateOrdering,
+    });
+    return next ?? null;
+  }, [activeBuildVolumeSettings, plateFrames, plateOrdering]);
 
   const plateLayers = React.useMemo(() => {
     if (!plates || plates.length === 0 || !plateFrames || plateFrames.length === 0) return undefined;
@@ -1802,6 +2000,15 @@ export function SceneCanvas({
   const hoverTintColor = hoverColor ?? '#ec2a77';
   const selectedTintColor = selectionColor ?? '#ec2a77';
   const likelySupportGeometryTintColor = '#c8752a';
+  const selectedBodyIndicesByModel = React.useMemo(() => {
+    const byModel = new Map<string, number[]>();
+    for (const entry of selectedBodies ?? []) {
+      const list = byModel.get(entry.modelId);
+      if (list) list.push(entry.bodyIndex);
+      else byModel.set(entry.modelId, [entry.bodyIndex]);
+    }
+    return byModel;
+  }, [selectedBodies]);
 
   // One walk per state change, keyed by model, so the per-model bounds callback
   // below does not re-walk every collection for every model.
@@ -1811,13 +2018,21 @@ export function SceneCanvas({
   // makes, and a new identity here poisoned the per-model bounds cache below -
   // which re-ran the raft's polygon booleans for every model, ~120 ms of blocking
   // work on a click in a production build.
-  const raftBaseCirclesByModelKey = React.useMemo(
-    () => collectRaftBaseCirclesByModel(supportStateForBounds, {
+  const raftBaseCirclesCacheRef = React.useRef<{
+    refs: readonly unknown[];
+    byModel: RaftBaseCirclesByModel;
+  } | null>(null);
+
+  const raftBaseCirclesByModelKey = React.useMemo(() => {
+    const refs = raftFootprintSourceRefs(supportStateForBounds);
+    const cached = raftBaseCirclesCacheRef.current;
+    if (cached && sameCollectionRefs(cached.refs, refs)) return cached.byModel;
+    const byModel = collectRaftBaseCirclesByModel(supportStateForBounds, {
       fallbackModelKey: RAFT_UNASSIGNED_MODEL_KEY,
-    }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the collections the walk reads; the helper returns exactly those, in a fixed order.
-    raftFootprintSourceRefs(supportStateForBounds),
-  );
+    });
+    raftBaseCirclesCacheRef.current = { refs, byModel };
+    return byModel;
+  }, [supportStateForBounds]);
 
   /**
    * A model's support-and-raft extent, kept per model until the supports or the
@@ -1830,36 +2045,43 @@ export function SceneCanvas({
    * tasks on a click in a production build. Keyed on the collections, a selection
    * finds every entry already there.
    */
-  const supportRaftBoundsCacheRef = React.useRef<{
-    key: readonly unknown[];
+  /** The index the bounds cache was filled from: the comparison base. */
+  const supportBoundsCacheRef = React.useRef<{
+    settings: unknown;
+    index: SupportModelIndex;
     byModel: Map<string, THREE.Box3 | null>;
   } | null>(null);
+  /**
+   * Model keys the plate's bounds cache is allowed to reuse.
+   *
+   * Compared against the index the cache was filled from, not the latest
+   * transition: two state changes can pass while the cache is skipped (a drag
+   * returns early), and a transition-local set would then miss the model that
+   * moved in the change nobody recomputed.
+   */
+  const supportBoundsChangeRef = React.useRef<{
+    from: SupportModelIndex;
+    to: SupportModelIndex;
+    changed: Set<string>;
+  } | null>(null);
 
-  const computeSupportAndRaftWorldBounds = React.useCallback((modelId: string): THREE.Box3 | null => {
-    // During active gizmo drags, keep bounds work minimal to preserve interaction FPS.
-    if (isGizmoDragging || isGizmoRetargeting) return null;
+  const changedModelsSince = React.useCallback((from: SupportModelIndex, to: SupportModelIndex): Set<string> => {
+    if (from === to) return EMPTY_SUPPORT_MODELS;
+    const cached = supportBoundsChangeRef.current;
+    if (cached && cached.from === from && cached.to === to) return cached.changed;
+    const changed = changedSupportModels(from, to);
+    supportBoundsChangeRef.current = { from, to, changed };
+    return changed;
+  }, []);
 
-    const key = [
-      raftSettingsForBounds,
-      raftBaseCirclesByModelKey,
-      supportStateForBounds.knots,
-      ...SUPPORT_COLLECTION_KEYS.map((collectionKey) => supportStateForBounds[collectionKey]),
-    ];
-    let cache = supportRaftBoundsCacheRef.current;
-    if (!cache || cache.key.length !== key.length || !cache.key.every((ref, i) => ref === key[i])) {
-      cache = { key, byModel: new Map() };
-      supportRaftBoundsCacheRef.current = cache;
-    } else if (cache.byModel.has(modelId)) {
-      return cache.byModel.get(modelId) ?? null;
-    }
-
-    const computed = computeSupportAndRaftWorldBoundsUncached(modelId);
-    cache.byModel.set(modelId, computed);
-    return computed;
-  }, [isGizmoDragging, isGizmoRetargeting, raftBaseCirclesByModelKey, raftSettingsForBounds, supportStateForBounds]);
+  const supportBoundsIndex = React.useMemo(
+    () => getSupportModelIndex(supportStateForBounds as unknown as Record<string, unknown>),
+    [supportStateForBounds],
+  );
 
   const computeSupportAndRaftWorldBoundsUncached = React.useCallback((modelId: string): THREE.Box3 | null => {
-
+    const perfStart = perfMark();
+    return withCleanup(() => {
     const bounds = new THREE.Box3();
     let hasAny = false;
     const BUILD_PLATE_Z = 0;
@@ -1872,51 +2094,34 @@ export function SceneCanvas({
       hasAny = true;
     };
 
-    const rootsForModel = Object.values(supportStateForBounds.roots).filter((root) => root.modelId === modelId);
+    const rootsForModel = supportBoundsIndex.rootsByModel.get(modelId) ?? EMPTY_SUPPORT_ENTITIES;
     for (const root of rootsForModel) {
-      const rootRadius = Math.max(0.001, root.diameter / 2);
-      const rootBase = root.transform.pos;
+      const rootRadius = Math.max(0.001, (root.diameter as number) / 2);
+      const rootBase = (root.transform as { pos: { x: number; y: number; z: number } }).pos;
       const rootTop = {
-        x: root.transform.pos.x,
-        y: root.transform.pos.y,
-        z: root.transform.pos.z + Math.max(0, root.diskHeight) + Math.max(0, root.coneHeight),
+        x: rootBase.x,
+        y: rootBase.y,
+        z: rootBase.z + Math.max(0, root.diskHeight as number) + Math.max(0, root.coneHeight as number),
       };
       expandByRadius(rootBase, rootRadius);
       expandByRadius(rootTop, rootRadius);
     }
 
     // The knots this model's supports hang from, read through each type's
-    // declared `hostedBy` knot edges.
-    const modelKnotIds = new Set<string>();
-    for (const descriptor of SUPPORT_TYPES) {
-      const knotFields = hostKnotFieldsFor(descriptor.id);
-      if (knotFields.length === 0) continue;
-      const collection = supportStateForBounds[descriptor.location.key] as unknown as
-        Record<string, Record<string, unknown>> | undefined;
-      for (const entity of Object.values(collection ?? {})) {
-        if (entity.modelId !== modelId) continue;
-        for (const field of knotFields) {
-          const knotId = entity[field];
-          if (typeof knotId === 'string') modelKnotIds.add(knotId);
-        }
-      }
-    }
-
-    for (const knotId of modelKnotIds) {
-      const knot = supportStateForBounds.knots[knotId];
-      if (!knot?.pos) continue;
-      expandByRadius(knot.pos, Math.max(0.001, (knot.diameter ?? 1.2) / 2));
+    // declared `hostedBy` knot edges. The index resolves them once per model.
+    for (const knot of supportBoundsIndex.knotsByModel.get(modelId) ?? EMPTY_SUPPORT_ENTITIES) {
+      const knotPos = knot.pos as { x: number; y: number; z: number } | undefined;
+      if (!knotPos) continue;
+      expandByRadius(knotPos, Math.max(0.001, ((knot.diameter as number | undefined) ?? 1.2) / 2));
     }
 
     // Each type's base, for the types that carry one instead of a Roots entry:
     // the frustum IS the root. Nothing else here is type-specific, so the rest
     // of such a type is covered by the segment and contact passes below.
     for (const placement of INLINE_ROOT_TYPES) {
-      const entities = supportStateForBounds[placement.collectionKey] as unknown as
-        | Record<string, Record<string, unknown>>
-        | undefined;
-      for (const entity of Object.values(entities ?? {})) {
-        if (entity.modelId !== modelId) continue;
+      const entities = supportBoundsIndex.entitiesByTypeByModel.get(placement.collectionKey)?.get(modelId)
+        ?? EMPTY_SUPPORT_ENTITIES;
+      for (const entity of entities) {
         const base = entity[placement.posField] as { x: number; y: number; z: number } | undefined;
         const radius = entity[placement.radiusField];
         if (!base) continue;
@@ -1931,15 +2136,12 @@ export function SceneCanvas({
     // two radii; a disk's socket is the joint the segment pass already
     // expanded, so it contributes one.
     for (const descriptor of SUPPORT_TYPES) {
-      const entities = supportStateForBounds[descriptor.location.key] as unknown as
-        | Record<string, Record<string, unknown>>
-        | undefined;
+      const entities = supportBoundsIndex.entitiesByTypeByModel.get(descriptor.location.key)?.get(modelId)
+        ?? EMPTY_SUPPORT_ENTITIES;
       // Read once per type, not once per entity: this allocates.
       const contactEndpoints = contactEndpointsFor(descriptor.id);
 
-      for (const entity of Object.values(entities ?? {})) {
-        if (entity.modelId !== modelId) continue;
-
+      for (const entity of entities) {
         // The two passes are not the same set of types: a leaf declares a
         // contact and no segments, so skipping a type for having no shaft would
         // drop its tip from the bounds entirely.
@@ -2017,7 +2219,40 @@ export function SceneCanvas({
     }
 
     return hasAny ? bounds : null;
-  }, [raftBaseCirclesByModelKey, raftSettingsForBounds, supportStateForBounds]);
+    }, () => {
+      perfMeasure('bounds:support', perfStart);
+    });
+  }, [raftBaseCirclesByModelKey, raftSettingsForBounds, supportBoundsIndex]);
+
+  const computeSupportAndRaftWorldBounds = React.useCallback((modelId: string): THREE.Box3 | null => {
+    // During active gizmo drags, keep bounds work minimal to preserve interaction FPS.
+    if (isGizmoDragging || isGizmoRetargeting) return null;
+
+    const cached = supportBoundsCacheRef.current;
+    // A raft-settings change re-shapes every model's raft. A support write
+    // replaces only the entities of the models it touched, so a move re-walks
+    // the moved model and returns the cached box for every other one — this is
+    // the per-model half of the cost a plate-wide invalidation used to pay.
+    if (cached && cached.settings === raftSettingsForBounds) {
+      const changed = changedModelsSince(cached.index, supportBoundsIndex);
+      if (!changed.has(modelId)) {
+        const previous = cached.byModel.get(modelId);
+        if (previous !== undefined) return previous;
+      }
+    }
+
+    const computed = computeSupportAndRaftWorldBoundsUncached(modelId);
+    const reusable = cached && cached.settings === raftSettingsForBounds ? cached : null;
+    const byModel = reusable ? reusable.byModel : new Map<string, THREE.Box3 | null>();
+    byModel.set(modelId, computed);
+    supportBoundsCacheRef.current = {
+      settings: raftSettingsForBounds,
+      index: supportBoundsIndex,
+      byModel,
+    };
+    return computed;
+  }, [changedModelsSince, isGizmoDragging, isGizmoRetargeting, raftSettingsForBounds, supportBoundsIndex]);
+
 
   const computeModelWorldBounds = React.useCallback((
     model: LoadedModel,
@@ -2059,10 +2294,8 @@ export function SceneCanvas({
 
     const width = activeBuildVolumeSettings.widthMm;
     const depth = activeBuildVolumeSettings.depthMm;
-    const dx = activePlateFrame?.dxMm ?? 0;
-    const dy = activePlateFrame?.dyMm ?? 0;
-    const minX = (activeBuildVolumeSettings.originMode === 'front_left' ? 0 : -width * 0.5) + dx;
-    const minY = (activeBuildVolumeSettings.originMode === 'front_left' ? 0 : -depth * 0.5) + dy;
+    const minX = plateLocal.minX + (activePlateFrame?.dxMm ?? 0);
+    const minY = plateLocal.minY + (activePlateFrame?.dyMm ?? 0);
 
     const sm = activeBuildVolumeSettings.safetyMarginMm;
     const marginFront = sm?.front ?? 0;
@@ -2074,7 +2307,7 @@ export function SceneCanvas({
       new THREE.Vector3(minX + marginLeft, minY + marginFront, 0),
       new THREE.Vector3(minX + width - marginRight, minY + depth - marginBack, activeBuildVolumeSettings.maxZMm),
     );
-  }, [activeBuildVolumeSettings, activePlateFrame?.dxMm, activePlateFrame?.dyMm]);
+  }, [activeBuildVolumeSettings, plateLocal, activePlateFrame?.dxMm, activePlateFrame?.dyMm]);
 
   /**
    * The build volume of every plate, in world coordinates. A model is judged
@@ -2115,6 +2348,7 @@ export function SceneCanvas({
   );
 
   const modelWorldBounds = React.useMemo(() => {
+    const perfStart = perfMark();
     const liveGroupFor = (modelId: string) => (
       (isGizmoDragging || isGizmoRetargeting) ? meshRefs.current[modelId] ?? null : null
     );
@@ -2139,6 +2373,7 @@ export function SceneCanvas({
       map.set(model.id, computeModelWorldBounds(model, effectiveTransform, buildVolumeBounds));
     }
     cachedModelWorldBoundsRef.current = map;
+    perfMeasure('bounds:models', perfStart);
     return map;
   }, [activeTransformOverrideModelId, buildVolumeBounds, computeModelWorldBounds, isGizmoDragging, isGizmoRetargeting, liveDragTransformVersion, models, transform]);
 
@@ -2223,8 +2458,6 @@ export function SceneCanvas({
     return '#a3a3a3';
   }, [activeModelId, hoveredModelId]);
   const supportHoverModelId = modelPickerEnabled ? hoveredModelId : null;
-
-  const suppressSupportSelectionAndHover = !modelPickerEnabled || (mode === 'prepare' && transformMode === 'transform');
 
   const supportHoverTargetActive = isSupportTargetHoverCategory(supportStateForBounds.hoveredCategory);
   // When a placement mode is active, hovering a support is *intentional*
@@ -2365,7 +2598,7 @@ export function SceneCanvas({
           color: outOfBoundsModelIds.has(model.id) ? '#ff5b6f' : '#5aaeff',
         };
       });
-  }, [activeBuildVolumeSettings.showModelBoundingBoxes, activeTransformOverrideModelId, computeModelWorldBounds, modelWorldBounds, models, outOfBoundsModelIds, transform]);
+  }, [activeBuildVolumeSettings.showModelBoundingBoxes, activeTransformOverrideModelId, buildVolumeBounds, computeModelWorldBounds, modelWorldBounds, models, outOfBoundsModelIds, transform]);
 
   const buildVolumeBoxGeometry = React.useMemo(() => {
     if (!activeBuildVolumeSettings?.enabled || !buildVolumeBounds) return null;
@@ -2560,44 +2793,14 @@ export function SceneCanvas({
     });
   }, []);
 
-  React.useEffect(() => {
-    const visible = !!branchHoverPosition && !branchTipPosition && !placementPreviews[BRANCH_FAMILY_PLACEMENT_OWNER];
-    if (prevBranchHoverDotVisibleRef.current === null) {
-      prevBranchHoverDotVisibleRef.current = visible;
-      return;
-    }
-    if (prevBranchHoverDotVisibleRef.current !== visible) {
-      prevBranchHoverDotVisibleRef.current = visible;
-    }
-  }, [branchHoverPosition, branchTipPosition, placementPreviews[BRANCH_FAMILY_PLACEMENT_OWNER]]);
-
-  React.useEffect(() => {
-    const visible = !!leafHoverPosition && !leafTipPosition && !placementPreviews[LEAF_PLACEMENT_OWNER];
-    if (prevLeafHoverDotVisibleRef.current === null) {
-      prevLeafHoverDotVisibleRef.current = visible;
-      return;
-    }
-    if (prevLeafHoverDotVisibleRef.current !== visible) {
-      prevLeafHoverDotVisibleRef.current = visible;
-    }
-  }, [leafHoverPosition, leafTipPosition, placementPreviews[LEAF_PLACEMENT_OWNER]]);
-
   // Computed refs for active model
   const activeGroupRef = React.useMemo(
-    () => ({
-      get current() {
-        return activeModelId ? meshRefs.current[activeModelId] : null;
-      },
-    }),
+    () => lookupRef(meshRefs, activeModelId),
     [activeModelId],
   );
 
   const activeActualMeshRef = React.useMemo(
-    () => ({
-      get current() {
-        return activeModelId ? actualMeshRefs.current[activeModelId] : null;
-      },
-    }),
+    () => lookupRef(actualMeshRefs, activeModelId),
     [activeModelId],
   );
 
@@ -2624,6 +2827,57 @@ export function SceneCanvas({
 
     return null;
   }, [activeActualMeshRef, clipLower, clipUpper]);
+
+  /** Scratch raycaster for cursor-orbit pivots; never retained. */
+  const orbitPivotRaycasterRef = React.useRef<THREE.Raycaster>(new THREE.Raycaster());
+  const orbitPivotNdcRef = React.useRef<THREE.Vector2>(new THREE.Vector2());
+
+  /**
+   * The world point under the pointer, for a cursor orbit: the model surface if
+   * the ray hits it, else the build plate clamped to its footprint.
+   */
+  const resolveOrbitPivotAt = React.useCallback((clientX: number, clientY: number): THREE.Vector3 | null => {
+    const camera = cameraRef.current;
+    const container = containerRef.current;
+    if (!camera || !container) return null;
+
+    const rect = container.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+
+    const ndc = orbitPivotNdcRef.current.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    const raycaster = orbitPivotRaycasterRef.current;
+    setPickRayFromCamera(raycaster, ndc, camera);
+
+    // Every visible model, not just the active one: the point the user pointed
+    // at is the pivot whether or not that model happens to be selected.
+    const groups = Object.values(meshRefs.current).filter(
+      (group): group is THREE.Group => !!group && group.visible !== false,
+    );
+    if (groups.length > 0) {
+      const hits = raycaster.intersectObjects(groups, true);
+      const hit = hits.find((candidate) => (
+        !(clipUpper != null && candidate.point.z > clipUpper)
+        && !(clipLower != null && candidate.point.z < clipLower)
+      ));
+      if (hit) {
+        return hit.point.clone();
+      }
+    }
+
+    // Off the model: turn around the selected model's centre, which is what the
+    // user is looking at even when the pointer is over empty space.
+    const activeGroup = activeModelId ? meshRefs.current[activeModelId] : null;
+    if (activeGroup) {
+      activeGroup.updateWorldMatrix(true, false);
+      const box = new THREE.Box3().setFromObject(activeGroup);
+      if (!box.isEmpty()) return box.getCenter(new THREE.Vector3());
+    }
+
+    return platePivotFromRay(raycaster.ray, platePivotBounds);
+  }, [activeModelId, clipLower, clipUpper, platePivotBounds]);
 
   // A drag that only moves models: the gizmo's move arrows, or a Select-mode drag, which
   // has no gizmo descriptor. Footprint outlines follow these instead of hiding.
@@ -2746,7 +3000,7 @@ export function SceneCanvas({
 
     if (isActiveGizmoZMove) {
       dragGroup.matrix.identity();
-      dragGroup.matrixAutoUpdate = true;
+      assignFields(dragGroup, { matrixAutoUpdate: true });
       return;
     }
 
@@ -2760,7 +3014,7 @@ export function SceneCanvas({
     const inv = _dragWorkInvBefore.current.copy(beforeMat).invert();
     // delta = currentMatrix * inverse(beforeMatrix)
     dragGroup.matrix.multiplyMatrices(cur, inv);
-    dragGroup.matrixAutoUpdate = false;
+    assignFields(dragGroup, { matrixAutoUpdate: false });
   }, [activeGroupRef, activeModelId, isActiveGizmoZMove, mode, supportDragGroupRef]);
 
   const composeModelTransformMatrix = React.useCallback((t: ModelTransform) => {
@@ -2790,7 +3044,7 @@ export function SceneCanvas({
     if (isActiveGizmoZMove) {
       if (!dragGroup.matrixAutoUpdate) {
         dragGroup.matrix.identity();
-        dragGroup.matrixAutoUpdate = true;
+        assignFields(dragGroup, { matrixAutoUpdate: true });
       }
       return;
     }
@@ -2798,7 +3052,7 @@ export function SceneCanvas({
     if (mode !== 'prepare' || transformMode !== 'transform' || !activeModelId || !transform) {
       if (!dragGroup.matrixAutoUpdate) {
         dragGroup.matrix.identity();
-        dragGroup.matrixAutoUpdate = true;
+        assignFields(dragGroup, { matrixAutoUpdate: true });
       }
       return;
     }
@@ -2809,7 +3063,7 @@ export function SceneCanvas({
     if (!effectiveHoldSupportDragDelta) {
       if (!dragGroup.matrixAutoUpdate) {
         dragGroup.matrix.identity();
-        dragGroup.matrixAutoUpdate = true;
+        assignFields(dragGroup, { matrixAutoUpdate: true });
       }
       return;
     }
@@ -2823,14 +3077,14 @@ export function SceneCanvas({
     if (matricesApproximatelyEqual(committedMatrix, liveMatrix)) {
       if (!dragGroup.matrixAutoUpdate) {
         dragGroup.matrix.identity();
-        dragGroup.matrixAutoUpdate = true;
+        assignFields(dragGroup, { matrixAutoUpdate: true });
       }
       return;
     }
 
     const delta = new THREE.Matrix4().multiplyMatrices(liveMatrix, committedMatrix.clone().invert());
     dragGroup.matrix.copy(delta);
-    dragGroup.matrixAutoUpdate = false;
+    assignFields(dragGroup, { matrixAutoUpdate: false });
   }, [
     activeModelId,
     isActiveGizmoZMove,
@@ -3112,10 +3366,10 @@ export function SceneCanvas({
       if (!model.visible) continue;
 
       const matrix = modelMarqueeMatrices.get(model.id);
-      const positions = getCenteredPositions(model.geometry);
-      if (!matrix || !positions) continue;
+      const source = getCenteredPositionSource(model.geometry);
+      if (!matrix || !source) continue;
 
-      meshes.set(model.id, projectModelMesh(positions, matrix, camera, rect));
+      meshes.set(model.id, projectModelMesh(source, matrix, camera, rect));
     }
 
     projectedModelMeshesRef.current = { matrices: modelMarqueeMatrices, cameraKey, viewportKey, meshes };
@@ -3132,9 +3386,7 @@ export function SceneCanvas({
     // catches cannot disagree with the raft a user sees. This read only `roots`
     // before, which missed the types that carry their own inline root -- their
     // bases pushed the drawn raft out but not the grabbable outline.
-    const circlesByModelId = collectRaftBaseCirclesByModel(supportStateForBounds, {
-      fallbackModelKey: RAFT_UNASSIGNED_MODEL_KEY,
-    });
+    const circlesByModelId = new Map(raftBaseCirclesByModelKey);
     circlesByModelId.delete(RAFT_UNASSIGNED_MODEL_KEY);
 
     const thickness = raftSettingsForBounds.bottomMode === 'line'
@@ -3161,19 +3413,28 @@ export function SceneCanvas({
     }
 
     return map;
-    // The whole state, because the footprint walks the collections the registry
-    // names rather than `roots` alone. This memo only profiles circles, so it is
-    // cheap; the raft MESHES are the expensive part and they cache separately.
-  }, [raftSettingsForBounds, supportStateForBounds]);
+  }, [raftBaseCirclesByModelKey, raftSettingsForBounds]);
 
   // Every support drawn as the polyline that runs along it: root or host knot,
   // each joint in order, and the contact cone at the tip. Built once per state
   // change — the marquee walks this on every pointer move. A curved segment is
   // approximated by its chord.
-  const supportMarqueeShapes = React.useMemo(
-    () => collectSupportMarqueeShapes(supportStateForBounds),
-    [supportStateForBounds],
-  );
+  //
+  // Keyed on the collections, not the snapshot: a hover writes the store, and
+  // rebuilding this polyline for all ~7.5k supports on a hover it does not read
+  // was pure allocation pressure.
+  const supportMarqueeShapesCacheRef = React.useRef<{
+    refs: readonly unknown[];
+    shapes: SupportMarqueeShape[];
+  } | null>(null);
+  const supportMarqueeShapes = React.useMemo(() => {
+    const refs = SUPPORT_COLLECTION_KEYS.map((key) => supportStateForBounds[key]);
+    const cached = supportMarqueeShapesCacheRef.current;
+    if (cached && sameCollectionRefs(cached.refs, refs)) return cached.shapes;
+    const shapes = collectSupportMarqueeShapes(supportStateForBounds);
+    supportMarqueeShapesCacheRef.current = { refs, shapes };
+    return shapes;
+  }, [supportStateForBounds]);
 
   const supportMarqueeShapesByModelId = React.useMemo(() => {
     const map = new Map<string, typeof supportMarqueeShapes>();
@@ -3745,6 +4006,64 @@ export function SceneCanvas({
     useActiveModelAttachedSupportProxy,
   ]);
 
+  // The models the scene still holds, for the merged-support cache: an entry
+  // whose model is gone is released instead of waiting for a walk the cache may
+  // never run (it is disabled outside Prepare).
+  const prepareMergedSupportLiveModelIds = React.useMemo(
+    () => new Set(modelsProp.map((model) => model.id)),
+    [modelsProp],
+  );
+
+  // The Prepare merged support layer: one walk and one merged geometry per
+  // model, shared by every mounted mesh. Enabled only in Prepare, so opening
+  // Support never merges anything; the builds drain in idle slices after the
+  // frame that entered Prepare.
+  const prepareMergedSupports = usePrepareMergedSupportCache({
+    enabled: PREPARE_MERGED_SUPPORTS && mode === 'prepare' && perfLayerEnabled('merged'),
+    includeDetailedPrimitives: true,
+    interiorView,
+    cavityGeometryByModelId,
+    modelWorldInverseById,
+    liveModelIds: prepareMergedSupportLiveModelIds,
+    suspended: isOrbitInteracting || isWheelZoomInteracting || spaceMouseNavigationActive || isGizmoDragging || selectDragPressed || isCameraFocusTransitionActive || cameraIntroRunId > cameraIntroCompletedRunId,
+  });
+
+  // Models whose supports the merged meshes draw, so the world support proxy
+  // must not draw them as well. Their rafts stay in the world layers.
+  const prepareMergedSupportProxyExcludeModelIds = React.useMemo(
+    () => (PREPARE_MERGED_SUPPORTS && mode === 'prepare'
+      ? Array.from(prepareMergedSupports.readyModelIds)
+      : EMPTY_STRING_LIST),
+    [mode, prepareMergedSupports.readyModelIds],
+  );
+
+  // Models whose support *preview* another layer draws at a delta (multi-gizmo
+  // ghosts, the duplicate source, arrange ghosts). The merged mesh sits inside
+  // the model group, so during those previews it would draw the same supports
+  // as the ghost; the ghost keeps them until the gesture commits.
+  const prepareMergedSupportPreviewModelIdSet = React.useMemo(() => {
+    if (!PREPARE_MERGED_SUPPORTS || mode !== 'prepare') return null;
+    if (
+      multiGizmoSupportPreviewIds.length === 0
+      && arrangeSupportPreviewModelIds.length === 0
+      && !(renderDuplicateSourceSupportGhostPreview && duplicateSourceSupportPreviewModelId)
+    ) {
+      return null;
+    }
+    const ids = new Set<string>(multiGizmoSupportPreviewIds);
+    for (const id of arrangeSupportPreviewModelIds) ids.add(id);
+    if (renderDuplicateSourceSupportGhostPreview && duplicateSourceSupportPreviewModelId) {
+      ids.add(duplicateSourceSupportPreviewModelId);
+    }
+    return ids;
+  }, [
+    arrangeSupportPreviewModelIds,
+    duplicateSourceSupportPreviewModelId,
+    mode,
+    multiGizmoSupportPreviewIds,
+    renderDuplicateSourceSupportGhostPreview,
+  ]);
+
   const arrangeGhostPreviewGroups = React.useMemo(() => {
     if (!arrangeArrayPreviewItems || arrangeArrayPreviewItems.length === 0) {
       return [] as Array<{ model: LoadedModel; transforms: GhostPreviewTransform[] }>;
@@ -3788,9 +4107,13 @@ export function SceneCanvas({
 
   const activeModelTransform = React.useMemo(() => {
     if (!activeModel) return null;
-    if (transform && activeModelId === activeModel.id) return transform;
+    // The live manager transform is only the truth while a drag is driving it.
+    // At rest the store owns the model, and a manager value left over from a
+    // gesture (or a linked peer's propagation) must not move the gizmo.
+    const live = isGizmoDragging || isGizmoRetargeting;
+    if (live && transform && activeModelId === activeModel.id) return transform;
     return activeModel.transform;
-  }, [activeModel, transform, activeModelId]);
+  }, [activeModel, activeModelId, isGizmoDragging, isGizmoRetargeting, transform]);
 
   // Local space puts the gizmo in the model's own frame: its arrows point along the
   // model's axes and its rings turn about them. A multi-selection has no single
@@ -3858,7 +4181,22 @@ export function SceneCanvas({
     setMultiGizmoAnchorPosition(multiGizmoCenter);
   }, [isMultiGizmoSelection, multiGizmoCenter, setMultiGizmoAnchorPosition]);
 
+  const selectDragCandidateRef = React.useRef<{
+    modelId: string;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
   const dragCornerCageRefs = React.useRef<Record<string, THREE.LineSegments | null>>({});
+  /**
+   * The corner buffer per model, created once.
+   *
+   * `<bufferAttribute args={[...]} />` recreates the attribute whenever `args`
+   * changes, and a freshly built `Float32Array` changes identity on every
+   * render — which wiped the positions the cage had just written. That is why
+   * the corners flickered on a press and only settled once a move kept
+   * rewriting them. Each model needs its own buffer: the cage writes into it.
+   */
+  const dragCornerCagePositionsRef = React.useRef(new Map<string, [Float32Array, number]>());
   const dragCornerCagePrimeRafRef = React.useRef<number | null>(null);
   const dragCornerCageUpdateRafRef = React.useRef<number | null>(null);
   const dragCornerCageBaseBoundsRef = React.useRef<Record<string, THREE.Box3>>({});
@@ -3976,9 +4314,15 @@ export function SceneCanvas({
     // the drag — not just while the model is actively moving — and it follows the
     // model as it moves.
     if (transformMode === 'select') {
-      if (!activeModelId) return [] as string[];
+      // The cage follows the model the pointer is on, not the active model: a
+      // press on another model sets the candidate in the same event, while
+      // `activeModelId` only arrives with the next commit. Reading the active
+      // model here drew the *previous* model's corners for the frames in
+      // between.
+      const targetModelId = selectDragCandidateRef.current?.modelId ?? activeModelId;
+      if (!targetModelId) return [] as string[];
       if (!selectDragPressed && !isGizmoDragging) return [] as string[];
-      return modelById.get(activeModelId)?.visible ? [activeModelId] : ([] as string[]);
+      return modelById.get(targetModelId)?.visible ? [targetModelId] : ([] as string[]);
     }
     if (transformMode !== 'transform') return [] as string[];
     if (!isGizmoDragging || !activeModelId) return [] as string[];
@@ -3994,10 +4338,14 @@ export function SceneCanvas({
   }, [activeModelId, isGizmoDragging, isMultiGizmoSelection, mode, modelById, selectDragPressed, selectedTransformableModelIds, transformMode]);
 
   const updateDragCornerCagesNow = React.useCallback(() => {
+    const activeCageIds = new Set(dragCornerCageModelIds);
+    // A cage whose model is no longer in the set must not keep drawing, however
+    // briefly: a mount that React has not retired yet would still render.
+    for (const [modelId, line] of Object.entries(dragCornerCageRefs.current)) {
+      if (line && !activeCageIds.has(modelId)) line.visible = false;
+    }
+
     if (dragCornerCageModelIds.length === 0) {
-      Object.values(dragCornerCageRefs.current).forEach((line) => {
-        if (line) line.visible = false;
-      });
       return;
     }
 
@@ -4187,43 +4535,39 @@ export function SceneCanvas({
     transform,
   ]);
 
+  const resolveFootprintOutlineTarget = React.useCallback((id: string): FootprintOutlineTarget | null => {
+    const model = modelById.get(id);
+    if (!model || !model.visible) return null;
+    return {
+      id,
+      geometry: model.geometry,
+      transform: (id === activeModelId && transform) ? transform : model.transform,
+    };
+  }, [activeModelId, modelById, transform]);
+
   const footprintOutlineTargets = React.useMemo(() => {
     const ids = selectedTransformableModelIds.length > 0
       ? selectedTransformableModelIds
       : activeModelId
         ? [activeModelId]
-        : hoveredModelId
-          ? [hoveredModelId]
+        : settledHoveredModelId
+          ? [settledHoveredModelId]
           : [];
 
     const seen = new Set<string>();
-    const targets: Array<{
-      id: string;
-      geometry: LoadedModel['geometry'];
-      transform: ModelTransform;
-    }> = [];
-
+    const targets: FootprintOutlineTarget[] = [];
     for (const id of ids) {
       if (seen.has(id)) continue;
       seen.add(id);
-
-      const model = modelById.get(id);
-      if (!model || !model.visible) continue;
-
-      targets.push({
-        id,
-        geometry: model.geometry,
-        transform: (id === activeModelId && transform) ? transform : model.transform,
-      });
+      const target = resolveFootprintOutlineTarget(id);
+      if (target) targets.push(target);
     }
-
     return targets;
   }, [
     activeModelId,
-    hoveredModelId,
-    modelById,
+    resolveFootprintOutlineTarget,
     selectedTransformableModelIds,
-    transform,
+    settledHoveredModelId,
   ]);
 
   /**
@@ -4632,7 +4976,7 @@ export function SceneCanvas({
           return;
         }
 
-        onActiveModelChange(null);
+        selectModelFromScene(null);
         window.dispatchEvent(new CustomEvent('model-deselected'));
       }
 
@@ -4640,7 +4984,7 @@ export function SceneCanvas({
     });
 
     return unsubscribe;
-  }, [activeModelId, mode, onActiveModelChange, selectedModelIds]);
+  }, [activeModelId, mode, selectModelFromScene, selectedModelIds]);
 
   React.useEffect(() => {
     if (mode !== 'support') {
@@ -4727,7 +5071,11 @@ export function SceneCanvas({
     if (!cameraInteractionCycleEnabled) return;
     if (isMarqueeSelecting) return;
     if (isPlacementActive) return;
+    // The selection click may already have been applied on pointer-down; the
+    // one-frame flag can expire before R3F dispatches the missed click, so a
+    // model selected by its supports was deselected again in the same gesture.
     if (window.__modelClickedThisFrame) return;
+    if (performance.now() < (window.__modelClickGuardUntil ?? 0)) return;
     if (orbitInteractionActiveRef.current || spaceMouseNavigationActive) return;
 
     if (suppressNextCanvasClickRef.current || (window as any).__gizmoDragEndedThisFrame) {
@@ -4738,7 +5086,7 @@ export function SceneCanvas({
 
     if (mode === 'prepare') {
       if (onActiveModelChange) {
-        onActiveModelChange(null);
+        selectModelFromScene(null);
       }
       window.dispatchEvent(new CustomEvent('model-deselected'));
       return;
@@ -4748,7 +5096,7 @@ export function SceneCanvas({
       if (supportStateForBounds.hoveredCategory === 'contactDisk') return;
       clearSupportSelection();
     }
-  }, [cameraInteractionCycleEnabled, isMarqueeSelecting, mode, onActiveModelChange, spaceMouseNavigationActive, supportStateForBounds.hoveredCategory, isPlacementActive]);
+  }, [cameraInteractionCycleEnabled, isMarqueeSelecting, mode, onActiveModelChange, selectModelFromScene, spaceMouseNavigationActive, supportStateForBounds.hoveredCategory, isPlacementActive]);
 
   React.useEffect(() => {
     updateCameraBelowBuildPlate();
@@ -4779,9 +5127,29 @@ export function SceneCanvas({
   const hidePlateContactPrimitives = plateContactCullActive || ((mode === 'prepare' || mode === 'support') && transformMode === 'hollowing');
   const hideRaftPrimitives = (mode === 'support' && plateContactCullActive) || ((mode === 'prepare' || mode === 'support') && transformMode === 'hollowing');
   const hideGridHelpers = false;
-  const modifyToolActive = mode === 'prepare' && transformMode === 'transform';
-  const navigationLodActive = isOrbitInteracting || isWheelZoomInteracting || spaceMouseNavigationActive || isGizmoDragging || isGizmoRetargeting || isLayerScrubbing;
-  const suppressSupportProxyPointerInteraction = supportCreationModeActive || suppressSupportSelectionAndHover || modifyToolActive;
+  // A layer scrub is not a camera gesture: it moves the cross-section, and
+  // switching the scene's level of detail for it rebuilt the model geometry on
+  // both ends of every drag. That rebuild cost far more than the scrub saved.
+  const navigationLodActive = isOrbitInteracting || isWheelZoomInteracting || spaceMouseNavigationActive || isGizmoDragging || isGizmoRetargeting;
+  /**
+   * The active model's supports/raft always live in their own attached layer;
+   * the world layer always excludes that model.
+   *
+   * They used to fold into the world layer for the duration of an orbit, which
+   * saved 124 draw calls while the camera moved. That saving was not free: the
+   * exclusion change at the start and end of every gesture re-rendered the whole
+   * support layer and ran its per-instance hide pass over ~78k instances, and
+   * the React flush happens inside the pointerdown/pointerup task. The profiler
+   * measured a 62 ms long animation frame at orbit start, 48 ms of it blocking,
+   * with `onPointerDown` on the stack. Full-plate orbit holds 165 fps at 404
+   * calls without the fold, so the 124 calls were not buying anything.
+   */
+  const worldSupportExcludeModelId = activeModelId;
+  const worldSupportExcludeModelIds = supportProxyExcludeModelIds;
+  const suppressSupportProxyPointerInteraction = supportCreationModeActive || !modelPickerEnabled;
+  // Supports and raft answer hover and presses like their model in the tools that
+  // select by clicking the model: Select and Move.
+  const supportsAnswerPointer = transformMode === 'select' || transformMode === 'transform';
 
   const updateOrbitControlSpeeds = React.useCallback(() => {
     const controls = orbitControlsRef.current;
@@ -4906,14 +5274,14 @@ export function SceneCanvas({
     return 220;
   }, [cameraFeelPreset]);
 
-  // How long the camera takes to cover most of the distance to the trackpad
-  // gesture's pose. Zero for `raw`, which applies the pose the frame it is read
-  // — the same discrete motion the trackpad had before the pose existed. The
-  // other presets mirror the damping OrbitControls applies to a mouse drag, so
-  // both input devices land on the same feel. Well inside
-  // `TRACKPAD_POSE_RELEASE_MS`, so the residual is sub-pixel by the time the
-  // pose is released and no travel is truncated.
-  const cameraTrackpadPoseTauMs = React.useMemo(() => {
+  // How long the camera takes to cover most of the distance to its target pose,
+  // for both the trackpad gesture and the wheel zoom. Zero for `raw`, which
+  // applies the pose the frame it is read — the discrete motion each had before
+  // smoothing existed. The other presets mirror the damping OrbitControls
+  // applies to a mouse drag, so every input device lands on the same feel. Well
+  // inside both pose release windows, so the residual is sub-pixel by the time a
+  // pose is dropped and no travel is truncated.
+  const cameraPoseTauMs = React.useMemo(() => {
     if (cameraFeelPreset === 'raw') return 0;
     if (cameraFeelPreset === 'precise') return 70;
     if (cameraFeelPreset === 'fast') return 40;
@@ -4940,6 +5308,26 @@ export function SceneCanvas({
       detail: { resumeAfterMs: navigationResumeDelayMs },
     }));
   }, [navigationResumeDelayMs]);
+
+  const beginWheelZoomInteraction = React.useCallback(() => {
+    if (wheelZoomInteractionActiveRef.current) return;
+    wheelZoomInteractionActiveRef.current = true;
+    setIsWheelZoomInteracting(true);
+    window.dispatchEvent(new Event('picking-zoom-start'));
+  }, []);
+
+  // The interaction outlives the last wheel event: the camera is still easing
+  // onto the zoom pose, and picking must not resume under a moving camera.
+  const scheduleWheelZoomInteractionEnd = React.useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (wheelZoomEndTimeoutRef.current !== null) {
+      window.clearTimeout(wheelZoomEndTimeoutRef.current);
+    }
+    wheelZoomEndTimeoutRef.current = window.setTimeout(() => {
+      wheelZoomEndTimeoutRef.current = null;
+      forceEndWheelZoomInteraction();
+    }, Math.max(120, cameraPoseTauMs * 3));
+  }, [cameraPoseTauMs, forceEndWheelZoomInteraction]);
 
   const clearPendingTrackpadGestureEnd = React.useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -4982,73 +5370,16 @@ export function SceneCanvas({
     return true;
   }, [cameraTrackpadOrbitAcceleration, cameraTrackpadPanAcceleration]);
 
+  // Every wheel inside the canvas is handled in the capture-phase listener that
+  // owns gestures and zoom, and it stops propagation, so this effect only needs
+  // the ways a zoom interaction can be cut short.
   React.useEffect(() => {
-    const container = containerRef.current;
-    if (!container || typeof window === 'undefined') return;
-
-    const clearPendingZoomEnd = () => {
-      if (wheelZoomEndTimeoutRef.current === null) return;
-      window.clearTimeout(wheelZoomEndTimeoutRef.current);
-      wheelZoomEndTimeoutRef.current = null;
-    };
-
-    const endZoomInteraction = () => {
-      clearPendingZoomEnd();
-      if (!wheelZoomInteractionActiveRef.current) return;
-
-      wheelZoomInteractionActiveRef.current = false;
-      setIsWheelZoomInteracting(false);
-      window.dispatchEvent(new CustomEvent('picking-zoom-end', {
-        detail: { resumeAfterMs: navigationResumeDelayRef.current },
-      }));
-    };
-
-    const beginZoomInteraction = () => {
-      if (wheelZoomInteractionActiveRef.current) return;
-      wheelZoomInteractionActiveRef.current = true;
-      setIsWheelZoomInteracting(true);
-      window.dispatchEvent(new Event('picking-zoom-start'));
-    };
-
-    const scheduleZoomInteractionEnd = () => {
-      clearPendingZoomEnd();
-      wheelZoomEndTimeoutRef.current = window.setTimeout(() => {
-        wheelZoomEndTimeoutRef.current = null;
-        endZoomInteraction();
-      }, 120);
-    };
-
-    const onWheel = (event: WheelEvent) => {
-      if (!container.contains(event.target as Node | null)) return;
-      const controls = orbitControlsRef.current;
-      if (!controls || controls.enabled === false) return;
-      const device = wheelDeviceClassifierRef.current.classify(event, event.timeStamp);
-      // Trackpad: allow zoom only for pinch gestures (ctrlKey).
-      // Regular two-finger scroll should never trigger zoom.
-      // An 'unknown' verdict zooms: a wheel must always zoom, and that is the
-      // reading a bare wheel event gets everywhere else.
-      if (device === 'trackpad' && !event.ctrlKey) {
-        return;
-      }
-      try {
-        if (resolveTrackpadGestureAction(event, device, cameraTrackpadSettings, cameraTrackpadModifierKey) !== null) {
-          return;
-        }
-      } catch (error) {
-        console.error('[SceneCanvas] Trackpad gesture resolution failed; falling back to wheel zoom.', error);
-      }
-
-      beginZoomInteraction();
-
-      window.dispatchEvent(new Event('picking-zoom-change'));
-      scheduleZoomInteractionEnd();
-    };
+    if (typeof window === 'undefined') return;
 
     const forceZoomInteractionEnd = () => {
-      endZoomInteraction();
+      forceEndWheelZoomInteraction();
     };
 
-    window.addEventListener('wheel', onWheel, { passive: true });
     window.addEventListener('pointerup', forceZoomInteractionEnd, true);
     window.addEventListener('pointercancel', forceZoomInteractionEnd, true);
     window.addEventListener('mouseup', forceZoomInteractionEnd, true);
@@ -5057,16 +5388,15 @@ export function SceneCanvas({
     document.addEventListener('visibilitychange', forceZoomInteractionEnd);
 
     return () => {
-      window.removeEventListener('wheel', onWheel);
       window.removeEventListener('pointerup', forceZoomInteractionEnd, true);
       window.removeEventListener('pointercancel', forceZoomInteractionEnd, true);
       window.removeEventListener('mouseup', forceZoomInteractionEnd, true);
       window.removeEventListener('contextmenu', forceZoomInteractionEnd, true);
       window.removeEventListener('blur', forceZoomInteractionEnd);
       document.removeEventListener('visibilitychange', forceZoomInteractionEnd);
-      endZoomInteraction();
+      forceEndWheelZoomInteraction();
     };
-  }, [cameraTrackpadModifierKey, cameraTrackpadSettings]);
+  }, [forceEndWheelZoomInteraction]);
 
   React.useEffect(() => {
     return () => {
@@ -5181,169 +5511,173 @@ export function SceneCanvas({
         controls.update();
       };
 
-      try {
-        (controls as any).enabled = false;
-        orbitInteractionActiveRef.current = true;
-        orbitInteractionMovedRef.current = true;
-        setIsOrbitInteracting(true);
-        window.dispatchEvent(new Event('picking-orbit-start'));
+      await withCleanupAsync(async () => {
+        const attempted = await attemptAsync(async () => {
+          (controls as any).enabled = false;
+          orbitInteractionActiveRef.current = true;
+          orbitInteractionMovedRef.current = true;
+          setIsOrbitInteracting(true);
+          window.dispatchEvent(new Event('picking-orbit-start'));
 
-        const visibleBounds = models
-          .filter((model) => model.visible)
-          .map((model) => modelWorldBounds.get(model.id))
-          .filter((box): box is THREE.Box3 => !!box && !box.isEmpty());
+          const visibleBounds = models
+            .filter((model) => model.visible)
+            .map((model) => modelWorldBounds.get(model.id))
+            .filter((box): box is THREE.Box3 => !!box && !box.isEmpty());
 
-        const center = new THREE.Vector3();
-        if (visibleBounds.length > 0) {
-          const union = visibleBounds[0].clone();
-          for (let i = 1; i < visibleBounds.length; i += 1) {
-            union.union(visibleBounds[i]);
-          }
-          union.getCenter(center);
-        } else {
-          center.copy(controls.target);
-        }
-
-        const initialOffset = camera.position.clone().sub(controls.target);
-        if (initialOffset.lengthSq() < 1e-6) {
-          initialOffset.set(0, -120, 80);
-        }
-
-        const baseRadius3d = Math.max(18, initialOffset.length());
-        const initialAzimuth = Math.atan2(initialOffset.y, initialOffset.x);
-        const horizontalRadius = Math.max(1e-6, Math.hypot(initialOffset.x, initialOffset.y));
-        const initialElevation = Math.atan2(initialOffset.z, horizontalRadius);
-
-        const phaseProfilesByStress: Record<DiagnosticsBenchmarkStressProfile, Array<{
-          phase: DiagnosticsBenchmarkPhaseName;
-          durationMs: number;
-          azimuthTurns: number;
-          elevationCycles: number;
-          elevationAmplitudeDeg: number;
-          radialPulseCycles: number;
-          radialAmplitude: number;
-        }>> = {
-          quick: [
-            { phase: 'slow', durationMs: 3500, azimuthTurns: 0.8, elevationCycles: 0.8, elevationAmplitudeDeg: 18, radialPulseCycles: 0.6, radialAmplitude: 0.04 },
-            { phase: 'medium', durationMs: 2600, azimuthTurns: 1.1, elevationCycles: 1.1, elevationAmplitudeDeg: 24, radialPulseCycles: 0.85, radialAmplitude: 0.055 },
-            { phase: 'fast', durationMs: 2000, azimuthTurns: 1.45, elevationCycles: 1.35, elevationAmplitudeDeg: 30, radialPulseCycles: 1.2, radialAmplitude: 0.07 },
-          ],
-          standard: [
-            { phase: 'slow', durationMs: 9000, azimuthTurns: 1.1, elevationCycles: 1.0, elevationAmplitudeDeg: 22, radialPulseCycles: 0.8, radialAmplitude: 0.05 },
-            { phase: 'medium', durationMs: 6000, azimuthTurns: 1.5, elevationCycles: 1.4, elevationAmplitudeDeg: 28, radialPulseCycles: 1.15, radialAmplitude: 0.07 },
-            { phase: 'fast', durationMs: 4200, azimuthTurns: 2.1, elevationCycles: 1.9, elevationAmplitudeDeg: 34, radialPulseCycles: 1.6, radialAmplitude: 0.09 },
-          ],
-          torture: [
-            { phase: 'slow', durationMs: 14000, azimuthTurns: 1.6, elevationCycles: 1.35, elevationAmplitudeDeg: 26, radialPulseCycles: 1.1, radialAmplitude: 0.07 },
-            { phase: 'medium', durationMs: 10500, azimuthTurns: 2.4, elevationCycles: 2.0, elevationAmplitudeDeg: 34, radialPulseCycles: 1.8, radialAmplitude: 0.1 },
-            { phase: 'fast', durationMs: 8200, azimuthTurns: 3.35, elevationCycles: 2.7, elevationAmplitudeDeg: 40, radialPulseCycles: 2.4, radialAmplitude: 0.13 },
-          ],
-        };
-
-        const phases = phaseProfilesByStress[stressProfile] ?? phaseProfilesByStress.standard;
-
-        const phaseResults: DiagnosticsBenchmarkPhaseResult[] = [];
-        const allSamplesMs: number[] = [];
-
-        let phaseStartAzimuth = initialAzimuth;
-        for (const phaseConfig of phases) {
-          if (benchmarkRunIdRef.current !== requestId) {
-            throw new Error('Benchmark interrupted.');
+          const center = new THREE.Vector3();
+          if (visibleBounds.length > 0) {
+            const union = visibleBounds[0].clone();
+            for (let i = 1; i < visibleBounds.length; i += 1) {
+              union.union(visibleBounds[i]);
+            }
+            union.getCenter(center);
+          } else {
+            center.copy(controls.target);
           }
 
-          const phaseSamples: number[] = [];
-          const phaseStartTime = performance.now();
-          let lastFrameTs: number | null = null;
+          const initialOffset = camera.position.clone().sub(controls.target);
+          if (initialOffset.lengthSq() < 1e-6) {
+            initialOffset.set(0, -120, 80);
+          }
 
-          await new Promise<void>((resolve) => {
-            const tick = (now: number) => {
-              if (benchmarkRunIdRef.current !== requestId) {
-                resolve();
-                return;
-              }
+          const baseRadius3d = Math.max(18, initialOffset.length());
+          const initialAzimuth = Math.atan2(initialOffset.y, initialOffset.x);
+          const horizontalRadius = Math.max(1e-6, Math.hypot(initialOffset.x, initialOffset.y));
+          const initialElevation = Math.atan2(initialOffset.z, horizontalRadius);
 
-              const elapsed = now - phaseStartTime;
-              const t = Math.min(1, elapsed / phaseConfig.durationMs);
+          const phaseProfilesByStress: Record<DiagnosticsBenchmarkStressProfile, Array<{
+            phase: DiagnosticsBenchmarkPhaseName;
+            durationMs: number;
+            azimuthTurns: number;
+            elevationCycles: number;
+            elevationAmplitudeDeg: number;
+            radialPulseCycles: number;
+            radialAmplitude: number;
+          }>> = {
+            quick: [
+              { phase: 'slow', durationMs: 3500, azimuthTurns: 0.8, elevationCycles: 0.8, elevationAmplitudeDeg: 18, radialPulseCycles: 0.6, radialAmplitude: 0.04 },
+              { phase: 'medium', durationMs: 2600, azimuthTurns: 1.1, elevationCycles: 1.1, elevationAmplitudeDeg: 24, radialPulseCycles: 0.85, radialAmplitude: 0.055 },
+              { phase: 'fast', durationMs: 2000, azimuthTurns: 1.45, elevationCycles: 1.35, elevationAmplitudeDeg: 30, radialPulseCycles: 1.2, radialAmplitude: 0.07 },
+            ],
+            standard: [
+              { phase: 'slow', durationMs: 9000, azimuthTurns: 1.1, elevationCycles: 1.0, elevationAmplitudeDeg: 22, radialPulseCycles: 0.8, radialAmplitude: 0.05 },
+              { phase: 'medium', durationMs: 6000, azimuthTurns: 1.5, elevationCycles: 1.4, elevationAmplitudeDeg: 28, radialPulseCycles: 1.15, radialAmplitude: 0.07 },
+              { phase: 'fast', durationMs: 4200, azimuthTurns: 2.1, elevationCycles: 1.9, elevationAmplitudeDeg: 34, radialPulseCycles: 1.6, radialAmplitude: 0.09 },
+            ],
+            torture: [
+              { phase: 'slow', durationMs: 14000, azimuthTurns: 1.6, elevationCycles: 1.35, elevationAmplitudeDeg: 26, radialPulseCycles: 1.1, radialAmplitude: 0.07 },
+              { phase: 'medium', durationMs: 10500, azimuthTurns: 2.4, elevationCycles: 2.0, elevationAmplitudeDeg: 34, radialPulseCycles: 1.8, radialAmplitude: 0.1 },
+              { phase: 'fast', durationMs: 8200, azimuthTurns: 3.35, elevationCycles: 2.7, elevationAmplitudeDeg: 40, radialPulseCycles: 2.4, radialAmplitude: 0.13 },
+            ],
+          };
 
-              if (lastFrameTs != null) {
-                const dt = Math.max(0, now - lastFrameTs);
-                if (dt > 0) {
-                  phaseSamples.push(dt);
-                  allSamplesMs.push(dt);
+          const phases = phaseProfilesByStress[stressProfile] ?? phaseProfilesByStress.standard;
+
+          const phaseResults: DiagnosticsBenchmarkPhaseResult[] = [];
+          const allSamplesMs: number[] = [];
+
+          let phaseStartAzimuth = initialAzimuth;
+          for (const phaseConfig of phases) {
+            if (benchmarkRunIdRef.current !== requestId) {
+              throw new Error('Benchmark interrupted.');
+            }
+
+            const phaseSamples: number[] = [];
+            const phaseStartTime = performance.now();
+            let lastFrameTs: number | null = null;
+
+            await new Promise<void>((resolve) => {
+              const tick = (now: number) => {
+                if (benchmarkRunIdRef.current !== requestId) {
+                  resolve();
+                  return;
                 }
-              }
-              lastFrameTs = now;
 
-              const azimuth = phaseStartAzimuth + (t * phaseConfig.azimuthTurns * Math.PI * 2);
-              const elevationSwing = Math.sin((t * phaseConfig.elevationCycles * Math.PI * 2) + (phaseConfig.azimuthTurns * 0.5));
-              const elevationAmp = THREE.MathUtils.degToRad(phaseConfig.elevationAmplitudeDeg);
-              const elevation = THREE.MathUtils.clamp(
-                initialElevation + (elevationSwing * elevationAmp),
-                THREE.MathUtils.degToRad(-72),
-                THREE.MathUtils.degToRad(72),
-              );
-              const radialPulse = 1 + (Math.sin((t * phaseConfig.radialPulseCycles * Math.PI * 2) + (phaseConfig.elevationCycles * 0.7)) * phaseConfig.radialAmplitude);
-              const radius = baseRadius3d * radialPulse;
+                const elapsed = now - phaseStartTime;
+                const t = Math.min(1, elapsed / phaseConfig.durationMs);
 
-              const cosElevation = Math.cos(elevation);
-              const x = Math.cos(azimuth) * cosElevation * radius;
-              const y = Math.sin(azimuth) * cosElevation * radius;
-              const z = Math.sin(elevation) * radius;
+                if (lastFrameTs != null) {
+                  const dt = Math.max(0, now - lastFrameTs);
+                  if (dt > 0) {
+                    phaseSamples.push(dt);
+                    allSamplesMs.push(dt);
+                  }
+                }
+                lastFrameTs = now;
 
-              camera.position.set(center.x + x, center.y + y, center.z + z);
-              controls.target.copy(center);
-              controls.update();
-              updateOrbitControlSpeeds();
-              updateCameraBelowBuildPlate();
-              onCameraChange?.();
-              window.dispatchEvent(new Event('picking-orbit-change'));
+                const azimuth = phaseStartAzimuth + (t * phaseConfig.azimuthTurns * Math.PI * 2);
+                const elevationSwing = Math.sin((t * phaseConfig.elevationCycles * Math.PI * 2) + (phaseConfig.azimuthTurns * 0.5));
+                const elevationAmp = THREE.MathUtils.degToRad(phaseConfig.elevationAmplitudeDeg);
+                const elevation = THREE.MathUtils.clamp(
+                  initialElevation + (elevationSwing * elevationAmp),
+                  THREE.MathUtils.degToRad(-72),
+                  THREE.MathUtils.degToRad(72),
+                );
+                const radialPulse = 1 + (Math.sin((t * phaseConfig.radialPulseCycles * Math.PI * 2) + (phaseConfig.elevationCycles * 0.7)) * phaseConfig.radialAmplitude);
+                const radius = baseRadius3d * radialPulse;
 
-              if (t < 1) {
-                requestAnimationFrame(tick);
-              } else {
-                resolve();
-              }
-            };
+                const cosElevation = Math.cos(elevation);
+                const x = Math.cos(azimuth) * cosElevation * radius;
+                const y = Math.sin(azimuth) * cosElevation * radius;
+                const z = Math.sin(elevation) * radius;
 
-            requestAnimationFrame(tick);
-          });
+                camera.position.set(center.x + x, center.y + y, center.z + z);
+                controls.target.copy(center);
+                controls.update();
+                updateOrbitControlSpeeds();
+                updateCameraBelowBuildPlate();
+                onCameraChange?.();
+                window.dispatchEvent(new Event('picking-orbit-change'));
 
-          const phaseDuration = Math.max(0, performance.now() - phaseStartTime);
-          const phaseStats = computeStats(phaseSamples, phaseDuration);
-          phaseResults.push({ phase: phaseConfig.phase, stats: phaseStats });
+                if (t < 1) {
+                  requestAnimationFrame(tick);
+                } else {
+                  resolve();
+                }
+              };
+
+              requestAnimationFrame(tick);
+            });
+
+            const phaseDuration = Math.max(0, performance.now() - phaseStartTime);
+            const phaseStats = computeStats(phaseSamples, phaseDuration);
+            phaseResults.push({ phase: phaseConfig.phase, stats: phaseStats });
+            dispatchProgress({
+              requestId,
+              status: 'phase-complete',
+              phase: phaseConfig.phase,
+              message: `${phaseConfig.phase} sweep complete`,
+            });
+
+            phaseStartAzimuth += phaseConfig.azimuthTurns * Math.PI * 2;
+          }
+
+          const totalDurationMs = Math.max(0, performance.now() - startedAt);
+          const finishedAtIso = new Date().toISOString();
+
+          const result: DiagnosticsBenchmarkResult = {
+            requestId,
+            stressProfile,
+            startedAtIso,
+            finishedAtIso,
+            totalDurationMs,
+            projectionMode: cameraProjectionMode,
+            cameraFeelPreset,
+            phases: phaseResults,
+            overall: computeStats(allSamplesMs, totalDurationMs),
+          };
+
+          dispatchProgress({ requestId, status: 'completed', result, message: 'Benchmark complete.' });
+        });
+        if (!attempted.ok) {
+          const error = attempted.error;
           dispatchProgress({
             requestId,
-            status: 'phase-complete',
-            phase: phaseConfig.phase,
-            message: `${phaseConfig.phase} sweep complete`,
+            status: 'error',
+            message: error instanceof Error ? error.message : 'Benchmark failed.',
           });
-
-          phaseStartAzimuth += phaseConfig.azimuthTurns * Math.PI * 2;
         }
-
-        const totalDurationMs = Math.max(0, performance.now() - startedAt);
-        const finishedAtIso = new Date().toISOString();
-
-        const result: DiagnosticsBenchmarkResult = {
-          requestId,
-          stressProfile,
-          startedAtIso,
-          finishedAtIso,
-          totalDurationMs,
-          projectionMode: cameraProjectionMode,
-          cameraFeelPreset,
-          phases: phaseResults,
-          overall: computeStats(allSamplesMs, totalDurationMs),
-        };
-
-        dispatchProgress({ requestId, status: 'completed', result, message: 'Benchmark complete.' });
-      } catch (error) {
-        dispatchProgress({
-          requestId,
-          status: 'error',
-          message: error instanceof Error ? error.message : 'Benchmark failed.',
-        });
-      } finally {
+      }, () => {
         restoreControls();
         orbitInteractionActiveRef.current = false;
         orbitInteractionMovedRef.current = false;
@@ -5354,7 +5688,7 @@ export function SceneCanvas({
           detail: { resumeAfterMs: navigationResumeDelayMs },
         }));
         benchmarkRunIdRef.current = null;
-      }
+      });
     };
 
     const onBenchmarkRequest = (event: Event) => {
@@ -5507,6 +5841,7 @@ export function SceneCanvas({
     if (!isRotateInteraction) {
       window.dispatchEvent(new Event('picking-pan-start'));
     }
+
   }, [isOrbitInRotateState, useReactOrbitInteractionState]);
 
   const handleOrbitEnd = React.useCallback(() => {
@@ -5532,6 +5867,8 @@ export function SceneCanvas({
       detail: { resumeAfterMs: wasTrackpadGesture ? 0 : navigationResumeDelayMs },
     }));
   }, [clearPendingTrackpadGestureEnd, mode, navigationResumeDelayMs, onCameraEnd, updateCameraBelowBuildPlate, useReactOrbitInteractionState]);
+
+
 
   React.useEffect(() => {
     if (cameraInteractionCycleEnabled) return;
@@ -5576,8 +5913,7 @@ export function SceneCanvas({
 
     const onTrackpadWheel = (event: WheelEvent) => {
       if (!container.contains(event.target as Node | null)) return;
-
-      try {
+      const attempted = attempt(() => {
         const action = resolveTrackpadGestureAction(
           event,
           wheelDeviceClassifierRef.current.classify(event, event.timeStamp),
@@ -5585,39 +5921,74 @@ export function SceneCanvas({
           cameraTrackpadModifierKey,
         );
         if (action === null) {
-          // Orthographic wheel is a real dolly: move the camera along its view
-          // axis and let OrthoFrustumSync derive the frustum from the new
-          // radius. OrbitControls' zoom is disabled in ortho, so we own it — and
-          // that is exactly why this path must check the idle signal itself.
+          // Wheel zoom folds into a pose too; `WheelZoomPoseApplier` eases the
+          // camera onto it once per frame. Moving the camera here instead was one
+          // whole wheel step per event, which is the stutter this replaces.
+          //
           // OrbitControls being disabled is how every other owner of the camera
-          // announces itself: a live SpaceMouse gesture, the Home / focus /
-          // mode-framing animations. Without the check the wheel dollies against
-          // them, fighting the SpaceMouse over the same dolly radius.
+          // announces itself — a live SpaceMouse gesture, the Home / focus /
+          // mode-framing animations — so this path reads that signal itself.
           const camera = cameraRef.current;
           const zoomControls = orbitControlsRef.current;
-          if (zoomControls && zoomControls.enabled === false) return;
-          if (camera instanceof THREE.OrthographicCamera && zoomControls) {
-            const rect = container.getBoundingClientRect();
-            if (rect.width > 0 && rect.height > 0) {
-              event.preventDefault();
-              const ndcX = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-              const ndcY = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-              const aspect = (camera.right - camera.left) / Math.max(1e-6, camera.top - camera.bottom);
-              const nextTarget = dollyOrthoToCursor({
-                camera,
-                target: zoomControls.target,
-                ndcX,
-                ndcY,
-                radiusScale: orthoWheelRadiusScale(event.deltaY, zoomControls.zoomSpeed),
-                minRadius: ORTHO_MIN_RADIUS,
-                maxRadius: ORTHO_MAX_RADIUS,
-                aspect,
-                options: { sceneRadius: orthoSceneRadiusMm, fovDeg: perspectiveFov },
-              });
-              zoomControls.target.copy(nextTarget);
-              zoomControls.update();
-            }
+          if (!camera || !zoomControls || zoomControls.enabled === false) return;
+
+          const rect = container.getBoundingClientRect();
+          if (!(rect.width > 0 && rect.height > 0)) return;
+          const orthographic = camera instanceof THREE.OrthographicCamera;
+          if (!orthographic && !(camera instanceof THREE.PerspectiveCamera)) return;
+
+          // The wheel is ours for both projections now, so OrbitControls must not
+          // also dolly. Stopping the event in the capture phase is what keeps it
+          // away from its own wheel listener.
+          event.preventDefault();
+          event.stopPropagation();
+
+          const now = performance.now();
+          let pose = wheelZoomPoseRef.current;
+          if (!pose || now - wheelZoomPoseLastEventAtRef.current > WHEEL_ZOOM_POSE_RELEASE_MS) {
+            pose = createWheelZoomPose();
+            seedWheelZoomPose(pose, camera, zoomControls.target);
+            wheelZoomPoseRef.current = pose;
           }
+          wheelZoomPoseLastEventAtRef.current = now;
+
+          const ndcX = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+          const ndcY = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+          const aspect = rect.width / rect.height;
+          // A cursor-mode pivot owns the orbit target: zooming to the pointer
+          // would drag it out from under the anchor.
+          const zoomToCursor = (zoomControls.anchorNdc?.lengthSq() ?? 0) < 1e-12;
+
+          if (camera instanceof THREE.OrthographicCamera) {
+            applyWheelZoomToPose(pose, {
+              projection: 'orthographic',
+              zoomToCursor,
+              ndcX,
+              ndcY,
+              radiusScale: orthoWheelRadiusScale(event.deltaY, zoomControls.zoomSpeed),
+              minRadius: ORTHO_MIN_RADIUS,
+              maxRadius: ORTHO_MAX_RADIUS,
+              aspect,
+              fovDeg: perspectiveFov,
+              sceneRadius: orthoSceneRadiusMm,
+            });
+          } else {
+            applyWheelZoomToPose(pose, {
+              projection: 'perspective',
+              zoomToCursor,
+              ndcX,
+              ndcY,
+              radiusScale: perspectiveWheelRadiusScale(event.deltaY, zoomControls.zoomSpeed),
+              minRadius: zoomControls.minDistance ?? 0,
+              maxRadius: zoomControls.maxDistance ?? Infinity,
+              aspect,
+              fovDeg: camera.fov,
+            });
+          }
+
+          beginWheelZoomInteraction();
+          window.dispatchEvent(new Event('picking-zoom-change'));
+          scheduleWheelZoomInteractionEnd();
           return;
         }
 
@@ -5642,11 +6013,12 @@ export function SceneCanvas({
 
         handleOrbitChange();
         scheduleTrackpadGestureEnd();
-      } catch (error) {
-        console.error('[SceneCanvas] Trackpad wheel handler failed; disabling current trackpad gesture frame.', error);
-        trackpadGestureActionRef.current = null;
-        clearPendingTrackpadGestureEnd();
-      }
+      });
+      if (attempted.ok) return attempted.value;
+      const error = attempted.error;
+      console.error('[SceneCanvas] Trackpad wheel handler failed; disabling current trackpad gesture frame.', error);
+      trackpadGestureActionRef.current = null;
+      clearPendingTrackpadGestureEnd();
     };
 
     const forceTrackpadGestureEnd = () => {
@@ -5675,6 +6047,8 @@ export function SceneCanvas({
     };
   }, [
     applyTrackpadGesture,
+    beginWheelZoomInteraction,
+    cameraOrbitPivot,
     cameraTrackpadModifierKey,
     cameraTrackpadSettings,
     clearPendingTrackpadGestureEnd,
@@ -5684,6 +6058,7 @@ export function SceneCanvas({
     orthoSceneRadiusMm,
     perspectiveFov,
     scheduleTrackpadGestureEnd,
+    scheduleWheelZoomInteractionEnd,
   ]);
 
   React.useEffect(() => {
@@ -5779,12 +6154,13 @@ export function SceneCanvas({
         return;
       }
 
-      try {
+      const attempted = attempt(() => {
         const snapshot = canvas.toDataURL('image/png');
         if (snapshot && snapshot.length > 64) {
           setFrozenViewportDataUrl(snapshot);
         }
-      } catch {
+      });
+      if (!attempted.ok) {
         // If snapshot capture fails, keep UI functional and simply skip freeze overlay.
       }
     };
@@ -5978,11 +6354,6 @@ export function SceneCanvas({
   // actually begins once the pointer crosses a small threshold, by which time
   // the click-to-select state has flushed and the newly selected model is active.
   const SELECT_DRAG_START_DIST_SQ = 25; // ~5px of travel before a press becomes a move
-  const selectDragCandidateRef = React.useRef<{
-    modelId: string;
-    clientX: number;
-    clientY: number;
-  } | null>(null);
   const selectDragActiveRef = React.useRef(false);
   const selectDragPlaneRef = React.useRef<THREE.Plane | null>(null);
   const selectDragLastPointRef = React.useRef<THREE.Vector3 | null>(null);
@@ -6232,7 +6603,13 @@ export function SceneCanvas({
     }
     selectDragCandidateRef.current = { modelId, clientX, clientY };
     setSelectDragPressed(true);
-  }, [isModelPlateLocked, onBlockedByPlateLock]);
+
+    // Prime the cage on the press, not on the first move: the corners are the
+    // feedback that the model is grabbed, so they belong to the hold. The drag
+    // start primes again with the committed transform, which is idempotent.
+    const model = modelById.get(modelId);
+    if (model) scheduleDragCornerCagePrime([modelId], model.transform);
+  }, [isModelPlateLocked, modelById, onBlockedByPlateLock, scheduleDragCornerCagePrime]);
 
   // Support/raft presses in Select mode also grab the model: select its model
   // (so the drag targets it) then start the same XY drag as a model-mesh press.
@@ -6240,10 +6617,10 @@ export function SceneCanvas({
     if (mode !== 'prepare' || transformMode !== 'select') return;
     if (!modelId) return;
     if (onActiveModelChange) {
-      onActiveModelChange(modelId, { selectionMode: 'single' });
+      selectModelFromScene(modelId, { selectionMode: 'single' });
     }
     handleSelectModeDragStart(modelId, clientX, clientY);
-  }, [handleSelectModeDragStart, mode, onActiveModelChange, transformMode]);
+  }, [handleSelectModeDragStart, mode, onActiveModelChange, selectModelFromScene, transformMode]);
 
   // Window-level pointer tracking for the select-mode drag: candidate presses
   // only start moving once the pointer crosses the drag threshold, and moves /
@@ -6305,6 +6682,14 @@ export function SceneCanvas({
     if (mode !== 'prepare' || transformMode !== 'select') return;
     clearSelectDragCandidate();
   }, [clearSelectDragCandidate, interactionResetNonce, mode, transformMode]);
+
+  const handleProfilerRender = React.useCallback((
+    _id: string,
+    _phase: 'mount' | 'update' | 'nested-update',
+    actualDuration: number,
+  ) => {
+    recordReactCommit(actualDuration);
+  }, []);
 
   const [showCrossSectionCapDebugPanel, setShowCrossSectionCapDebugPanel] = React.useState(false);
   const [crossSectionCapDebugState, setCrossSectionCapDebugState] = React.useState<CrossSectionCapDebugPanelState>(
@@ -6388,6 +6773,8 @@ export function SceneCanvas({
         gl={{ stencil: true, logarithmicDepthBuffer: false, powerPreference: 'high-performance' }}
         onPointerMissed={handleScenePointerMissed}
       >
+        <React.Profiler id="df-scene" onRender={handleProfilerRender}>
+        <SceneRenderProfiler />
         <SceneRenderBindings
           rendererRef={rendererRef}
           sceneRef={sceneRef}
@@ -6402,8 +6789,8 @@ export function SceneCanvas({
         <Helpers
           gridWidthMm={activeBuildVolumeSettings.widthMm}
           gridDepthMm={activeBuildVolumeSettings.depthMm}
-          originMinX={activeBuildVolumeSettings.originMode === 'front_left' ? 0 : -activeBuildVolumeSettings.widthMm * 0.5}
-          originMinY={activeBuildVolumeSettings.originMode === 'front_left' ? 0 : -activeBuildVolumeSettings.depthMm * 0.5}
+          originMinX={plateLocal.minX}
+          originMinY={plateLocal.minY}
           buildPlateOpacity={(!thumbnailCaptureActive || includeBuildPlateDuringCapture) ? buildPlateOpacity : 0}
           showGrid={(!thumbnailCaptureActive || includeHelpersGridDuringCapture) && !hideGridHelpers}
           showBuildPlate={!thumbnailCaptureActive || includeBuildPlateDuringCapture}
@@ -6412,6 +6799,8 @@ export function SceneCanvas({
           plateName={plateName}
           showPlateName={showPlateName}
           showPlateWidgets={showPlateWidgets}
+          allowMultiPlate={allowMultiPlate}
+          plateShape={plateShape}
           onPlateNameChange={onPlateNameChange}
           plateNamePlaceholder={plateNamePlaceholder}
           plateNameEditTitle={plateNameEditTitle}
@@ -6437,7 +6826,10 @@ export function SceneCanvas({
           plateArrangeDisabledTitle={plateArrangeDisabledTitle}
           onArrangePlate={onArrangePlate}
         />
-        <EnableLocalClipping enabled={clipLower != null || clipUpper != null || indicatorPlaneZ != null || !!organicCutKeyGizmo} />
+        {/* Always on: the clip planes are always present (parked outside the
+            scene when a bound is open), and flipping the renderer's local
+            clipping would recompile every material that carries them. */}
+        <EnableLocalClipping enabled />
         <CameraProvider cameraRef={cameraRef} />
         <CameraProjectionController mode={cameraProjectionMode} perspectiveFov={perspectiveFov} sceneRadius={orthoSceneRadiusMm} />
         <OrthoFrustumSync
@@ -6456,6 +6848,7 @@ export function SceneCanvas({
           transformMode={transformMode}
           interactionEnabled={cameraInteractionCycleEnabled && modelPickerEnabled}
         >
+          <SupportShaderWarmup />
           <PickingStateSyncer enabled={cameraInteractionCycleEnabled} />
           <PickingEmptySpaceHoverResetter enabled={cameraInteractionCycleEnabled && (mode === 'prepare' || mode === 'support')} />
 
@@ -6467,22 +6860,8 @@ export function SceneCanvas({
 
             <React.Suspense fallback={null}>
               {models.map((model) => {
-                const meshGroupRefCallback = meshGroupRefCallbacks.current[model.id]
-                  ?? ((node: THREE.Group | null) => {
-                    meshRefs.current[model.id] = node;
-                  });
-                if (!meshGroupRefCallbacks.current[model.id]) {
-                  meshGroupRefCallbacks.current[model.id] = meshGroupRefCallback;
-                }
-
-                const actualMeshRefCallback = actualMeshRefCallbacks.current[model.id]
-                  ?? ((node: THREE.Mesh | null) => {
-                    actualMeshRefs.current[model.id] = node;
-                    setModelMesh(model.id, node);
-                  });
-                if (!actualMeshRefCallbacks.current[model.id]) {
-                  actualMeshRefCallbacks.current[model.id] = actualMeshRefCallback;
-                }
+                const meshGroupRefCallback = cachedRefCallback(meshGroupRefCallbacks, model.id, assignMeshGroupRef);
+                const actualMeshRefCallback = cachedRefCallback(actualMeshRefCallbacks, model.id, assignActualMeshRef);
 
                 const isCaptureTintModel = thumbnailCaptureActive && model.visible;
                 const isActive = isCaptureTintModel || model.id === activeModelId;
@@ -6521,9 +6900,20 @@ export function SceneCanvas({
                 // dimmed base only muddies the colour the user picked it for; in the export
                 // workspace, where everything on every bed reads as selected, dimming it is the
                 // whole difference between the two beds.
+                // A single-material printer cannot print a tank assignment, so the
+                // mesh shows the colour it had before the material was assigned
+                // even if the assignment is still on the model (a scene kept as-is
+                // at import, or one restored from autosave mid-load).
+                const modelHasMaterialState = !multiMaterialMode && (
+                  !!model.materialProfileId
+                  || (model.bodyColors?.some((entry) => !!entry) ?? false)
+                );
+                const modelBaseColor = modelHasMaterialState
+                  ? (model.materialBaseColor || meshColor)
+                  : (model.color || meshColor);
                 const modelMeshColor = modelPlateState?.dimmedColor && !isModelSelected
                   ? modelPlateState.dimmedColor
-                  : (model.color || meshColor);
+                  : modelBaseColor;
                 // Use live drag transform only during active/guarded gizmo interaction.
                 // Otherwise stale refs can mask immediate panel-driven updates (e.g. reset scale).
                 const liveDragTransformForRender = (
@@ -6541,6 +6931,7 @@ export function SceneCanvas({
                     : (transform ?? model.transform));
                 const shouldApplyLiveLiftAlignment =
                   (isGizmoDragging || isGizmoRetargeting || isPostGizmoInteractionGuardActive)
+                  && !isActiveGizmoZMove
                   && (activeGizmoDragDescriptor?.operation
                     ?? (isPostGizmoInteractionGuardActive ? lastEndedGizmoOperationRef.current : null)) !== 'scale';
                 const activeTransformForRender = isActive
@@ -6580,9 +6971,10 @@ export function SceneCanvas({
                   <React.Fragment key={model.id}>
                     <StlMesh
                       modelId={model.id}
-                      geometry={model.geometry.geometry}
                       clipLower={clipLower}
                       clipUpper={clipUpper}
+                      geometry={model.geometry.geometry}
+                      displayGeometry={model.geometry.displayGeometry}
                       meshColor={modelMeshColor} // Use model color, dimmed on a bed you are not working on
                       nonManifold={modelIsNonManifold} // Red checkerboard overlay when the model fails the manifold status check
                       meshRef={meshGroupRefCallback}
@@ -6608,9 +7000,20 @@ export function SceneCanvas({
                       onSmoothingGeometryActivate={onSmoothingGeometryActivate}
                       onSupportClick={onSupportClick}
                       onSupportHover={handleSupportHover}
-                      onActiveModelChange={onActiveModelChange}
+                      onActiveModelChange={selectModelFromScene}
                       onSelectModeDragStart={handleSelectModeDragStart}
-                      disableRaycast={disableRaycast || !answersPointer || !modelPickerEnabled || !cameraInteractionCycleEnabled}
+                      disableRaycast={
+                        disableRaycast
+                        || !answersPointer
+                        || !modelPickerEnabled
+                        || !cameraInteractionCycleEnabled
+                        // R3F raycasts every model with a handler on every pointer
+                        // move; while the camera moves no model can answer one, so
+                        // they leave the interaction list for the gesture.
+                        || isOrbitInteracting
+                        || isWheelZoomInteracting
+                        || spaceMouseNavigationActive
+                      }
                       blockSupportPlacement={!cameraInteractionCycleEnabled || isGizmoDragging || blockSupportPlacement}
                       suppressNextClickRef={suppressNextCanvasClickRef}
                       isSelected={isModelSelected}
@@ -6619,6 +7022,12 @@ export function SceneCanvas({
                       onModelHoverModelChange={onModelHoverModelChange}
                       hoverTintColor={modelHoverTintColor}
                       selectedTintColor={modelSelectedTintColor}
+                      materialOutlineEnabled={multiMaterialMode}
+                      bodyGeometries={model.splitBodies && model.splitBodies.length > 1
+                        ? model.splitBodies.map((body) => body.geometry)
+                        : undefined}
+                      bodyColors={multiMaterialMode ? model.bodyColors : undefined}
+                      selectedBodyIndices={selectedBodyIndicesByModel.get(model.id)}
                       hoverTintStrength={hoverTintStrength}
                       selectedTintStrength={selectedTintStrength}
                       supportNonSelectedOpacity={supportNonSelectedOpacity}
@@ -6657,9 +7066,8 @@ export function SceneCanvas({
                             mode={mode}
                             modelFilterId={model.id}
                             hideRaftPrimitives={hideRaftPrimitives}
+                            hideSupports={PREPARE_MERGED_SUPPORTS && prepareMergedSupports.entries.has(model.id)}
                             hidePlateContactPrimitives={hidePlateContactPrimitives}
-                            clipLower={clipLower}
-                            clipUpper={clipUpper}
                             supportColorsByModelId={supportColorsByModelId}
                             hoverTintColor={supportHoverTintColor}
                             hoverTintStrength={hoverTintStrength}
@@ -6673,7 +7081,7 @@ export function SceneCanvas({
                             disableSelectionAndHover={suppressSupportProxyPointerInteraction}
                             raftColorized={raftColorized}
                             raftHoverized={raftHoverized}
-                            passive={transformMode !== 'select'}
+                            passive={!supportsAnswerPointer}
                             onModelPointerSelect={(modelId) => selectModelFromPointerHit(modelId)}
                             onModelPointerDragStart={handleSelectModeSupportDragStart}
                             supportRenderRefreshNonce={supportRenderRefreshNonce}
@@ -6686,6 +7094,27 @@ export function SceneCanvas({
                             modelWorldInverseById={modelWorldInverseById}
                           />
                         </group>
+                      )}
+
+                      {PREPARE_MERGED_SUPPORTS && mode === 'prepare' && perfLayerEnabled('mergedMesh') && (
+                        <PrepareMergedSupportMesh
+                          entry={prepareMergedSupports.entries.get(model.id) ?? null}
+                          selectedModelIds={selectedModelIds}
+                          marqueeCandidateModelIds={marqueeCandidateModelIds}
+                          hoverModelId={supportHoverModelId}
+                          hoverTintStrength={hoverTintStrength}
+                          pointerSceneryModelIds={plateSceneryModelIds}
+                          // Hollowing hides the support layer (`supportsRef`);
+                          // these meshes live in the model groups, so they take
+                          // the same gate here.
+                          // A support preview (multi-gizmo, duplicate source,
+                          // arrange) draws these supports at its own delta; the
+                          // merged mesh must not draw them twice.
+                          visible={
+                            transformMode !== 'hollowing'
+                            && !prepareMergedSupportPreviewModelIdSet?.has(model.id)
+                          }
+                        />
                       )}
 
                       {isActive && (mode === 'support' || mode === 'analysis') && showOverhangs && overhangIslands && overhangIslands.length > 0 && (
@@ -6735,8 +7164,6 @@ export function SceneCanvas({
                         navigationLodActive
                         hideRaftPrimitives={hideRaftPrimitives}
                         hidePlateContactPrimitives={hidePlateContactPrimitives}
-                        clipLower={clipLower}
-                        clipUpper={clipUpper}
                         supportColorsByModelId={supportColorsByModelId}
                         hoverTintColor={supportHoverTintColor}
                         hoverTintStrength={hoverTintStrength}
@@ -6819,8 +7246,6 @@ export function SceneCanvas({
                         navigationLodActive
                         hideRaftPrimitives={hideRaftPrimitives}
                         hidePlateContactPrimitives={hidePlateContactPrimitives}
-                        clipLower={clipLower}
-                        clipUpper={clipUpper}
                         supportColorsByModelId={supportColorsByModelId}
                         hoverTintColor={supportHoverTintColor}
                         hoverTintStrength={hoverTintStrength}
@@ -6857,8 +7282,6 @@ export function SceneCanvas({
                         navigationLodActive
                         hideRaftPrimitives={hideRaftPrimitives}
                         hidePlateContactPrimitives={hidePlateContactPrimitives}
-                        clipLower={clipLower}
-                        clipUpper={clipUpper}
                         supportColorsByModelId={supportColorsByModelId}
                         hoverTintColor={supportHoverTintColor}
                         hoverTintStrength={hoverTintStrength}
@@ -6902,7 +7325,13 @@ export function SceneCanvas({
                 : null}
 
               {!thumbnailCaptureActive && dragCornerCageModelIds.length > 0
-                ? dragCornerCageModelIds.map((modelId) => (
+                ? dragCornerCageModelIds.map((modelId) => {
+                  let cageArgs = dragCornerCagePositionsRef.current.get(modelId);
+                  if (!cageArgs) {
+                    cageArgs = [buildEmptyCornerOnlyWireframePositions(), 3];
+                    dragCornerCagePositionsRef.current.set(modelId, cageArgs);
+                  }
+                  return (
                     <lineSegments
                       key={`drag-corner-cage-${modelId}`}
                       ref={(node) => {
@@ -6914,7 +7343,7 @@ export function SceneCanvas({
                       <bufferGeometry>
                         <bufferAttribute
                           attach="attributes-position"
-                          args={[buildEmptyCornerOnlyWireframePositions(), 3]}
+                          args={cageArgs}
                         />
                       </bufferGeometry>
                       <lineBasicMaterial
@@ -6927,7 +7356,8 @@ export function SceneCanvas({
                         depthTest={false}
                       />
                     </lineSegments>
-                  ))
+                  );
+                })
                 : null}
 
               {!thumbnailCaptureActive && activeBuildVolumeSettings?.enabled && buildVolumeBoxGeometry && buildVolumeEdgeGeometry && (
@@ -6975,11 +7405,10 @@ export function SceneCanvas({
                   mode={mode}
                   excludeModelId={duplicateSourceSupportPreviewModelId}
                   excludeModelIds={supportBaseExcludeModelIds}
+                  supportExcludeModelIds={prepareMergedSupportProxyExcludeModelIds}
                   hideRaftPrimitives={hideRaftPrimitives}
                   hideRaftPrimitivesForInactiveModels={mode === 'support' && !!activeModelId}
                   hidePlateContactPrimitives={hidePlateContactPrimitives}
-                  clipLower={clipLower}
-                  clipUpper={clipUpper}
                   supportColorsByModelId={supportColorsByModelId}
                   hoverTintColor={supportHoverTintColor}
                   hoverTintStrength={hoverTintStrength}
@@ -6998,7 +7427,7 @@ export function SceneCanvas({
                   onModelPointerDragStart={handleSelectModeSupportDragStart}
                   supportRendererRef={supportsRef as React.Ref<THREE.Group>}
                   supportRenderRefreshNonce={supportRenderRefreshNonce}
-                  showOutOfBoundsOverlay={!!activeBuildVolumeSettings?.enabled && outOfBoundsModelIds.size > 0}
+                  showOutOfBoundsOverlay={!!activeBuildVolumeSettings?.enabled && outOfBoundsModelIds.size > 0 && perfLayerEnabled('overlay')}
                   outOfBoundsMin={shaderOutOfBoundsBounds?.min ?? null}
                   outOfBoundsMax={shaderOutOfBoundsBounds?.max ?? null}
                   outOfBoundsStripeColor={outOfBoundsStripeColor}
@@ -7010,19 +7439,46 @@ export function SceneCanvas({
               )}
               </group>{/* end supportDragGroupRef */}
 
+              {/* The scrub preview cuts one plate at the origin, so it needs that plate's
+                  supports and rafts alone, moved as its models are; the world layer above
+                  holds every plate's where they stand (#867). The group is hidden, not the
+                  meshes: the preview's stencil reads each mesh's own visibility, and this
+                  scene never draws them. */}
+              {printingPlateSupports && (
+                <group
+                  ref={printingPlateSupports.groupRef}
+                  visible={false}
+                  position={[-printingPlateSupports.offsetMm.dxMm, -printingPlateSupports.offsetMm.dyMm, 0]}
+                  raycast={() => null}
+                >
+                  <ModelAttachedSupportLayer
+                    plateClearanceTargets={plateClearanceTargets}
+                    mode={mode}
+                    excludeModelIds={printingPlateSupports.excludeModelIds}
+                    hideRaftPrimitives={hideRaftPrimitives}
+                    hidePlateContactPrimitives={hidePlateContactPrimitives}
+                    activeModelId={null}
+                    selectedModelIds={emptySelectedModelIds}
+                    hoverModelId={null}
+                    modelDropOffsetsById={emptyModelDropOffsets}
+                    disableSelectionAndHover
+                    raftColorized={false}
+                    raftHoverized={false}
+                    passive
+                    supportRenderRefreshNonce={supportRenderRefreshNonce}
+                  />
+                </group>
+              )}
+
               {(clipUpper != null || indicatorPlaneZ != null) && !hideCrossSectionCap && (
                 <CrossSectionStencilCap
                   key="cross-section-cap-top"
                   entries={crossSectionCapEntries}
                   liveTransformsRef={crossSectionLiveTransformsRef}
-                  sourceObject={supportDragGroupRef?.current ?? null}
+                  sourceObjectRef={supportDragGroupRef}
                   sourceObjectVersion={clipUpper != null ? crossSectionStencilSourceVersion : undefined}
                   extraSources={[activeGroupRef.current]}
                   extraSourcesKey={activeModelId}
-                  // During slider scrubbing, avoid expensive source z-bound
-                  // traversal/bucketing work. Stencil clipping still constrains
-                  // fragments correctly, so this is a safe CPU optimization.
-                  skipSourceZBounds={clipUpper == null || isLayerScrubbing}
                   y={(clipUpper ?? indicatorPlaneZ)!}
                   otherClipY={clipLower}
                   color={clipUpper != null ? '#FFFFFF' : (indicatorPlaneColor ?? '#ec2a77')}
@@ -7044,11 +7500,10 @@ export function SceneCanvas({
                   key="cross-section-cap-bottom"
                   entries={crossSectionCapEntries}
                   liveTransformsRef={crossSectionLiveTransformsRef}
-                  sourceObject={supportDragGroupRef?.current ?? null}
+                  sourceObjectRef={supportDragGroupRef}
                   sourceObjectVersion={crossSectionStencilSourceVersion}
                   extraSources={[activeGroupRef.current]}
                   extraSourcesKey={activeModelId}
-                  skipSourceZBounds={isLayerScrubbing}
                   y={clipLower}
                   otherClipY={clipUpper}
                   color="#FFFFFF"
@@ -7072,21 +7527,12 @@ export function SceneCanvas({
                 && !(transformMode === 'placeOnFace' && disableRaycast)
                 && (
                 <>
-                  {footprintOutlineTargets.map((entry) => (
-                    <FollowModelMove
-                      key={`footprint-border-${entry.id}`}
-                      modelId={entry.id}
-                      baseTransform={entry.transform}
-                      liveTransformsRef={crossSectionLiveTransformsRef}
-                    >
-                      <FootprintBorderRenderer
-                        modelGeometry={entry.geometry}
-                        modelTransform={entry.transform}
-                        modelId={entry.id}
-                        color={supportHoverTintColor}
-                      />
-                    </FollowModelMove>
-                  ))}
+                  <FootprintOutlineGroup
+                    targets={footprintOutlineTargets}
+                    resolveTarget={resolveFootprintOutlineTarget}
+                    liveTransformsRef={crossSectionLiveTransformsRef}
+                    color={supportHoverTintColor}
+                  />
                 </>
               )}
 
@@ -7109,12 +7555,11 @@ export function SceneCanvas({
                 <ModelAttachedSupportLayer
                   plateClearanceTargets={plateClearanceTargets}
                   mode={mode}
-                  excludeModelId={activeModelId}
-                  excludeModelIds={supportProxyExcludeModelIds}
+                  excludeModelId={worldSupportExcludeModelId}
+                  excludeModelIds={worldSupportExcludeModelIds}
+                  supportExcludeModelIds={prepareMergedSupportProxyExcludeModelIds}
                   hideRaftPrimitives={hideRaftPrimitives}
                   hidePlateContactPrimitives={hidePlateContactPrimitives}
-                  clipLower={clipLower}
-                  clipUpper={clipUpper}
                   supportColorsByModelId={supportColorsByModelId}
                   hoverTintColor={supportHoverTintColor}
                   hoverTintStrength={hoverTintStrength}
@@ -7124,12 +7569,12 @@ export function SceneCanvas({
                   marqueeCandidateModelIds={marqueeCandidateModelIds}
                   hoverModelId={supportHoverModelId}
                   modelDropOffsetsById={entryDropOffsets}
-                  navigationLodActive={transformMode !== 'select'}
+                  navigationLodActive={navigationLodActive}
                   disableSelectionAndHover={suppressSupportProxyPointerInteraction}
                   pointerSceneryModelIds={plateSceneryModelIds}
                   raftColorized={raftColorized}
                   raftHoverized={raftHoverized}
-                  passive={transformMode !== 'select'}
+                  passive={!supportsAnswerPointer}
                   onModelPointerSelect={(modelId) => selectModelFromPointerHit(modelId)}
                   onModelPointerDragStart={handleSelectModeSupportDragStart}
                   supportRenderRefreshNonce={supportRenderRefreshNonce}
@@ -7158,8 +7603,6 @@ export function SceneCanvas({
                         navigationLodActive={navigationLodActive}
                         hideRaftPrimitives={hideRaftPrimitives}
                         hidePlateContactPrimitives={hidePlateContactPrimitives}
-                        clipLower={clipLower}
-                        clipUpper={clipUpper}
                         supportColorsByModelId={supportColorsByModelId}
                         hoverTintColor={supportHoverTintColor}
                         hoverTintStrength={hoverTintStrength}
@@ -7205,7 +7648,6 @@ export function SceneCanvas({
                   enableRotate
                   enableScale
                   uniformScaling={uniformScaling}
-                  enableLighting
                   onDragStateChange={setIsGizmoDragging}
                   onRetargetingChange={setIsGizmoRetargeting}
                   onMove={(delta) => {
@@ -7733,8 +8175,6 @@ export function SceneCanvas({
                   opacity={overlayOpacity ?? 0.5}
                   transform={transform}
                   selectedIslandId={overlaySelectedIslandId}
-                  clipLower={clipLower}
-                  clipUpper={clipUpper}
                 />
               )}
 
@@ -7746,8 +8186,6 @@ export function SceneCanvas({
                 <IslandInstancesOverlay
                   instances={islandInstances}
                   selectedIslandId={overlaySelectedIslandId}
-                  clipLower={clipLower}
-                  clipUpper={clipUpper}
                   opacity={overlayOpacity ?? 0.9}
                 />
               )}
@@ -7763,8 +8201,6 @@ export function SceneCanvas({
                 showTerritory={voxelShowTerritory}
                 transform={transform}
                 zOffset={scanBBox?.min.z ?? 0}
-                clipLower={clipLower}
-                clipUpper={clipUpper}
               />
 
               {scanResults && (
@@ -7859,8 +8295,8 @@ export function SceneCanvas({
           elevation={60}
           radius={60}
         />
-        <OrbitControls
-          ref={orbitControlsRef as React.RefObject<any>}
+        <PivotOrbitControls
+          ref={orbitControlsRef}
           makeDefault
           enableDamping={cameraFeelPreset !== 'raw'}
           dampingFactor={cameraFeelPreset === 'raw' ? 0 : cameraFeelPreset === 'precise' ? 0.15 : cameraFeelPreset === 'fast' ? 0.085 : 0.12}
@@ -7937,6 +8373,7 @@ export function SceneCanvas({
             orbitControlsRef={orbitControlsRef as React.MutableRefObject<{ target: THREE.Vector3; update: () => void } | null>}
             perspectiveFov={perspectiveFov}
             plateFocus={plateFocus}
+            onTransitionActiveChange={setCameraFocusTransitionActive}
           />
         )}
         <CameraIntroController
@@ -7966,7 +8403,25 @@ export function SceneCanvas({
         <TrackpadGesturePoseApplier
           poseRef={trackpadPoseRef}
           lastEventAtRef={trackpadPoseLastEventAtRef}
-          tauMs={cameraTrackpadPoseTauMs}
+          tauMs={cameraPoseTauMs}
+        />
+        <WheelZoomPoseApplier
+          poseRef={wheelZoomPoseRef}
+          lastEventAtRef={wheelZoomPoseLastEventAtRef}
+          tauMs={cameraPoseTauMs}
+          fovDeg={perspectiveFov}
+          sceneRadius={orthoSceneRadiusMm}
+        />
+        <CameraPoseRecorder />
+        <CursorOrbitPivot
+          active={cameraOrbitPivot === 'cursor'}
+          containerRef={containerRef}
+          cameraRef={cameraRef}
+          controlsRef={orbitControlsRef}
+          orbitTarget={orbitTarget}
+          setOrbitTargetFromPoint={setOrbitTargetFromPoint}
+          resolvePivot={resolveOrbitPivotAt}
+          enabled={cameraInteractionEnabled}
         />
         <CameraControlsRecovery interactionEnabled={cameraInteractionEnabled} />
         <CameraFocusController selectedIslandId={overlaySelectedIslandId ?? null} islandMarkers={islandMarkers ?? []} onClearSelection={onClearSelection} />
@@ -7974,6 +8429,7 @@ export function SceneCanvas({
           <SupportPathfindingDebugOverlay snapshot={supportPathfindingDebugState.snapshot} />
         )}
         {children}
+        </React.Profiler>
       </Canvas>
 
       {mode === 'support' && supportPathfindingDebugState.enabled && (

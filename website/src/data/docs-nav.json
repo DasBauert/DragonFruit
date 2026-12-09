@@ -192,8 +192,24 @@
       "label": "Troubleshooting",
       "items": [
         {
-          "label": "Common Issues",
+          "label": "Overview",
           "slug": "troubleshooting/common-issues"
+        },
+        {
+          "label": "Opening and Saving",
+          "slug": "troubleshooting/opening-and-saving"
+        },
+        {
+          "label": "Mesh Repair and Hollowing",
+          "slug": "troubleshooting/repair-and-hollowing"
+        },
+        {
+          "label": "Slicing, Export and Printers",
+          "slug": "troubleshooting/slicing-and-printers"
+        },
+        {
+          "label": "Supports, Updates and Backups",
+          "slug": "troubleshooting/supports-updates-backups"
         }
       ]
     },
@@ -242,6 +258,14 @@
             {
               "label": "Performance Debugging",
               "slug": "dev/performance-debugging"
+            },
+            {
+              "label": "Render Profiler",
+              "slug": "dev/render-profiler"
+            },
+            {
+              "label": "React Compiler",
+              "slug": "dev/react-compiler"
             }
           ]
         },
@@ -259,6 +283,43 @@
             {
               "label": "Complex Plugin Contributing",
               "slug": "dev/plugins-complex-contributing"
+            },
+            {
+              "label": "Sideloaded Complex Plugins",
+              "slug": "dev/plugins-sideloaded"
+            },
+            {
+              "label": "Plugin SDK",
+              "items": [
+                {
+                  "label": "Overview",
+                  "slug": "dev/plugins-sdk/index"
+                },
+                {
+                  "label": "Authoring and Packing",
+                  "slug": "dev/plugins-sdk/authoring"
+                },
+                {
+                  "label": "Protocol",
+                  "slug": "dev/plugins-sdk/protocol"
+                },
+                {
+                  "label": "Encoders",
+                  "slug": "dev/plugins-sdk/encoders"
+                },
+                {
+                  "label": "Network Operations",
+                  "slug": "dev/plugins-sdk/network"
+                },
+                {
+                  "label": "File-Type Import",
+                  "slug": "dev/plugins-sdk/file-types"
+                },
+                {
+                  "label": "UI Contributions",
+                  "slug": "dev/plugins-sdk/ui"
+                }
+              ]
             }
           ]
         },
@@ -290,12 +351,20 @@
               "slug": "dev/tauri-ipc-bridge"
             },
             {
+              "label": "Native Mesh Store",
+              "slug": "dev/native-mesh-store"
+            },
+            {
               "label": "Hotkeys",
               "slug": "dev/hotkeys"
             },
             {
               "label": "UI Atoms",
               "slug": "dev/ui-atoms"
+            },
+            {
+              "label": "Panel Docking",
+              "slug": "dev/panel-docking"
             },
             {
               "label": "Context Menu",
@@ -397,6 +466,10 @@
             {
               "label": "Slice Job Assembly",
               "slug": "dev/slice-job-assembly"
+            },
+            {
+              "label": "Resin Estimate",
+              "slug": "dev/resin-estimate"
             },
             {
               "label": "Benchmarking",
@@ -533,6 +606,18 @@
               "slug": "adr/0045-headless-scene-operations"
             },
             {
+              "slug": "adr/0046-support-local-frames",
+              "title": "Support local frames"
+            },
+            {
+              "label": "Sideloaded Complex Plugins",
+              "slug": "adr/0047-sideloaded-complex-plugins"
+            },
+            {
+              "label": "Native Mesh Store",
+              "slug": "adr/0048-native-mesh-store"
+            },
+            {
               "label": "Organic Cut Surface Redesign",
               "slug": "dev/organic-cut-surface-redesign"
             }
@@ -564,6 +649,10 @@
             {
               "label": "Retuning Issue Guts",
               "slug": "dev/issue-guts-tuning"
+            },
+            {
+              "label": "Upload Service",
+              "slug": "dev/upload-service"
             },
             {
               "label": "OS Thumbnails",

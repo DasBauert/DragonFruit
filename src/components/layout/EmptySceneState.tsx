@@ -9,8 +9,10 @@ import type { MessageDescriptor } from '@lingui/core';
 import type { RecentOpenedFileEntry } from '@/features/scene/useSceneCollectionManager';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { useSceneFileExtensions, useSceneFileExtensionLabels, useSceneFileInputAccept } from '@/features/plugins/pluginFileTypeExtensions';
+import { isSideloadedFileName } from '@/features/plugins/sideloadedFileTypeRegistry';
 import { useLocaleFormat } from '@/hooks/useLocaleFormat';
 import type { UnitFormat, Unit } from '@/utils/unitFormatting';
+import { attemptAsync, withCleanupAsync } from '@/utils/compilerControlFlow';
 
 const BUILD_CHANNEL = (process.env.NEXT_PUBLIC_BUILD_CHANNEL ?? '').toLowerCase();
 const APP_VERSION = (process.env.NEXT_PUBLIC_APP_VERSION ?? '').toLowerCase();
@@ -108,9 +110,21 @@ const TAGLINES: MessageDescriptor[] = [
   msg({ message: "Not all slicers are created equal. This one's free!", comment: 'Play on "all men are created equal" from the United States Declaration of Independence (1776).' }),
 ];
 
+type Translate = (descriptor: MessageDescriptor) => string;
+
 /** Build chip under the welcome title; reuses the updater's "Version {version}" wording. */
-function formatVersionChip(translate: (descriptor: MessageDescriptor) => string, version: string, beta: boolean): string {
+function formatVersionChip(translate: Translate, version: string, beta: boolean): string {
   return beta ? translate(msg`Version ${version} — Beta`) : translate(msg`Version ${version}`);
+}
+
+// Interpolating messages live at module level so React Compiler cannot rename their
+// placeholders (see AGENTS.md).
+function formatReopenTitle(translate: Translate, entry: Pick<RecentOpenedFileEntry, 'name'>): string {
+  return translate(msg`Reopen ${entry.name}`);
+}
+
+function formatLastOpened(translate: Translate, period: string): string {
+  return translate(msg`last opened ${period} ago`);
 }
 
 function formatBytes(fmt: UnitFormat, bytes?: number): string | null {
@@ -144,7 +158,10 @@ function isSupportedDropName(name: string, sceneExtensions: readonly string[]): 
   if (MESH_DROP_EXTENSIONS.includes(ext)) return true;
   // Scene formats come from the plugin registry, so a newly registered plugin
   // is droppable without touching this list.
-  return sceneExtensions.some((sceneExt) => ext === `.${sceneExt}`);
+  if (sceneExtensions.some((sceneExt) => ext === `.${sceneExt}`)) return true;
+  // Sideloaded packages register their extensions at runtime, after the list
+  // above was built.
+  return isSideloadedFileName(name);
 }
 
 function getDropSupportStateFromDataTransfer(
@@ -414,16 +431,19 @@ export function EmptySceneState({
     setReopenError(null);
     setReopeningEntryId(entryId);
 
-    try {
-      const result = await onReopenRecentFile(entryId);
-      if (result === false) {
+    await withCleanupAsync(async () => {
+      const attempted = await attemptAsync(async () => {
+        const result = await onReopenRecentFile(entryId);
+        if (result === false) {
+          setReopenError(_(msg`Could not reopen this file from cache.`));
+        }
+      });
+      if (!attempted.ok) {
         setReopenError(_(msg`Could not reopen this file from cache.`));
       }
-    } catch {
-      setReopenError(_(msg`Could not reopen this file from cache.`));
-    } finally {
+    }, () => {
       setReopeningEntryId(null);
-    }
+    });
   }, [_, onReopenRecentFile]);
 
   const triggerMeshPicker = React.useCallback(() => {
@@ -667,7 +687,7 @@ export function EmptySceneState({
                           background: 'color-mix(in srgb, var(--surface-1), transparent 8%)',
                           opacity: isBusy ? 0.65 : 1,
                         }}
-                        title={_(msg`Reopen ${entry.name}`)}
+                        title={formatReopenTitle(_, entry)}
                       >
                         <span className="min-w-0 inline-flex items-center gap-1.5">
                           <span
@@ -689,7 +709,7 @@ export function EmptySceneState({
                             <span className="block text-[9px]" style={{ color: 'var(--text-muted)' }}>
                               {period === null
                                 ? _(msg`last opened just now`)
-                                : _(msg`last opened ${period} ago`)}
+                                : formatLastOpened(_, period)}
                             </span>
                           </span>
                         </span>
@@ -711,7 +731,7 @@ export function EmptySceneState({
               )}
 
               <div
-                className="mt-2 block min-h-[32px] rounded-md border border-dashed px-4 py-3 transition-colors"
+                className="mt-2 flex min-h-[64px] items-center justify-center rounded-md border border-dashed px-4 py-3 text-center transition-colors"
                 style={{
                   borderColor: isDropActive
                     ? (isDropUnsupported ? 'var(--danger)' : 'var(--accent)')
@@ -727,34 +747,19 @@ export function EmptySceneState({
                 onDragLeave={handleDragLeave}
                 onDrop={handleDrop}
               >
-                <div className="flex min-h-[34px] items-center justify-between gap-3">
-                  <div className="min-w-0 inline-flex items-center gap-2">
-                    <Upload className="h-4 w-4" style={{ color: isDropUnsupported ? 'var(--danger)' : 'var(--accent)' }} />
+                <div className="min-w-0">
+                  <div className="inline-flex items-center justify-center gap-2">
+                    <Upload className="h-4 w-4 shrink-0" style={{ color: isDropUnsupported ? 'var(--danger)' : 'var(--accent)' }} />
                     <span className="truncate text-sm font-semibold" style={{ color: 'var(--text-strong)' }}>
-                      {isDropUnsupported ? _(msg`Unsupported file type`) : _(msg`Drop supported files`)}
+                      {isDropUnsupported ? _(msg`Unsupported file type`) : _(msg({ message: 'Drag & Drop Area', comment: 'Heading of the dashed file target in the empty-scene dialog.' }))}
                     </span>
                   </div>
-                  <span
-                    className="shrink-0 rounded px-2 py-1 text-[10px] font-semibold uppercase tracking-wide"
-                    style={{
-                      color: isDropUnsupported ? 'var(--danger)' : 'var(--accent)',
-                      background: isDropUnsupported
-                        ? 'color-mix(in srgb, var(--danger), var(--surface-0) 84%)'
-                        : 'color-mix(in srgb, var(--accent), var(--surface-0) 86%)',
-                      border: isDropUnsupported
-                        ? '1px solid color-mix(in srgb, var(--danger), var(--border-subtle) 48%)'
-                        : '1px solid color-mix(in srgb, var(--accent), var(--border-subtle) 56%)',
-                    }}
-                  >
-                    {['STL', 'OBJ', '3MF', ...sceneExtensionLabels].join(' • ')}
-                  </span>
+                  {isDropUnsupported && (
+                    <div className="mt-1 text-[11px]" style={{ color: 'var(--danger)' }}>
+                      {_(msg`Unsupported format detected.`)}
+                    </div>
+                  )}
                 </div>
-                {isDropUnsupported && (
-                  <div className="mt-1 text-[11px]" style={{ color: 'var(--danger)' }}>
-                    {_(msg`Unsupported format detected.`)}{' '}
-                    {['STL', 'OBJ', '3MF', ...sceneExtensionLabels].join(', ')}
-                  </div>
-                )}
               </div>
             </div>
           </>

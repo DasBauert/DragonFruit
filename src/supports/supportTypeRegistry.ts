@@ -231,8 +231,9 @@ export interface SupportTypeDescriptor {
     /**
      * Whether a kickstand's host knot may ride this type's segments.
      *
-     * Trunk and branch: a kickstand braces a shaft standing in the print. Read
-     * through `KICKSTAND_HOST_TYPES`, or `KICKSTAND_HOST_BY_TYPE` for the union.
+     * A kickstand braces a span standing in the print: another kickstand, or a
+     * brace, whose knots ride its pseudo-shaft. Read through
+     * `KICKSTAND_HOST_TYPES`, or `KICKSTAND_HOST_BY_TYPE` for the union.
      */
     hostsKickstand: boolean;
     /**
@@ -522,6 +523,22 @@ export interface SupportTypeDescriptor {
      */
     jointDragMovesContacts: boolean;
     /**
+     * Whether dragging this type's contact tip rebuilds geometry beyond the
+     * cone itself.
+     *
+     * The instance-attribute tip-drag path writes one contact cone per frame
+     * and nothing else, so it can only serve a type whose drag mutates exactly
+     * one declared cone. Trunk, leaf, stump and stick anchor the cone's socket
+     * at pointer-down, so every segment and joint stays where it was. A branch
+     * re-searches its socket and rebuilds its shaft, and a twig also re-aims
+     * both disks and moves its disk-end joint, so both stay on the detail path.
+     *
+     * Read together with `contactEndpointsFor`: a type is cone-only only when
+     * this is false AND the dragged field is a declared cone. Never derive the
+     * answer from a list of type names.
+     */
+    tipDragRebuildsGeometry: boolean;
+    /**
      * Whether a joint drag may turn this type's segments into curves.
      *
      * Segments already bezier keep updating regardless; this is whether the
@@ -628,6 +645,7 @@ const SUPPORT_TYPE_DECLARATIONS: readonly Omit<SupportTypeDescriptor, 'historyAd
         upper: { kind: 'cone', field: 'contactCone' },
         isAutoPlaced: true,
         hasSegments: true,
+        tipDragRebuildsGeometry: false,
         label: 'Trunks',
         singular: 'trunk',
         location: { store: 'support', key: 'trunks' },
@@ -683,6 +701,7 @@ const SUPPORT_TYPE_DECLARATIONS: readonly Omit<SupportTypeDescriptor, 'historyAd
         hostsKickstand: true,
         isAutoPlaced: true,
         hasSegments: true,
+        tipDragRebuildsGeometry: true,
         label: 'Branches',
         singular: 'branch',
         location: { store: 'support', key: 'branches' },
@@ -737,6 +756,7 @@ const SUPPORT_TYPE_DECLARATIONS: readonly Omit<SupportTypeDescriptor, 'historyAd
         hostsKickstand: false,
         isAutoPlaced: true,
         hasSegments: false,
+        tipDragRebuildsGeometry: false,
         label: 'Leaves',
         singular: 'leaf',
         location: { store: 'support', key: 'leaves' },
@@ -779,9 +799,10 @@ const SUPPORT_TYPE_DECLARATIONS: readonly Omit<SupportTypeDescriptor, 'historyAd
         repairsHostDiameterOnAdd: false,
         mayReachSideways: true,
         canBeGridHost: false,
-        hostsKickstand: false,
+        hostsKickstand: true,
         isAutoPlaced: true,
         hasSegments: true,
+        tipDragRebuildsGeometry: true,
         label: 'Twigs',
         singular: 'twig',
         location: { store: 'support', key: 'twigs' },
@@ -823,9 +844,10 @@ const SUPPORT_TYPE_DECLARATIONS: readonly Omit<SupportTypeDescriptor, 'historyAd
         repairsHostDiameterOnAdd: false,
         mayReachSideways: false,
         canBeGridHost: false,
-        hostsKickstand: false,
+        hostsKickstand: true,
         isAutoPlaced: true,
         hasSegments: true,
+        tipDragRebuildsGeometry: false,
         label: 'Sticks',
         singular: 'stick',
         location: { store: 'support', key: 'sticks' },
@@ -873,9 +895,10 @@ const SUPPORT_TYPE_DECLARATIONS: readonly Omit<SupportTypeDescriptor, 'historyAd
         repairsHostDiameterOnAdd: false,
         mayReachSideways: false,
         canBeGridHost: false,
-        hostsKickstand: false,
+        hostsKickstand: true,
         isAutoPlaced: false,
         hasSegments: false,
+        tipDragRebuildsGeometry: false,
         label: 'Braces',
         singular: 'brace',
         location: { store: 'support', key: 'braces' },
@@ -896,7 +919,7 @@ const SUPPORT_TYPE_DECLARATIONS: readonly Omit<SupportTypeDescriptor, 'historyAd
         transformPropagatesToShaft: false,
         ownsEditHistoryEntry: false,
         jointDragUsesLivePreview: true,
-        batchesContactCones: false,
+        batchesContactCones: true,
         batchesShaft: false,
         bezierContextIdPrefix: 'stump-',
         broadcastsAttachmentsWhileDragging: false,
@@ -930,9 +953,10 @@ const SUPPORT_TYPE_DECLARATIONS: readonly Omit<SupportTypeDescriptor, 'historyAd
         repairsHostDiameterOnAdd: false,
         mayReachSideways: false,
         canBeGridHost: false,
-        hostsKickstand: false,
+        hostsKickstand: true,
         isAutoPlaced: true,
         hasSegments: true,
+        tipDragRebuildsGeometry: false,
         label: 'Stumps',
         singular: 'stump',
         location: { store: 'support', key: 'stumps' },
@@ -982,9 +1006,10 @@ const SUPPORT_TYPE_DECLARATIONS: readonly Omit<SupportTypeDescriptor, 'historyAd
         repairsHostDiameterOnAdd: false,
         mayReachSideways: false,
         canBeGridHost: false,
-        hostsKickstand: false,
+        hostsKickstand: true,
         isAutoPlaced: false,
         hasSegments: true,
+        tipDragRebuildsGeometry: false,
         label: 'Kickstands',
         singular: 'kickstand',
         location: { store: 'support', key: 'kickstands' },
@@ -1115,12 +1140,12 @@ export function resolveKnotDiameter(
  */
 export const SUPPORT_REMOVAL_SHAPES = {
     trunk: { self: 'trunk', cascade: { roots: 'roots', branches: 'branches', braces: 'braces', kickstands: 'kickstands', leaves: 'leaves', knots: 'knots' } },
-    branch: { self: 'branch', cascade: { branches: 'branches', braces: 'braces', kickstands: 'kickstands', leaves: 'leaves', knots: 'knots' } },
-    leaf: { self: 'leaf', cascade: { knots: 'knot' } },
-    twig: { self: 'twig', cascade: { knots: 'knots', leaves: 'leaves' } },
-    stick: { self: 'stick', cascade: { knots: 'knots', leaves: 'leaves' } },
-    brace: { self: 'brace', cascade: { knots: ['startKnot', 'endKnot'] } },
-    stump: { self: 'stump', cascade: { knots: 'knots', leaves: 'leaves' } },
+    branch: { self: 'branch', cascade: { roots: 'roots', branches: 'branches', braces: 'braces', kickstands: 'kickstands', leaves: 'leaves', knots: 'knots' } },
+    leaf: { self: 'leaf', cascade: { knots: 'knot', branches: 'branches', braces: 'braces', kickstands: 'kickstands', leaves: 'leaves', roots: 'roots' } },
+    twig: { self: 'twig', cascade: { roots: 'roots', branches: 'branches', braces: 'braces', kickstands: 'kickstands', knots: 'knots', leaves: 'leaves' } },
+    stick: { self: 'stick', cascade: { roots: 'roots', branches: 'branches', braces: 'braces', kickstands: 'kickstands', knots: 'knots', leaves: 'leaves' } },
+    brace: { self: 'brace', cascade: { knots: ['startKnot', 'endKnot'], branches: 'branches', braces: 'braces', leaves: 'leaves', kickstands: 'kickstands', roots: 'roots' } },
+    stump: { self: 'stump', cascade: { roots: 'roots', branches: 'branches', braces: 'braces', kickstands: 'kickstands', knots: 'knots', leaves: 'leaves' } },
     kickstand: { self: 'kickstand', cascade: { roots: 'roots', knots: 'knots', braces: 'braces', leaves: 'leaves', branches: 'branches', kickstands: 'kickstands' } },
     // `satisfies` keeps the literal narrowing the result types read, while
     // making a renamed type a compile error here rather than at the call site.
@@ -1133,6 +1158,24 @@ export const SUPPORT_REMOVAL_SHAPES = {
  */
 export function removalShapeFor(typeId: SupportTypeId): { self: string; cascade: Record<string, string | readonly string[]> } {
     return (SUPPORT_REMOVAL_SHAPES as Record<SupportTypeId, { self: string; cascade: Record<string, string | readonly string[]> }>)[typeId];
+}
+
+/**
+ * An add payload's extras for one cascade collection, under the field that
+ * type declares for it.
+ *
+ * The name differs per type -- a leaf declares `knot`, a branch `knots` -- and
+ * a caller that guesses records nothing its redo can restore. Positional slots
+ * (a brace's two knots) are named individually, so they are the caller's.
+ */
+export function cascadeExtras(
+    typeId: SupportTypeId,
+    collection: SupportCollectionKey,
+    entities: readonly unknown[],
+): Record<string, unknown> {
+    const field = removalShapeFor(typeId).cascade[collection];
+    if (typeof field !== 'string' || entities.length === 0) return {};
+    return { [field]: field.endsWith('s') ? [...entities] : entities[0] };
 }
 
 /**
@@ -1435,6 +1478,19 @@ type LateralStabiliserGenerator = (request: LateralStabiliserRequest) => unknown
 const LATERAL_STABILISERS = new Map<SupportTypeId, LateralStabiliserGenerator>();
 
 /**
+ * Derived type lists, computed on first use and invalidated by a registration.
+ *
+ * Auto-bracing asks these per sample; rebuilding the filter+map+Set each time
+ * was measurable. The arrays depend only on the static `SUPPORT_TYPES` and the
+ * stabiliser registrations, so a registration is the one thing that can change
+ * an answer, and it drops the caches.
+ */
+let lateralStabiliserIdsCache: SupportTypeId[] | null = null;
+let lateralStabiliserIdSet: Set<string> | null = null;
+let autoBraceableIdsCache: SupportTypeId[] | null = null;
+let autoBraceableIdSet: Set<string> | null = null;
+
+/**
  * Registered from the type's own folder. A type that can stand a shaft up
  * without a partner registers here; auto-bracing asks rather than importing.
  */
@@ -1443,16 +1499,23 @@ export function registerLateralStabiliser(
     generate: LateralStabiliserGenerator,
 ): void {
     LATERAL_STABILISERS.set(typeId, generate);
+    lateralStabiliserIdsCache = null;
+    lateralStabiliserIdSet = null;
+    autoBraceableIdsCache = null;
+    autoBraceableIdSet = null;
 }
 
 /** Every registered stabiliser, in registry order. */
 export function lateralStabiliserTypes(): readonly SupportTypeId[] {
-    return SUPPORT_TYPES.filter((d) => LATERAL_STABILISERS.has(d.id)).map((d) => d.id);
+    return (lateralStabiliserIdsCache ??= SUPPORT_TYPES
+        .filter((d) => LATERAL_STABILISERS.has(d.id))
+        .map((d) => d.id));
 }
 
 /** Whether this type is a lateral stabiliser, generated beside a group. */
 export function isLateralStabiliserType(typeId: SupportTypeId | string): boolean {
-    return (lateralStabiliserTypes() as readonly string[]).includes(typeId);
+    lateralStabiliserIdSet ??= new Set(lateralStabiliserTypes());
+    return lateralStabiliserIdSet.has(typeId);
 }
 
 /** The type whose brace snap target is its contact cone (leaf), if any. */
@@ -1469,15 +1532,19 @@ export function braceSnapConeType(): SupportTypeId | null {
  * after load, and a test pins it.
  */
 export function autoBraceableShaftTypes(): readonly SupportTypeId[] {
-    const stabilisers = new Set(lateralStabiliserTypes());
-    return SUPPORT_TYPES
-        .filter((d) => d.isAutoBraceable && d.hasSegments && !stabilisers.has(d.id))
-        .map((d) => d.id);
+    if (!autoBraceableIdsCache) {
+        const stabilisers = new Set(lateralStabiliserTypes());
+        autoBraceableIdsCache = SUPPORT_TYPES
+            .filter((d) => d.isAutoBraceable && d.hasSegments && !stabilisers.has(d.id))
+            .map((d) => d.id);
+    }
+    return autoBraceableIdsCache;
 }
 
 /** Whether this type's shafts may be braced to each other. */
 export function isAutoBraceableShaftType(typeId: SupportTypeId | string): boolean {
-    return (autoBraceableShaftTypes() as readonly string[]).includes(typeId);
+    autoBraceableIdSet ??= new Set(autoBraceableShaftTypes());
+    return autoBraceableIdSet.has(typeId);
 }
 
 /** Runs one type's generator, or returns nothing when it registers none. */
@@ -2009,7 +2076,10 @@ export function countSupportCollections(
     snapshot: Pick<SupportState, SupportCollectionKey>,
 ): Record<string, number> {
     const counts: Record<string, number> = {};
-    for (const key of SUPPORT_COLLECTION_KEYS) counts[key] = Object.keys(snapshot[key]).length;
+    // A state that never went through the store (a snapshot restored from disk,
+    // a debug read of a pair) may carry only the canonical `supports` map. The
+    // diagnostic must not take the renderer down over a missing view.
+    for (const key of SUPPORT_COLLECTION_KEYS) counts[key] = Object.keys(snapshot[key] ?? {}).length;
     return counts;
 }
 
@@ -2232,7 +2302,7 @@ export const JOINT_DRAG_PREVIEW_BY_TYPE = {
     leaf: false,
     twig: false,
     stick: false,
-    brace: false,
+    brace: true,
     stump: false,
     kickstand: true,
 } as const satisfies Record<SupportTypeId, boolean>;
@@ -2297,6 +2367,13 @@ export function exportGroupName(typeId: SupportTypeId, entityId: string): string
     return `${singular.charAt(0).toUpperCase()}${singular.slice(1)}_${entityId}`;
 }
 
+/** The declared pseudo-shaft prefixes, read once rather than per knot. */
+const KNOT_HOST_PREFIXES: readonly (readonly [string, SupportTypeId])[] = SUPPORT_TYPES.flatMap(
+    (descriptor) => (descriptor.knotHostPrefix
+        ? [[descriptor.knotHostPrefix, descriptor.id] as const]
+        : []),
+);
+
 /**
  * Split a knot's `parentShaftId` into the type it rides and that entity's id,
  * or null when it names a real shaft segment.
@@ -2308,10 +2385,9 @@ export function exportGroupName(typeId: SupportTypeId, entityId: string): string
 export function parseKnotHostId(
     parentShaftId: string,
 ): { typeId: SupportTypeId; entityId: string } | null {
-    for (const descriptor of SUPPORT_TYPES) {
-        const prefix = descriptor.knotHostPrefix;
-        if (!prefix || !parentShaftId.startsWith(prefix)) continue;
-        return { typeId: descriptor.id, entityId: parentShaftId.slice(prefix.length) };
+    for (const [prefix, typeId] of KNOT_HOST_PREFIXES) {
+        if (!parentShaftId.startsWith(prefix)) continue;
+        return { typeId, entityId: parentShaftId.slice(prefix.length) };
     }
     return null;
 }
@@ -2562,16 +2638,21 @@ export function typesDeclaringOwnHistoryEntryWithoutUpdate(): readonly SupportTy
  * Mirrors each descriptor's `hostsKickstand` with the literals kept, so the host
  * union narrows instead of widening to every type. `derivedTypeSubsets.test.ts`
  * holds the two in step.
+ *
+ * A kickstand's host knot rides a shaft, so the types that carry one are the
+ * hosts: those with real segments, plus a brace, whose span is a selectable
+ * pseudo-shaft. A leaf is the one knot host left out -- its pseudo-shaft is a
+ * contact cone, not a span.
  */
 export const KICKSTAND_HOST_BY_TYPE = {
     trunk: true,
     branch: true,
     leaf: false,
-    twig: false,
-    stick: false,
-    brace: false,
-    stump: false,
-    kickstand: false,
+    twig: true,
+    stick: true,
+    brace: true,
+    stump: true,
+    kickstand: true,
 } as const satisfies Record<SupportTypeId, boolean>;
 
 /** The types a kickstand's host knot may ride. */
@@ -2582,6 +2663,16 @@ export type KickstandHostTypeId = {
 export const KICKSTAND_HOST_TYPES: readonly KickstandHostTypeId[] =
     (Object.keys(KICKSTAND_HOST_BY_TYPE) as SupportTypeId[])
         .filter((id): id is KickstandHostTypeId => KICKSTAND_HOST_BY_TYPE[id]);
+
+/**
+ * The types leaf sprouting may hang a knot on.
+ *
+ * Sprouting walks each host's real `segments`, so this is the kickstand hosts
+ * that declare `hasSegments`. A brace hosts a kickstand on its selectable span
+ * but carries no segments, so it is excluded here.
+ */
+export const LEAF_SPROUT_HOST_TYPES: readonly KickstandHostTypeId[] =
+    KICKSTAND_HOST_TYPES.filter((id) => getSupportTypeDescriptor(id).hasSegments);
 
 /** Whether an untrusted `kind` names a type a kickstand may host on. */
 export function isKickstandHostType(kind: string): kind is KickstandHostTypeId {

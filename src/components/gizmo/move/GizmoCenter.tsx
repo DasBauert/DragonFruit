@@ -3,7 +3,7 @@
 import React, { useRef, useState, useEffect, useCallback } from 'react';
 import * as THREE from 'three';
 import { ThreeEvent, useFrame, useThree } from '@react-three/fiber';
-import { GIZMO_COLORS, GIZMO_SIZES, GIZMO_LIGHTING } from '../constants';
+import { GIZMO_COLORS, GIZMO_SIZES } from '../constants';
 import { getCachedCircleGeometry, getCachedRingGeometry, getCachedSphereGeometry } from '../gizmoGeometryCache';
 import { usePicking } from '@/components/picking';
 import type { GizmoHandleType } from '@/components/picking/types';
@@ -16,7 +16,6 @@ interface GizmoCenterProps {
   isHidden?: boolean;
   suppressHover?: boolean;
   opacityScale?: number;
-  enableLighting?: boolean;
   gizmoPosition: THREE.Vector3;
   onDragStart: () => boolean | void;
   onDrag: (delta: THREE.Vector3) => void;
@@ -35,7 +34,6 @@ export function GizmoCenter({
   isHidden,
   suppressHover = false,
   opacityScale = 1,
-  enableLighting = true,
   gizmoPosition,
   onDragStart,
   onDrag,
@@ -54,6 +52,28 @@ export function GizmoCenter({
   const deltaRef = useRef(new THREE.Vector3());
   const hoverStateRef = useRef(false);
   const { camera, gl, pointer } = useThree();
+  /**
+   * The canvas rect, refreshed on layout changes instead of every frame.
+   * `getBoundingClientRect` inside `useFrame` forces a style/layout read while
+   * the gizmo is visible; its position only changes when the layout does.
+   */
+  const canvasRectRef = useRef<DOMRect | null>(null);
+  const projectedScratchRef = useRef(new THREE.Vector3());
+
+  useEffect(() => {
+    const canvas = gl.domElement;
+    const update = () => { canvasRectRef.current = canvas.getBoundingClientRect(); };
+    update();
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
+    observer?.observe(canvas);
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [gl]);
 
   // GPU Picking registration
   const pickMeshRef = useRef<THREE.Mesh>(null);
@@ -159,10 +179,10 @@ export function GizmoCenter({
       return;
     }
 
-    const rect = gl.domElement.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    const rect = canvasRectRef.current;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
 
-    const projected = gizmoPosition.clone().project(camera);
+    const projected = projectedScratchRef.current.copy(gizmoPosition).project(camera);
     const centerX = rect.left + ((projected.x + 1) * 0.5) * rect.width;
     const centerY = rect.top + ((1 - projected.y) * 0.5) * rect.height;
     const pointerX = rect.left + ((pointer.x + 1) * 0.5) * rect.width;
@@ -242,15 +262,6 @@ export function GizmoCenter({
   const baseOpacity = isHidden ? 0 : isDimmed ? 0.15 : isHighlighted ? 1.0 : 0.55;
   const opacity = baseOpacity * opacityScale;
 
-  // Emissive intensity - disabled for center disc (no glow)
-  const emissiveIntensity = 0;
-
-  // Point light intensity based on state (uses effectiveHovered for GPU picking support)
-  const lightIntensity = isActive
-    ? GIZMO_LIGHTING.pointLightIntensity.active
-    : effectiveHovered
-    ? GIZMO_LIGHTING.pointLightIntensity.hovered
-    : GIZMO_LIGHTING.pointLightIntensity.idle;
   const pickGeometry = React.useMemo(() => getCachedSphereGeometry(GIZMO_SIZES.centerRadius * 1.08, 24, 24), []);
   const discGeometry = React.useMemo(() => getCachedCircleGeometry(GIZMO_SIZES.centerRadius * 1.05, 32), []);
   const borderRingGeometry = React.useMemo(

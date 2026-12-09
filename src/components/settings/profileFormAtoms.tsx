@@ -1,11 +1,14 @@
 'use client';
 
 import React from 'react';
-import { CarFront, ChevronDown, ChevronUp, CircleHelp, Snail } from 'lucide-react';
-import { Button } from '@/components/atoms';
+import { AlertTriangle, CarFront, ChevronDown, ChevronUp, CircleHelp, Crown, Link2, Snail } from 'lucide-react';
+import { Button, ColorSwatchInput } from '@/components/atoms';
 import { NumberInput } from '@/components/ui/NumberInput';
 import { SelectDropdown } from '@/components/ui/SelectDropdown';
 import { MouseTooltip } from '@/components/ui/MouseTooltip';
+import { Tooltip } from '@/components/ui/Tooltip';
+import { StructuredDialogModal } from '@/components/ui/StructuredDialogModal';
+import { Trans } from '@lingui/react/macro';
 import {
     DEFAULT_CUSTOM_CURVE,
     DEFAULT_SAVED_CURVES,
@@ -212,6 +215,63 @@ export function LabeledInput({ label, helpText, disabled = false, value, onChang
     );
 }
 
+type LabeledTextFieldProps = {
+    label: string;
+    helpText?: string;
+    disabled?: boolean;
+    value: string;
+    /** Greyed, read-only `key = value` lines shown above the editable block. */
+    previewLines?: string[];
+    /** Caption above the greyed preview. */
+    previewLabel?: string;
+    onChange: (value: string) => void;
+};
+
+/** Multi-line text: the format's free-form block, newlines preserved. */
+export function LabeledTextField({ label, helpText, disabled = false, value, previewLines = [], previewLabel, onChange }: LabeledTextFieldProps) {
+    const [localValue, setLocalValue] = React.useState<string>(() => String(value));
+    const [isFocused, setIsFocused] = React.useState(false);
+
+    React.useEffect(() => {
+        if (isFocused) return;
+        setLocalValue(String(value));
+    }, [value, isFocused]);
+
+    return (
+        <label className="flex h-full min-h-0 flex-col gap-1">
+            {previewLines.length > 0 && (
+                <>
+                    {previewLabel && <span className="ui-label font-medium">{previewLabel}</span>}
+                    <div
+                        className="ui-input w-full whitespace-pre-wrap px-2.5 py-2 font-mono text-xs leading-relaxed"
+                        style={{ color: 'var(--text-muted)' }}
+                    >
+                        {previewLines.join('\n')}
+                    </div>
+                </>
+            )}
+            <span className="ui-label font-medium inline-flex items-center gap-1.5">
+                {label}
+                {helpText && <FieldHelpTooltip label={label} help={helpText} />}
+            </span>
+            <textarea
+                disabled={disabled}
+                value={localValue}
+                rows={4}
+                spellCheck={false}
+                onChange={(event) => {
+                    const next = event.target.value;
+                    setLocalValue(next);
+                    onChange(next);
+                }}
+                onFocus={() => setIsFocused(true)}
+                onBlur={() => setIsFocused(false)}
+                className={`ui-input w-full min-h-[140px] flex-1 px-2.5 py-2 leading-relaxed text-sm resize-y ${disabled ? 'opacity-55 cursor-not-allowed' : ''}`}
+            />
+        </label>
+    );
+}
+
 // ─── LabeledNumberInput ───────────────────────────────────────────────────────
 
 type LabeledNumberInputProps = {
@@ -223,6 +283,10 @@ type LabeledNumberInputProps = {
     value: number;
     step?: number;
     precision?: number;
+    /** Lower bound, applied to typing, blur and the stepper carets. Defaults to 0. */
+    min?: number;
+    /** Upper bound, same treatment. Defaults to no cap. */
+    max?: number;
     /** Native tooltip on the input itself, for callers that show the same help
      *  text as a `title` as well as through the ⓘ affordance. */
     title?: string;
@@ -235,8 +299,11 @@ type LabeledNumberInputProps = {
     onChange: (value: number) => void;
 };
 
-export function LabeledNumberInput({ label, helpText, tag, color, disabled = false, value, step: propStep, precision, title, unit, onChange }: LabeledNumberInputProps) {
-    const safeValue = clampNonNegativeNumber(value);
+export function LabeledNumberInput({ label, helpText, tag, color, disabled = false, value, step: propStep, precision, min: propMin, max: propMax, title, unit, onChange }: LabeledNumberInputProps) {
+    const min = propMin ?? 0;
+    const max = propMax ?? Number.POSITIVE_INFINITY;
+    const clampToRange = React.useCallback((input: number) => Math.min(max, Math.max(min, input)), [min, max]);
+    const safeValue = clampToRange(Number.isFinite(value) ? value : 0);
     const formatVal = React.useCallback((val: number) => {
         if (precision !== undefined) return val.toFixed(precision);
         return String(val);
@@ -272,10 +339,10 @@ export function LabeledNumberInput({ label, helpText, tag, color, disabled = fal
             return;
         }
 
-        const sanitized = clampNonNegativeNumber(next);
+        const sanitized = clampToRange(next);
         onChange(sanitized);
         setLocalValue(formatVal(sanitized));
-    }, [formatVal, localValue, onChange, value]);
+    }, [clampToRange, formatVal, localValue, onChange, value]);
 
     const nudge = React.useCallback((direction: 1 | -1) => {
         const fallback = safeValue;
@@ -283,10 +350,10 @@ export function LabeledNumberInput({ label, helpText, tag, color, disabled = fal
         const current = Number.isFinite(parsed) ? parsed : fallback;
         const activeStep = propStep ?? (Math.abs(current) < 1 ? 0.01 : 1);
         const decimals = precision ?? (activeStep < 1 ? 3 : 0);
-        const next = clampNonNegativeNumber(Number((current + direction * activeStep).toFixed(decimals)));
+        const next = clampToRange(Number((current + direction * activeStep).toFixed(decimals)));
         onChange(next);
         setLocalValue(formatVal(next));
-    }, [formatVal, localValue, onChange, precision, propStep, safeValue]);
+    }, [clampToRange, formatVal, localValue, onChange, precision, propStep, safeValue]);
 
     return (
         <label className="space-y-1 block">
@@ -471,22 +538,66 @@ export function LabeledTwoStageNumberInput({
 
 // ─── LabeledSelectInput ───────────────────────────────────────────────────────
 
+/**
+ * Amber wash for a field that no longer matches the official profile's default: the
+ * border alone was easy to miss beside a row of identical outlines.
+ */
+export const MODIFIED_FIELD_STYLE: React.CSSProperties = {
+    borderColor: 'color-mix(in srgb, #f59e0b, var(--border-subtle) 25%)',
+    background: 'color-mix(in srgb, #f59e0b, var(--surface-0) 92%)',
+};
+
+/** The chip that marks which option is the preset's default. */
+export function DefaultOptionChip() {
+    return (
+        <span
+            className="rounded-full border px-1.5 py-[1px] text-[10px] leading-none"
+            style={{
+                borderColor: 'color-mix(in srgb, #f59e0b, var(--border-subtle) 45%)',
+                color: 'color-mix(in srgb, #f59e0b, var(--text-strong) 22%)',
+            }}
+        >
+            Default
+        </span>
+    );
+}
+
 type LabeledSelectInputProps = {
     label: string;
     value: PrinterOutputFormat;
     options: Array<{ value: PrinterOutputFormat; label: string }>;
     onChange: (value: PrinterOutputFormat) => void;
     disabled?: boolean;
+    /** The option an official profile's preset declares; gets the Default chip. */
+    defaultValue?: string;
+    /** The value differs from that preset default. */
+    highlight?: boolean;
 };
 
-export function LabeledSelectInput({ label, value, options, onChange, disabled = false }: LabeledSelectInputProps) {
+export function LabeledSelectInput({
+    label,
+    value,
+    options,
+    onChange,
+    disabled = false,
+    defaultValue,
+    highlight = false,
+}: LabeledSelectInputProps) {
+    const decorated = defaultValue === undefined
+        ? options
+        : options.map((option) => (
+            option.value === defaultValue
+                ? { ...option, rightContent: <DefaultOptionChip /> }
+                : option
+        ));
+
     return (
         <SelectDropdown
             label={label}
             value={value}
             onChange={(nextValue) => onChange(nextValue as PrinterOutputFormat)}
             disabled={disabled}
-            options={options}
+            options={decorated}
             className="space-y-1 block"
             labelClassName="font-medium"
             selectClassName={`w-full h-[36px] px-2.5 pr-10 leading-tight text-sm ${disabled ? 'opacity-55 cursor-not-allowed' : ''}`}
@@ -496,7 +607,7 @@ export function LabeledSelectInput({ label, value, options, onChange, disabled =
                     background: 'color-mix(in srgb, var(--surface-2), black 8%)',
                     color: 'var(--text-muted)',
                 }
-                : undefined}
+                : highlight ? MODIFIED_FIELD_STYLE : undefined}
         />
     );
 }
@@ -509,11 +620,13 @@ type LabeledToggleInputProps = {
     checked: boolean;
     onChange: (value: boolean) => void;
     disabled?: boolean;
+    /** The value differs from the official profile's preset default. */
+    highlight?: boolean;
     /** Native tooltip on the switch itself, beside the ⓘ affordance. */
     title?: string;
 };
 
-export function LabeledToggleInput({ label, helpText, checked, onChange, disabled = false, title }: LabeledToggleInputProps) {
+export function LabeledToggleInput({ label, helpText, checked, onChange, disabled = false, title, highlight = false }: LabeledToggleInputProps) {
     return (
         <label className="space-y-1 block">
             <span className="ui-label font-medium inline-flex items-center gap-1.5">
@@ -538,9 +651,11 @@ export function LabeledToggleInput({ label, helpText, checked, onChange, disable
                         color: 'var(--text-muted)',
                     }
                     : {
-                        borderColor: checked
-                            ? 'color-mix(in srgb, var(--accent-secondary), var(--border-subtle) 36%)'
-                            : 'var(--border-subtle)',
+                        borderColor: highlight
+                            ? 'color-mix(in srgb, #f59e0b, var(--border-subtle) 25%)'
+                            : checked
+                                ? 'color-mix(in srgb, var(--accent-secondary), var(--border-subtle) 36%)'
+                                : 'var(--border-subtle)',
                         background: checked
                             ? 'color-mix(in srgb, var(--accent-secondary), var(--surface-1) 90%)'
                             : 'var(--surface-1)',
@@ -609,18 +724,133 @@ export function LabeledCurrencySelect({ label, value, options, onChange }: Label
     );
 }
 
+// ─── Material colour ─────────────────────────────────────────────────────────
+
+/** Named swatches for the common resins; anything else is a Custom colour. */
+export const MATERIAL_COLOR_PRESETS: Array<{ value: string; label: string }> = [
+    { value: '#9ca3af', label: 'Grey' },
+    { value: '#f8fafc', label: 'White' },
+    { value: '#111827', label: 'Black' },
+    { value: '#3b82f6', label: 'Blue' },
+    { value: '#22c55e', label: 'Green' },
+    { value: '#ef4444', label: 'Red' },
+    { value: '#f59e0b', label: 'Amber' },
+    { value: '#ec4899', label: 'Pink' },
+    { value: '#a855f7', label: 'Purple' },
+    { value: '#14b8a6', label: 'Teal' },
+];
+
+const CUSTOM_MATERIAL_COLOR = 'custom';
+
+export function LabeledMaterialColorSelect({ value, onChange }: { value?: string; onChange: (color: string) => void }) {
+    const preset = MATERIAL_COLOR_PRESETS.find((entry) => entry.value === value);
+    // "Custom" is a mode, not a colour: picking it while a named swatch is current must
+    // open the picker on that colour, which the hex alone cannot express.
+    const [customMode, setCustomMode] = React.useState(false);
+    React.useEffect(() => {
+        if (!value) setCustomMode(false);
+    }, [value]);
+    const isCustom = customMode || (Boolean(value) && !preset);
+    const selected = isCustom ? CUSTOM_MATERIAL_COLOR : preset?.value ?? '';
+    // The native picker fires on every pixel while it is dragged. Writing that through
+    // re-rendered this whole modal per event, which is the lag; the swatch previews
+    // locally and commits once, when the picker closes (blur).
+    const [previewColor, setPreviewColor] = React.useState(value ?? '#8a8f98');
+    React.useEffect(() => {
+        setPreviewColor(value ?? '#8a8f98');
+    }, [value]);
+
+    // Not a <label>: SelectDropdown renders its own, and nesting them is both invalid
+    // and what left this control a different height from its neighbours.
+    return (
+        <div className="space-y-1 block">
+            <span className="ui-label font-medium inline-flex items-center gap-1.5">Color</span>
+            <div className="flex items-center gap-2">
+                <SelectDropdown
+                    className="min-w-0 flex-1"
+                    selectedTextAlign="center"
+                    value={selected}
+                    options={[
+                        { value: '', label: 'None' },
+                        ...MATERIAL_COLOR_PRESETS.map((entry) => ({
+                            value: entry.value,
+                            label: entry.label,
+                            icon: (
+                                <span
+                                    className="h-3.5 w-3.5 rounded-[4px]"
+                                    style={{
+                                        background: entry.value,
+                                        boxShadow: 'inset 0 0 0 1px rgba(0, 0, 0, 0.35), 0 0 0 1px var(--border-subtle)',
+                                    }}
+                                />
+                            ),
+                        })),
+                        {
+                            value: CUSTOM_MATERIAL_COLOR,
+                            label: 'Custom Color',
+                            tone: 'accent',
+                        },
+                    ]}
+                    onChange={(next) => {
+                        if (next === CUSTOM_MATERIAL_COLOR) {
+                            setCustomMode(true);
+                            onChange(value ?? '#8a8f98');
+                            return;
+                        }
+                        setCustomMode(false);
+                        onChange(next);
+                    }}
+                />
+                {selected === CUSTOM_MATERIAL_COLOR && (
+                    <ColorSwatchInput
+                        value={previewColor}
+                        onChange={setPreviewColor}
+                        onBlur={() => onChange(previewColor)}
+                        // A touch shorter than the 36px field: a filled swatch reads as
+                        // larger than an outline at the same height.
+                        className="h-[30px] w-9 self-center"
+                        ariaLabel="Custom material color"
+                    />
+                )}
+            </div>
+        </div>
+    );
+}
+
 // ─── MaterialProfileIdentitySection ──────────────────────────────────────────
 
 type MaterialProfileIdentitySectionProps = {
     draft: MaterialDraft;
     onChange: React.Dispatch<React.SetStateAction<MaterialDraft>>;
+    /** All printers; omitted in contexts without a store. */
+    printerProfiles?: Array<{ id: string; name: string }>;
+    /** Printers whose material settings and output format match the owner. */
+    shareablePrinterIds?: string[];
+    ownerPrinterId?: string;
 };
 
-export function MaterialProfileIdentitySection({ draft, onChange }: MaterialProfileIdentitySectionProps) {
+export function MaterialProfileIdentitySection({
+    draft,
+    onChange,
+    printerProfiles,
+    shareablePrinterIds,
+    ownerPrinterId,
+}: MaterialProfileIdentitySectionProps) {
+    const [compatibleMachinesOpen, setCompatibleMachinesOpen] = React.useState(false);
+    const compatibleIds = draft.compatiblePrinterProfileIds ?? [];
+    const orderedPrinterProfiles = React.useMemo(() => (
+        [...(printerProfiles ?? [])].sort((left, right) => (
+            left.id === ownerPrinterId ? -1 : right.id === ownerPrinterId ? 1 : 0
+        ))
+    ), [ownerPrinterId, printerProfiles]);
+    const isShareable = (printerId: string) => !shareablePrinterIds || shareablePrinterIds.includes(printerId);
+    const shareableCompatibleIds = compatibleIds.filter(isShareable);
+    const hasCompatiblePeer = orderedPrinterProfiles.some((printer) => printer.id !== ownerPrinterId && isShareable(printer.id));
+    const canShare = Boolean(ownerPrinterId) && orderedPrinterProfiles.length > 0;
     return (
         <div className="rounded-xl border p-3" style={{ borderColor: 'var(--border-subtle)', background: 'var(--surface-2)' }}>
             <div className="ui-meta font-semibold uppercase tracking-wide mb-2">Material Profile</div>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
                 <LabeledInput
                     label="Manufacturer"
                     value={draft.brand}
@@ -631,6 +861,39 @@ export function MaterialProfileIdentitySection({ draft, onChange }: MaterialProf
                     value={draft.name}
                     onChange={(value) => onChange((prev) => ({ ...prev, name: value }))}
                 />
+            </div>
+            <div className="mt-2 grid grid-cols-1 items-end gap-2 md:grid-cols-2">
+                <LabeledMaterialColorSelect
+                    value={draft.color}
+                    onChange={(color) => onChange((prev) => ({ ...prev, color: color || undefined }))}
+                />
+                {canShare && (
+                    <Tooltip
+                        wrapperClassName="w-full"
+                        content={hasCompatiblePeer ? undefined : (
+                            <Trans>No other printer uses the same material settings and file format</Trans>
+                        )}
+                    >
+                        <Button
+                            type="button"
+                            variant="secondary"
+                            size="auto"
+                            onClick={() => setCompatibleMachinesOpen(true)}
+                            disabled={!hasCompatiblePeer}
+                            className="!h-9 w-full !px-2.5 !py-0 text-sm inline-flex items-center justify-between gap-2 rounded-md disabled:opacity-45"
+                            style={{ color: 'var(--text-strong)' }}
+                        >
+                            <span className="inline-flex items-center gap-1.5">
+                                <Link2 className="w-3.5 h-3.5" />
+                                <Trans>Compatible Machines</Trans>
+                            </span>
+                            <span style={{ color: 'var(--text-muted)' }}>{shareableCompatibleIds.length}</span>
+                        </Button>
+                    </Tooltip>
+                )}
+            </div>
+
+            <div className="mt-2 grid grid-cols-2 gap-2">
                 <LabeledResinFamilySelect
                     label="Resin Family"
                     value={draft.resinFamily}
@@ -654,6 +917,65 @@ export function MaterialProfileIdentitySection({ draft, onChange }: MaterialProf
                     onChange={(value) => onChange((prev) => ({ ...prev, bottleCapacityMl: value }))}
                 />
             </div>
+
+            <StructuredDialogModal
+                open={compatibleMachinesOpen}
+                ariaLabel="Compatible Machines"
+                title={<Trans>Compatible Machines</Trans>}
+                subtitle={<Trans>Share this material profile with other printers</Trans>}
+                icon={<Link2 className="h-4 w-4" />}
+                iconTone="accent"
+                zIndexClassName="z-[120]"
+                maxWidthClassName="max-w-md"
+                closeAriaLabel="Close compatible machines"
+                onClose={() => setCompatibleMachinesOpen(false)}
+                actions={<Button variant="secondary" onClick={() => setCompatibleMachinesOpen(false)}><Trans>Done</Trans></Button>}
+            >
+                <div className="space-y-1.5">
+                    {orderedPrinterProfiles.map((printer) => {
+                        const isOwner = printer.id === ownerPrinterId;
+                        const blocked = !isShareable(printer.id);
+                        const checked = isOwner || (!blocked && shareableCompatibleIds.includes(printer.id));
+                        return (
+                            <Tooltip key={printer.id} wrapperClassName="w-full" content={blocked ? (
+                                <Trans>Different material settings or output format</Trans>
+                            ) : undefined}>
+                                <label
+                                    className="flex w-full items-center gap-2 rounded-md border px-2.5 py-2 text-sm"
+                                    style={{
+                                        borderColor: 'var(--border-subtle)',
+                                        background: 'var(--surface-1)',
+                                        opacity: blocked ? 0.55 : 1,
+                                    }}
+                                >
+                                    {isOwner ? (
+                                        <Crown className="h-4 w-4 shrink-0" style={{ color: '#fbbf24' }} />
+                                    ) : blocked ? (
+                                        <AlertTriangle className="h-4 w-4 shrink-0" style={{ color: 'var(--danger)' }} />
+                                    ) : (
+                                        <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            style={{ accentColor: 'var(--accent)' }}
+                                            onChange={() => {
+                                                onChange((prev) => {
+                                                    const next = new Set(prev.compatiblePrinterProfileIds ?? []);
+                                                    if (next.has(printer.id)) next.delete(printer.id);
+                                                    else next.add(printer.id);
+                                                    return { ...prev, compatiblePrinterProfileIds: [...next] };
+                                                });
+                                            }}
+                                        />
+                                    )}
+                                    <span className="flex-1">{printer.name}</span>
+                                    {isOwner && <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Owner</span>}
+                                    {blocked && <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}><Trans>Incompatible</Trans></span>}
+                                </label>
+                            </Tooltip>
+                        );
+                    })}
+                </div>
+            </StructuredDialogModal>
         </div>
     );
 }
@@ -663,12 +985,21 @@ export function MaterialProfileIdentitySection({ draft, onChange }: MaterialProf
 type MaterialProfileFormSectionsProps = {
     draft: MaterialDraft;
     onChange: React.Dispatch<React.SetStateAction<MaterialDraft>>;
+    printerProfiles?: Array<{ id: string; name: string }>;
+    shareablePrinterIds?: string[];
+    ownerPrinterId?: string;
 };
 
-export function MaterialProfileFormSections({ draft, onChange }: MaterialProfileFormSectionsProps) {
+export function MaterialProfileFormSections({ draft, onChange, printerProfiles, shareablePrinterIds, ownerPrinterId }: MaterialProfileFormSectionsProps) {
     return (
         <>
-            <MaterialProfileIdentitySection draft={draft} onChange={onChange} />
+            <MaterialProfileIdentitySection
+                draft={draft}
+                onChange={onChange}
+                printerProfiles={printerProfiles}
+                shareablePrinterIds={shareablePrinterIds}
+                ownerPrinterId={ownerPrinterId}
+            />
 
             <div className="rounded-xl border p-3" style={{ borderColor: 'var(--border-subtle)', background: 'var(--surface-2)' }}>
                 <div className="ui-meta font-semibold uppercase tracking-wide mb-2">Print Settings</div>
@@ -762,6 +1093,7 @@ type MaterialAntiAliasingSectionProps = {
     printerDitherBitDepth?: number | null;
     /** Raw bit depth declared by the printer profile, before the 2..7 dither clamp. */
     printerPanelBitDepth?: number | null;
+    isMultiTankPrinter?: boolean;
 };
 
 const AA_STRENGTH_PRESETS = [4, 8, 16, 32] as const;
@@ -919,7 +1251,7 @@ function AaInlineHelp({ children }: { children: React.ReactNode }) {
     return <p className="text-xs leading-snug" style={{ color: 'var(--text-muted)' }}>{children}</p>;
 }
 
-export function MaterialAntiAliasingSection({ draft, onChange, lockActivationToggles = false, printerDitherBitDepth = null, printerPanelBitDepth = null }: MaterialAntiAliasingSectionProps) {
+export function MaterialAntiAliasingSection({ draft, onChange, lockActivationToggles = false, printerDitherBitDepth = null, printerPanelBitDepth = null, isMultiTankPrinter = false }: MaterialAntiAliasingSectionProps) {
     const settings = {
         ...DEFAULT_MATERIAL_ANTI_ALIASING_SETTINGS,
         ...(draft.antiAliasingSettings ?? {}),
@@ -1509,6 +1841,22 @@ export function MaterialAntiAliasingSection({ draft, onChange, lockActivationTog
                     )}
                 </div>
             </AaCard>
+            {isMultiTankPrinter && (
+                <AaCard
+                    className="md:col-span-2"
+                    title="Multi-Material Boundaries"
+                    description="Controls how anti-aliasing behaves where different materials touch."
+                >
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 items-end">
+                        <LabeledToggleInput
+                            label="Preserve Material Boundaries"
+                            helpText="Enabled applies anti-aliasing only on outside edges while keeping boundaries between touching materials crisp. Disabled anti-aliases each material independently."
+                            checked={settings.aaPreserveMaterialBoundaries}
+                            onChange={(value) => updateAaSettings({ aaPreserveMaterialBoundaries: value })}
+                        />
+                    </div>
+                </AaCard>
+            )}
         </div>
     );
 }
@@ -2144,7 +2492,15 @@ type PluginLocalMaterialSettingsSectionsProps = {
     showTabBar?: boolean;
 };
 
-export function PluginLocalMaterialSettingsSections({
+export function PluginLocalMaterialSettingsSections(props: PluginLocalMaterialSettingsSectionsProps) {
+    const { adapter } = props;
+    // The early return lives here so the body's hooks run in the same order on every render:
+    // the adapter follows the selected printer and settings mode, and can appear while mounted.
+    if (!adapter || adapter.fields.length === 0) return null;
+    return <PluginLocalMaterialSettingsSectionsBody {...props} adapter={adapter} />;
+}
+
+function PluginLocalMaterialSettingsSectionsBody({
     outputFormat,
     settingsMode,
     adapter,
@@ -2154,9 +2510,9 @@ export function PluginLocalMaterialSettingsSections({
     activeTabId: controlledActiveTabId,
     onActiveTabChange,
     showTabBar = true,
-}: PluginLocalMaterialSettingsSectionsProps) {
-    if (!adapter || adapter.fields.length === 0) return null;
-
+}: PluginLocalMaterialSettingsSectionsProps & {
+    adapter: NonNullable<PluginLocalMaterialSettingsSectionsProps['adapter']>;
+}) {
     const normalizedOutput = outputFormat.trim().toLowerCase();
     const tabs = React.useMemo(() => {
         const declared = [...(adapter.tabs ?? [])]
@@ -2237,7 +2593,7 @@ export function PluginLocalMaterialSettingsSections({
 
     return (
         <div
-            className={replacementMode ? 'space-y-2' : 'rounded-xl border p-3 space-y-2'}
+            className={replacementMode ? 'flex min-h-0 flex-1 flex-col gap-2' : 'rounded-xl border p-3 space-y-2'}
             style={replacementMode
                 ? undefined
                 : { borderColor: 'var(--border-subtle)', background: 'var(--surface-2)' }}
@@ -2304,7 +2660,10 @@ export function PluginLocalMaterialSettingsSections({
                             .sort((a, b) => a.cardOrder - b.cardOrder || a.cardTitle.localeCompare(b.cardTitle));
 
                         return (
-                            <div key={section.sectionId} className="space-y-2.5">
+                            <div
+                                key={section.sectionId}
+                                className={replacementMode ? 'flex min-h-0 flex-1 flex-col gap-2.5' : 'space-y-2.5'}
+                            >
                                 {!replacementMode && (
                                     <div className="ui-meta font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
                                         {section.sectionTitle}
@@ -2381,6 +2740,31 @@ export function PluginLocalMaterialSettingsSections({
                                             );
                                         }
 
+                                        if (field.kind === 'textfield') {
+                                            const previewLines = (field.previewKeys ?? [])
+                                                .map((key) => {
+                                                    const source = adapter.fields.find((candidate) => candidate.key === key);
+                                                    if (!source) return null;
+                                                    const raw = Object.prototype.hasOwnProperty.call(valuesForOutput, key)
+                                                        ? valuesForOutput[key]
+                                                        : source.defaultValue;
+                                                    return `${key} = ${String(raw)}`;
+                                                })
+                                                .filter((line): line is string => line !== null);
+                                            return (
+                                                <LabeledTextField
+                                                    key={field.key}
+                                                    label={field.label}
+                                                    helpText={field.description}
+                                                    disabled={field.disabled}
+                                                    value={String(fieldValue)}
+                                                    previewLines={previewLines}
+                                                    previewLabel={field.previewLabel}
+                                                    onChange={(next) => setFieldValue(field.key, next)}
+                                                />
+                                            );
+                                        }
+
                                         if (field.kind === 'select' && Array.isArray(field.options) && field.options.length > 0) {
                                             return (
                                                 <SelectDropdown
@@ -2430,14 +2814,16 @@ export function PluginLocalMaterialSettingsSections({
                                         );
                                     };
 
+                                    const hasTextField = card.fields.some((entry) => entry.kind === 'textfield');
+                                    const growsForTextField = replacementMode && hasTextField;
                                     return (
                                         <div
                                             key={`${section.sectionId}-${card.cardId}`}
-                                            className="rounded-xl border p-3"
+                                            className={`rounded-xl border p-3${growsForTextField ? ' flex min-h-0 flex-1 flex-col' : ''}`}
                                             style={{ borderColor: 'var(--border-subtle)', background: 'var(--surface-2)' }}
                                         >
                                             <div className="ui-meta font-semibold uppercase tracking-wide mb-2" style={{ color: 'var(--text-muted)' }}>{card.cardTitle}</div>
-                                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                            <div className={`grid grid-cols-1 md:grid-cols-2 gap-2${growsForTextField ? ' min-h-0 flex-1 auto-rows-[minmax(0,1fr)]' : ''}`}>
                                                 {card.fields.map((field) => {
                                                     if (renderedKeys.has(field.key)) return null;
 
@@ -2538,12 +2924,16 @@ type ReplacementMaterialEditorShellProps = {
     onDraftChange: React.Dispatch<React.SetStateAction<MaterialDraft>>;
     printerDitherBitDepth?: number | null;
     printerPanelBitDepth?: number | null;
+    isMultiTankPrinter?: boolean;
     activeTabStyle?: React.CSSProperties;
     outputFormat: string;
     settingsMode?: string;
     adapter: ReturnType<typeof getProfileLocalMaterialSettingsAdapter> | null;
     localSettingsByOutput: LocalSettingsByOutputDraft;
     onLocalSettingsByOutputChange: React.Dispatch<React.SetStateAction<LocalSettingsByOutputDraft>>;
+    printerProfiles?: Array<{ id: string; name: string }>;
+    shareablePrinterIds?: string[];
+    ownerPrinterId?: string;
 };
 
 export function ReplacementMaterialEditorShell({
@@ -2554,12 +2944,16 @@ export function ReplacementMaterialEditorShell({
     onDraftChange,
     printerDitherBitDepth = null,
     printerPanelBitDepth = null,
+    isMultiTankPrinter = false,
     outputFormat,
     activeTabStyle,
     settingsMode,
     adapter,
     localSettingsByOutput,
     onLocalSettingsByOutputChange,
+    printerProfiles,
+    shareablePrinterIds,
+    ownerPrinterId,
 }: ReplacementMaterialEditorShellProps) {
     const measureRootRef = React.useRef<HTMLDivElement | null>(null);
     const [minBodyHeight, setMinBodyHeight] = React.useState<number | null>(null);
@@ -2568,7 +2962,13 @@ export function ReplacementMaterialEditorShell({
         if (tabId === 'meta') {
             return (
                 <>
-                    <MaterialProfileIdentitySection draft={draft} onChange={onDraftChange} />
+                    <MaterialProfileIdentitySection
+                        draft={draft}
+                        onChange={onDraftChange}
+                        printerProfiles={printerProfiles}
+                        shareablePrinterIds={shareablePrinterIds}
+                        ownerPrinterId={ownerPrinterId}
+                    />
                     <PluginLocalMaterialSettingsMetaTab
                         outputFormat={outputFormat}
                         settingsMode={settingsMode}
@@ -2587,6 +2987,7 @@ export function ReplacementMaterialEditorShell({
                     onChange={onDraftChange}
                     printerDitherBitDepth={printerDitherBitDepth}
                     printerPanelBitDepth={printerPanelBitDepth}
+                    isMultiTankPrinter={isMultiTankPrinter}
                 />
             );
         }
@@ -2603,7 +3004,7 @@ export function ReplacementMaterialEditorShell({
                 showTabBar={false}
             />
         );
-    }, [adapter, draft, localSettingsByOutput, onDraftChange, onLocalSettingsByOutputChange, outputFormat, printerDitherBitDepth, printerPanelBitDepth, settingsMode]);
+    }, [adapter, draft, isMultiTankPrinter, localSettingsByOutput, onDraftChange, onLocalSettingsByOutputChange, outputFormat, ownerPrinterId, printerDitherBitDepth, printerPanelBitDepth, printerProfiles, settingsMode, shareablePrinterIds]);
 
     React.useLayoutEffect(() => {
         const root = measureRootRef.current;
@@ -2618,7 +3019,7 @@ export function ReplacementMaterialEditorShell({
     });
 
     return (
-        <div className="space-y-3">
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
             <div className="flex items-center gap-1.5 border-b pb-2" style={{ borderColor: 'var(--border-subtle)' }}>
                 {tabs.map((tab) => {
                     const active = activeTabId === tab.id;
@@ -2640,8 +3041,8 @@ export function ReplacementMaterialEditorShell({
                 })}
             </div>
 
-            <div className="relative" style={minBodyHeight ? { minHeight: `${minBodyHeight}px` } : undefined}>
-                <div className="space-y-2.5" data-measure-tab-body>
+            <div className="relative flex min-h-0 flex-1 flex-col" style={minBodyHeight ? { minHeight: `${minBodyHeight}px` } : undefined}>
+                <div className="flex min-h-0 flex-1 flex-col gap-2.5" data-measure-tab-body>
                     {renderTabBody(activeTabId)}
                 </div>
 

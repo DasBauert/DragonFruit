@@ -14,6 +14,17 @@ export type HistoryDirection = 'undo' | 'redo';
 export interface HistoryOrigin {
   appMode: string;
   transformMode: string;
+  /**
+   * The models the edit was made on. Undo puts the tool back, and with two models
+   * on the plate it also has to put the model back: undoing a brush stroke on one
+   * while the other is selected reshaped a model nobody was looking at.
+   */
+  selection?: HistorySelection;
+}
+
+export interface HistorySelection {
+  activeModelId: string | null;
+  modelIds: string[];
 }
 
 export interface HistoryAction<Type extends string = string, Payload = unknown> {
@@ -28,6 +39,13 @@ export interface HistoryAction<Type extends string = string, Payload = unknown> 
   description: MessageDescriptor;
   /** Serialized payload required to undo/redo the action. */
   payload: Payload;
+  /**
+   * The payload is a fresh copy owned by the store, so pushing and moving it
+   * between the undo and redo stacks need not clone it again. Set by a domain
+   * that has just built a private snapshot (support-edit history does); never set
+   * it on a payload that is still referenced by live state.
+   */
+  payloadOwned?: boolean;
   /**
    * Tool the entry was made in. Stamped by `pushHistory` from the app-installed
    * provider, so every domain gets it without opting in — the same reason the
@@ -69,6 +87,4 @@ export interface HistoryDebugEvent {
   redoCount: number;
   /** Payload bytes of the entry this event is about (absent for stack-wide events). */
   payloadBytes?: number;
-  /** Payload bytes held by both stacks together, right after this event. */
-  stackBytes?: number;
 }

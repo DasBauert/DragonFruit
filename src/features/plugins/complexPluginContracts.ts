@@ -87,6 +87,12 @@ export type PluginNetworkUiAdapterContract = {
          * has no variant-detection probe.
          */
         printerData?: string;
+        /**
+         * Optional chunked-upload operation, called with `phase: begin | chunk |
+         * end`. Compiled plugins answer uploads from their own handler registry
+         * instead; a declared mode has no such handler, so it names this operation.
+         */
+        upload?: string;
     };
     defaultLocalHostnames: string[];
 } & RemoteMaterialSettingsAdapter;
@@ -108,6 +114,15 @@ export type PluginMonitoringSnapshotContract = {
     thumbnailPath?: string | null;
     taskId?: string | null;
     taskStatus?: number | null;
+    /**
+     * Material the printer reports for the loaded tank. Links that cannot
+     * enumerate plates (so there is no job metadata to read a profile name
+     * from) can still name the material this way.
+     */
+    materialCode?: string | null;
+    materialName?: string | null;
+    /** Raw vendor state code behind `stateText`, for exact comparisons. */
+    stateCode?: string | null;
 };
 
 export type PluginMonitoringWebcamInfoContract = {
@@ -115,6 +130,11 @@ export type PluginMonitoringWebcamInfoContract = {
     streamUrl: string | null;
     snapshotUrl: string | null;
     message: string;
+    /**
+     * Why no feed is available when the cause is known: a camera the printer
+     * reports as switched off is a different state from a request failure.
+     */
+    unavailableReason?: 'camera-disabled' | 'unsupported' | 'timeout' | 'error' | null;
 };
 
 export type PluginMonitoringUiPolicy = {
@@ -130,6 +150,12 @@ export type PluginMonitoringUiPolicy = {
     webcamTimeoutCooldownMs?: number;
     /** Cooldown after an immediate webcam request failure. */
     webcamFailureCooldownMs?: number;
+    /**
+     * How often the monitor asks for a new webcam frame while the pane is
+     * open. Links that serve one snapshot per request set this to their own
+     * cadence; streaming links can leave it unset.
+     */
+    webcamPollIntervalMs?: number;
 };
 
 export type PluginMonitoringUiAdapterContract = {
@@ -193,11 +219,19 @@ export type PluginSlicingFormatDefinitionContract = {
         isDefault?: boolean;
     }>;
     rustModulePath: string;
+    /**
+     * Whether the sliced artifact is a file the user can keep.
+     *
+     * A network-only format (one whose device can only be fed over the wire)
+     * still produces an artifact internally, but offering it as a download is
+     * a dead end for the user. Defaults to true.
+     */
+    fileExportable?: boolean;
     wasmExportName: string;
     notes?: string;
 };
 
-export type LocalMaterialFieldKind = 'number' | 'integer' | 'text' | 'boolean' | 'select' | 'spacer';
+export type LocalMaterialFieldKind = 'number' | 'integer' | 'text' | 'textfield' | 'boolean' | 'select' | 'spacer';
 
 export type LocalMaterialFieldOption = {
     value: string;
@@ -248,6 +282,11 @@ export type LocalMaterialFieldPlacement = {
 export type LocalMaterialFieldSchema = {
     key: string;
     label: string;
+    /**
+     * What the form renders. `textfield` is the multi-line sibling of `text`:
+     * its value is one string, kept verbatim (newlines included), for a format's
+     * free-form vendor block. See `docs/dev/plugins-sdk/ui.md`.
+     */
     kind: LocalMaterialFieldKind;
     defaultValue: number | string | boolean;
     /** Optional short tag rendered by the UI as an inline chip (e.g. Fast/Slow). */
@@ -262,6 +301,17 @@ export type LocalMaterialFieldSchema = {
      * preset that carries one is honoured while the input itself cannot change it.
      */
     disabled?: boolean;
+    /**
+     * For `textfield`: sibling field keys whose current values are shown above the
+     * textarea as greyed `key = value` lines. The text is a preview only; it is not
+     * part of this field's value and is never submitted. Use it when the free-form
+     * block extends fields the pane already exposes, so the author can see what is
+     * already written before adding a line.
+     */
+    previewKeys?: string[];
+    /** Caption above the greyed preview, e.g. "Standard INI Fields". Plain string,
+     *  like every plugin-supplied label. */
+    previewLabel?: string;
     /**
      * Optional key that lays this field on one full-width row together with every
      * other field of the same card carrying it: three fields sharing a key read as a
@@ -505,8 +555,11 @@ export type PluginJobMetadataPayloadDefinition = {
     settingPath: string;
     /** Metadata path the base64 payload is written to. */
     payloadPath: string;
-    /** What to bake. The host implements `voxl-scene` today. */
-    payload: 'voxl-scene';
+    /**
+     * What to bake. The host implements `voxl-scene` today; a kind it does not know
+     * is skipped, which is how a package can name something newer than the build.
+     */
+    payload: string;
 };
 
 /**

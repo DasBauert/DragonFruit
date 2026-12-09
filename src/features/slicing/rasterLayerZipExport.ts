@@ -2,6 +2,7 @@ import JSZip from 'jszip';
 import { asciiFileBaseName } from '@/features/slicing/plateSliceNaming';
 import * as THREE from 'three';
 import type { LoadedModel } from '@/features/scene/useSceneCollectionManager';
+import type { GeometryWithBounds } from '@/hooks/useStlGeometry';
 import { type MaterialProfile, type PrinterProfile, getActiveMaterialProfile, getActivePrinterProfile } from '@/features/profiles/profileStore';
 import { calculateTipOffset } from '@/supports/rendering/calculateTipOffset';
 import {
@@ -11,13 +12,10 @@ import {
 import { getSnapshot as getSupportSnapshot } from '@/supports/state';
 import { SUPPORT_TYPES } from '@/supports/supportTypeRegistry';
 import { getRaftSettings } from '@/supports/Rafts/Crenelated/RaftState';
-import { buildRaftFootprintMeshes } from '@/supports/Rafts/Crenelated/geometry/generateRaftFromFootprint';
 import { collectModelPlateFootprint, type PlateFootprintSource } from '@/supports/Rafts/Crenelated/geometry/modelPlateFootprint';
-import { inflateModelPlateClearance, raftBandTopMm } from '@/supports/Rafts/Crenelated/geometry/computeRaftFootprint';
-import { filterLineRaftEdges, generateUnionedLineRaftMesh } from '@/supports/Rafts/Crenelated/geometry/generateUnionedLineRaftMesh';
-import { generateChamferedBeam } from '@/supports/Rafts/Crenelated/geometry/generateChamferedBeam';
-import { buildLineRaftEdgePairs } from '@/supports/Rafts/Crenelated/geometry/buildLineRaftEdgePairs';
-import type { ContactDisk, Segment, SupportState, Vec3 } from '@/supports/types';
+import { raftBandTopMm } from '@/supports/Rafts/Crenelated/geometry/computeRaftFootprint';
+import { buildRaftMeshesForCircles } from '@/supports/Rafts/Crenelated/geometry/buildRaftMeshesForCircles';
+import type { ContactDisk, Segment, Vec3 } from '@/supports/types';
 import { getFinalSocketPosition } from '@/supports/SupportPrimitives/ContactCone/contactConeUtils';
 import { calculateDiskThickness, getDiskCenter, getDiskRotation } from '@/supports/SupportPrimitives/ContactDisk/contactDiskUtils';
 import { getBezierPointAtT } from '@/supports/Curves/BezierUtils';
@@ -141,6 +139,10 @@ export type SolidSliceMeshForWasm = {
   mirrorX: boolean;
   mirrorY: boolean;
   modelTriangleCount: number;
+  /** Resin tanks this job prints; `1` unless the printer splits its resin. */
+  tankCount: number;
+  /** Tank per triangle, aligned with `trianglesXYZ`. Absent on single-tank jobs. */
+  triangleTankIndex?: Uint32Array;
   buildWidthMm: number;
   buildDepthMm: number;
   layerHeightMm: number;
@@ -284,6 +286,9 @@ class TriangleFloatCollector {
 
   private triangleCountValue = 0;
 
+  /** Tank per triangle, aligned with the published triangle order. */
+  private tankValues: number[] = [];
+
   private maxZValue = -Infinity;
 
   private minXValue = Infinity;
@@ -363,6 +368,7 @@ class TriangleFloatCollector {
     cx: number,
     cy: number,
     cz: number,
+    tank = 0,
   ): void {
     this.ensureCapacity(9);
     ax += this.offsetX;
@@ -383,6 +389,7 @@ class TriangleFloatCollector {
     this.data[base + 8] = cz;
     this.cursor = base + 9;
     this.triangleCountValue += 1;
+    this.tankValues.push(tank);
 
     const triMaxZ = Math.max(az, bz, cz);
     if (triMaxZ > this.maxZValue) {
@@ -402,7 +409,7 @@ class TriangleFloatCollector {
     if (triMaxY > this.maxYValue) this.maxYValue = triMaxY;
   }
 
-  appendWorldTriangles(triangles: WorldTriangle[]): void {
+  appendWorldTriangles(triangles: WorldTriangle[], tank = 0): void {
     for (let i = 0; i < triangles.length; i += 1) {
       const tri = triangles[i];
       this.pushTriangle(
@@ -415,8 +422,14 @@ class TriangleFloatCollector {
         tri.cx,
         tri.cy,
         tri.cz,
+        tank,
       );
     }
+  }
+
+  /** The tank each triangle prints from, in publish order. */
+  get tankIndices(): Uint32Array {
+    return Uint32Array.from(this.tankValues);
   }
 
   async finalize(): Promise<Float32Array> {
@@ -613,27 +626,27 @@ type SupportSliceTessellation = {
 /** Exported for `local-only/slice-goldens/`; not part of the public surface. */
 export function resolveSupportSliceTessellation(
   supportState: ReturnType<typeof getSupportSnapshot>,
-  kickstandState: SupportState,
+  visibleModelIds: ReadonlySet<string>,
+  visibleRootIds: ReadonlySet<string>,
 ): SupportSliceTessellation {
-  // How much geometry the scene will emit, which decides the detail level.
+  // Only geometry in this export may influence its detail level.
   let segmentCount = 0;
   let shaftlessCount = 0;
 
   for (const descriptor of SUPPORT_TYPES) {
-    const collection = supportState[descriptor.location.key] as unknown as Record<string, { segments?: unknown[] }>;
-    const entities = Object.values(collection ?? {});
-
-    if (!descriptor.hasSegments) {
-      // A leaf or brace is one primitive rather than a chain of them.
-      shaftlessCount += entities.length;
-      continue;
+    const collection = supportState[descriptor.location.key] as unknown as Record<string, { modelId?: string; segments?: unknown[] }>;
+    for (const entity of Object.values(collection ?? {})) {
+      if (!entity.modelId || !visibleModelIds.has(entity.modelId)) continue;
+      if (descriptor.hasSegments) segmentCount += entity.segments?.length ?? 0;
+      else shaftlessCount += 1;
     }
-    for (const entity of entities) segmentCount += entity.segments?.length ?? 0;
   }
 
-  const primitiveCount = segmentCount
-    + Object.keys(supportState.roots).length
-    + shaftlessCount;
+  let rootCount = 0;
+  for (const root of Object.values(supportState.roots)) {
+    if (visibleModelIds.has(root.modelId) || visibleRootIds.has(root.id)) rootCount += 1;
+  }
+  const primitiveCount = segmentCount + rootCount + shaftlessCount;
 
   if (segmentCount >= 20_000 || primitiveCount >= 24_000) {
     return {
@@ -803,14 +816,6 @@ export function buildSupportAndRaftWorldTriangles(
   const sink: TriangleSink = collector ?? out;
   const tipScale = 1 - supportTipShrinkPercent / 100;
   const raftSettings = getRaftSettings();
-  const hasSolidBottom = raftSettings.bottomMode === 'solid';
-  const raftThickness = raftSettings.thickness;
-  const tessellation = resolveSupportSliceTessellation(supportState, supportState);
-  const segmentTessellation = {
-    shaftRadialSegments: tessellation.shaftRadialSegments,
-    bezierRadialSegments: tessellation.bezierRadialSegments,
-    bezierSteps: tessellation.bezierSteps,
-  };
   const seenJointIds = new Set<string>();
   const JOINT_BLEND_MM = JOINT_DIAMETER_OFFSET_MM * 0.75;
   const visibleRootIds = new Set<string>();
@@ -841,6 +846,13 @@ export function buildSupportAndRaftWorldTriangles(
       rootModelKeyById.set(kickstand.rootId, kickstand.modelId);
     }
   }
+
+  const tessellation = resolveSupportSliceTessellation(supportState, visibleModelIds, visibleRootIds);
+  const segmentTessellation = {
+    shaftRadialSegments: tessellation.shaftRadialSegments,
+    bezierRadialSegments: tessellation.bezierRadialSegments,
+    bezierSteps: tessellation.bezierSteps,
+  };
 
   const rootTopRadiusByRootId = new Map<string, number>();
   for (const trunk of Object.values(supportState.trunks)) {
@@ -1028,62 +1040,14 @@ export function buildSupportAndRaftWorldTriangles(
       plateClearanceModels,
       raftBandTopMm(raft),
     );
-    const clearanceCut = inflateModelPlateClearance(clearance);
 
     for (const circles of rootsByModel.values()) {
       if (circles.length === 0) continue;
 
-      const parts = buildRaftFootprintMeshes({ circles, raft, clearance });
-      if (!parts.baseMesh && parts.footprint.length === 0) continue;
-
-      if (parts.baseMesh) {
-        appendGeometryTriangles(sink, parts.baseMesh.geometry);
-      } else if (raft.bottomMode === 'line') {
-        const nodes2d = circles.map((c) => new THREE.Vector2(c.x, c.y));
-        const hasBorderRing = parts.footprint.length > 0;
-        const edgePairs = buildLineRaftEdgePairs(nodes2d, {
-          hasBorderRing,
-          keepFactor: 8,
-          absMaxLen: 220,
-          enforceConnected: true,
-        });
-
-        const beamHeight = Math.max(0.01, raft.lineHeightMm);
-
-        // Beams a model on the plate is in the way of are never drawn: cutting them
-    // would leave severed ends to close up again, and two clusters either side of
-    // a model should stay two clusters.
-    const unionEdges: Array<[THREE.Vector2, THREE.Vector2]> = filterLineRaftEdges(
-      edgePairs.map(([a, b]) => [nodes2d[a], nodes2d[b]]),
-      clearanceCut,
-      raft.lineWidthMm,
-    );
-        const unionMesh = generateUnionedLineRaftMesh(unionEdges, {
-          widthMm: raft.lineWidthMm,
-          heightMm: beamHeight,
-          borderProfile: null,
-        });
-
-        const unionPositionAttribute = unionMesh.geometry.getAttribute('position');
-        const unionHasGeometry = !!unionPositionAttribute && unionPositionAttribute.count > 0;
-        if (unionHasGeometry) {
-          appendGeometryTriangles(sink, unionMesh.geometry);
-        } else {
-          for (const [a, b] of unionEdges) {
-            const start = new THREE.Vector3(a.x, a.y, 0);
-            const end = new THREE.Vector3(b.x, b.y, 0);
-            const beam = generateChamferedBeam(start, end, {
-              widthMm: raft.lineWidthMm,
-              heightMm: beamHeight,
-              chamferAngleDeg: 90,
-            });
-            appendGeometryTriangles(sink, beam.geometry);
-          }
-        }
-      }
-
-      if (parts.wallMesh) {
-        appendGeometryTriangles(sink, parts.wallMesh.geometry);
+      // The one raft builder: base (or line beams) then wall, as the estimate
+      // measures them. A model in the way drops whole beams, never cuts them.
+      for (const mesh of buildRaftMeshesForCircles({ circles, raft, clearance })) {
+        appendGeometryTriangles(sink, mesh.geometry);
       }
     }
   }
@@ -1418,11 +1382,67 @@ function buildWorldTriangles(models: LoadedModel[]): WorldTriangle[] {
   return triangles;
 }
 
+/**
+ * Appends one 3MF body as model geometry, in the merged model's own space: the
+ * bodies were processed in that space, so the same centre subtraction and model
+ * matrix place them exactly where the merged mesh would.
+ */
+function appendBodyTrianglesInModelSpace(
+  model: LoadedModel,
+  body: GeometryWithBounds,
+  collector: TriangleFloatCollector,
+  tank: number,
+): void {
+  const matrix = composeModelMatrix(model.transform);
+  const flipWinding = matrix.determinant() < 0;
+  const center = model.geometry.center;
+  const geometry = body.geometry;
+  const position = geometry.getAttribute('position');
+  const index = geometry.getIndex();
+  if (!position) return;
+
+  const v0 = new THREE.Vector3();
+  const v1 = new THREE.Vector3();
+  const v2 = new THREE.Vector3();
+  const readVertex = (vertexIndex: number, target: THREE.Vector3) => {
+    target.set(
+      position.getX(vertexIndex) - center.x,
+      position.getY(vertexIndex) - center.y,
+      position.getZ(vertexIndex) - center.z,
+    );
+    target.applyMatrix4(matrix);
+    return target;
+  };
+  const push = () => (
+    flipWinding
+      ? collector.pushTriangle(v0.x, v0.y, v0.z, v2.x, v2.y, v2.z, v1.x, v1.y, v1.z, tank)
+      : collector.pushTriangle(v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z, tank)
+  );
+
+  if (index) {
+    const idx = index.array;
+    for (let i = 0; i + 2 < idx.length; i += 3) {
+      readVertex(Number(idx[i]), v0);
+      readVertex(Number(idx[i + 1]), v1);
+      readVertex(Number(idx[i + 2]), v2);
+      push();
+    }
+  } else {
+    for (let i = 0; i + 2 < position.count; i += 3) {
+      readVertex(i, v0);
+      readVertex(i + 1, v1);
+      readVertex(i + 2, v2);
+      push();
+    }
+  }
+}
+
 function appendModelTrianglesInRange(
   model: LoadedModel,
   collector: TriangleFloatCollector,
   startTri: number,
   endTri: number,
+  tank = 0,
 ): void {
   const matrix = composeModelMatrix(model.transform);
   // A negative-determinant model transform (a mirror / negative scale, e.g.
@@ -1455,8 +1475,8 @@ function appendModelTrianglesInRange(
 
   const push = () =>
     flipWinding
-      ? collector.pushTriangle(v0.x, v0.y, v0.z, v2.x, v2.y, v2.z, v1.x, v1.y, v1.z)
-      : collector.pushTriangle(v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z);
+      ? collector.pushTriangle(v0.x, v0.y, v0.z, v2.x, v2.y, v2.z, v1.x, v1.y, v1.z, tank)
+      : collector.pushTriangle(v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z, tank);
 
   if (index) {
     const idx = index.array;
@@ -2112,12 +2132,35 @@ export async function buildSolidSliceMeshForWasm(options: RasterLayerZipExportOp
     options.plateOffsetMm,
   );
 
+  // A multi-tank printer prints a body from the tank its material sits in. The
+  // mapping is the material's position in the printer's tank list; anything
+  // unassigned (or a single-tank printer) falls back to Tank 1.
+  const tankMaterials = options.printerProfile.tankMaterials ?? [];
+  const multiTank = options.printerProfile.materialMode === 'multiTank' && tankMaterials.length > 1;
+  const tankForMaterial = (materialId: string | undefined): number => {
+    if (!multiTank || !materialId) return 0;
+    const index = tankMaterials.indexOf(materialId);
+    return index >= 0 ? index : 0;
+  };
+  const usesBodyTanks = (model: LoadedModel): boolean => (
+    multiTank
+    && (model.splitBodies?.length ?? 0) > 1
+    && (model.bodyMaterialProfileIds?.some((id) => !!id) ?? false)
+  );
+
   // Push model-only triangles first (across all models), then support-only.
   // This produces the same collector layout as manually splitting before slicing.
   for (const model of visibleModels) {
+    if (usesBodyTanks(model)) {
+      model.splitBodies?.forEach((body, index) => {
+        const materialId = model.bodyMaterialProfileIds?.[index] ?? model.materialProfileId;
+        appendBodyTrianglesInModelSpace(model, body, collector, tankForMaterial(materialId));
+      });
+      continue;
+    }
     const modelTriCount = effectiveModelTriangleCount(model);
     if (modelTriCount > 0) {
-      appendModelTrianglesInRange(model, collector, 0, modelTriCount);
+      appendModelTrianglesInRange(model, collector, 0, modelTriCount, tankForMaterial(model.materialProfileId));
     }
   }
   // The native side splits the buffer here, before support-classified meshes
@@ -2202,6 +2245,8 @@ export async function buildSolidSliceMeshForWasm(options: RasterLayerZipExportOp
     mirrorX: settings.mirrorX,
     mirrorY: settings.mirrorY,
     modelTriangleCount,
+    tankCount: multiTank ? tankMaterials.length : 1,
+    ...(multiTank ? { triangleTankIndex: collector.tankIndices } : {}),
     buildWidthMm: Math.max(1, options.printerProfile.buildVolumeMm.width),
     buildDepthMm: Math.max(1, options.printerProfile.buildVolumeMm.depth),
     layerHeightMm: settings.layerHeightMm,

@@ -7,17 +7,86 @@ import { AxisLabels } from '@/components/scene/AxisLabels';
 import { fitFontToWidth } from '@/utils/canvasTextFit';
 import { PlateNameLabel } from './PlateNameLabel';
 import { PlateSideButtons } from './PlateSideButtons';
+import { assignFields } from '@/utils/compilerControlFlow';
 
 /**
- * Front-marker texture is 256px wide; leave 4px either side of the label. Wide
- * enough that the English "FRONT" still renders at its original 70px.
+ * Front-marker texture is 256px wide. The word is fitted to 200 of those pixels, not
+ * all 256: the tab is what the eye measures, so the label needs margin inside it or
+ * a small plate reads as one giant word. At 70px base the English "FRONT" still fits.
  */
-const FRONT_MARKER_MAX_TEXT_WIDTH = 248;
+const FRONT_MARKER_MAX_TEXT_WIDTH = 200;
+
+type FrontMarker = {
+  position: [number, number, number];
+  /** The plate's centre in Y: the side boundary the word turns at. */
+  centerY: number;
+  widthMm: number;
+  depthMm: number;
+  texture: THREE.Texture | null;
+};
+
+/**
+ * The FRONT wordmark lying on the plate's front tab. Readable from both sides: a
+ * decal seen from behind the plate reads on its head, so the marker turns half a
+ * revolution about the plate's normal once the camera crosses the front edge. The
+ * turn is eased so orbiting around the plate does not pop.
+ */
+function FrontMarkerDecal({ marker, dimFactor }: { marker: FrontMarker; dimFactor: number }) {
+  const groupRef = React.useRef<THREE.Group | null>(null);
+  const { camera } = useThree();
+  const sideRef = React.useRef<boolean | null>(null);
+
+  useFrame(() => {
+    const group = groupRef.current;
+    if (!group) return;
+    // The plate's centre, not the tab's edge: the tab sits at the front, so measuring
+    // from it turned the word while the camera was still in front of the plate. A
+    // depth-sized band around the centre keeps it from flickering at the crossing.
+    const band = Math.max(1, marker.depthMm);
+    const current = sideRef.current;
+    const fromBack = current === null
+      ? camera.position.y > marker.centerY
+      : current
+        ? camera.position.y > marker.centerY - band
+        : camera.position.y > marker.centerY + band;
+    if (fromBack === current) return;
+    sideRef.current = fromBack;
+    // A decal seen from behind the plate reads on its head; the half turn fixes that.
+    // Applied at the crossing, with no transition between the two states.
+    group.rotation.z = fromBack ? Math.PI : 0;
+  });
+
+  return (
+    <group
+      ref={groupRef}
+      position={marker.position}
+      frustumCulled={false}
+      userData={{ thumbnailHelperType: 'buildPlate' }}
+    >
+      {marker.texture && (
+        <mesh renderOrder={21} raycast={nullRaycast}>
+          <planeGeometry args={[marker.widthMm, marker.depthMm]} />
+          <meshBasicMaterial
+            map={marker.texture}
+            transparent
+            opacity={dimFactor}
+            depthWrite={false}
+            polygonOffset
+            polygonOffsetFactor={-1}
+            polygonOffsetUnits={-1}
+            side={THREE.FrontSide}
+            toneMapped={false}
+          />
+        </mesh>
+      )}
+    </group>
+  );
+}
 
 export function EnableLocalClipping({ enabled = true }: { enabled?: boolean }) {
   const { gl } = useThree();
   useEffect(() => {
-    gl.localClippingEnabled = enabled;
+    assignFields(gl, { localClippingEnabled: enabled });
   }, [enabled, gl]);
   return null;
 }
@@ -51,8 +120,7 @@ export function CameraClipPlaneStabilizer() {
     const desiredFar = Math.min(5000, Math.max(200, dist * 50));
 
     if (Math.abs(perspective.near - desiredNear) > 1e-6 || Math.abs(perspective.far - desiredFar) > 1e-3) {
-      perspective.near = desiredNear;
-      perspective.far = desiredFar;
+      assignFields(perspective, { near: desiredNear, far: desiredFar });
       perspective.updateProjectionMatrix();
     }
   });
@@ -63,14 +131,13 @@ export function CameraClipPlaneStabilizer() {
 function ViewHeadlight({ intensity }: { intensity: number }) {
   const { camera } = useThree();
   const lightRef = React.useRef<THREE.DirectionalLight | null>(null);
-  const targetRef = React.useRef<THREE.Object3D>(new THREE.Object3D());
+  const [target] = React.useState(() => new THREE.Object3D());
   const viewDirectionRef = React.useRef(new THREE.Vector3());
 
   useFrame(() => {
     if (!lightRef.current) return;
 
     const light = lightRef.current;
-    const target = targetRef.current;
     camera.getWorldDirection(viewDirectionRef.current);
 
     light.position.copy(camera.position);
@@ -91,7 +158,7 @@ function ViewHeadlight({ intensity }: { intensity: number }) {
         color="#ffffff"
         userData={{ followCaptureCamera: true, followCaptureCameraDirection: true }}
       />
-      <primitive object={targetRef.current} />
+      <primitive object={target} />
     </>
   );
 }
@@ -275,6 +342,7 @@ type PlateLayerShared = {
   showGrid: boolean;
   showBuildPlate: boolean;
   buildPlateOpacity: number;
+  plateShape: 'rectangle' | 'circle';
   plate: {
     geometry: THREE.ExtrudeGeometry;
     color: string;
@@ -303,6 +371,7 @@ type PlateLayerShared = {
   axes: {
     position: [number, number, number];
     length: number;
+    labelScale: number;
     shaftRadius: number;
     headRadius: number;
     headLength: number;
@@ -313,6 +382,8 @@ type PlateLayerShared = {
   };
   frontMarker: {
     position: [number, number, number];
+    /** The plate's centre in Y: the side boundary the word turns at. */
+    centerY: number;
     widthMm: number;
     depthMm: number;
     texture: THREE.Texture | null;
@@ -452,7 +523,8 @@ function PlateLayer({
         />
       </mesh>
 
-      {/* Grid on XY plane (horizontal) - rotate 90° around X */}
+      {/* Grid on XY plane (horizontal) - rotate 90° around X. The grid follows the
+          rectangular build volume even when the mock bed under it is circular. */}
       {shared.showGrid && shared.buildPlateOpacity > 0.001 && (
         <gridHelper
           args={[
@@ -534,7 +606,7 @@ function PlateLayer({
         </mesh>
 
         <group position={[0, 0, shared.axes.labelLift]}>
-          <AxisLabels size={shared.axes.length + 6} />
+          <AxisLabels size={shared.axes.length + 6 * shared.axes.labelScale} scale={shared.axes.labelScale} />
         </group>
       </group>
       )}
@@ -571,24 +643,7 @@ function PlateLayer({
       {/* FRONT orientation marker locked to grid front edge and constrained within build plate bounds.
           A decal, so only the plate being worked on wears it. */}
       {shared.showBuildPlate && isActive && (
-      <group position={shared.frontMarker.position} frustumCulled={false} userData={{ thumbnailHelperType: 'buildPlate' }}>
-        {shared.frontMarker.texture && (
-          <mesh renderOrder={21} raycast={nullRaycast}>
-            <planeGeometry args={[shared.frontMarker.widthMm, shared.frontMarker.depthMm]} />
-            <meshBasicMaterial
-              map={shared.frontMarker.texture}
-              transparent
-              opacity={dimFactor}
-              depthWrite={false}
-              polygonOffset
-              polygonOffsetFactor={-1}
-              polygonOffsetUnits={-1}
-              side={THREE.FrontSide}
-              toneMapped={false}
-            />
-          </mesh>
-        )}
-      </group>
+        <FrontMarkerDecal marker={shared.frontMarker} dimFactor={dimFactor} />
       )}
 
       {/* Safety margin hazard stripes - semi-transparent red-white diagonal stripes.
@@ -631,6 +686,8 @@ export function Helpers({
   plateName,
   showPlateName = false,
   showPlateWidgets = true,
+  allowMultiPlate = true,
+  plateShape = 'rectangle',
   plateNamePlaceholder,
   plateNameEditTitle,
   plateNameEmptyTitle,
@@ -674,6 +731,10 @@ export function Helpers({
   showPlateName?: boolean;
   /** The add/lock/arrange/bin column beside the plate. Off in a scene with nothing in it. */
   showPlateWidgets?: boolean;
+  /** False for a printer that works with one bed: no plate name or side controls. */
+  allowMultiPlate?: boolean;
+  /** The build plate's silhouette. */
+  plateShape?: 'rectangle' | 'circle';
   plateNamePlaceholder?: string;
   plateNameEditTitle?: string;
   plateNameEmptyTitle?: string;
@@ -756,7 +817,10 @@ export function Helpers({
   const scaleX = width / baseSize;
   const scaleZ = depth / baseSize;
   const buildPlateOversizeEachSideMm = 3;
-  const buildPlateThicknessMm = 3;
+  // A 3mm slab is right for a 100mm machine but reads as a puck on a 10mm one, so
+  // the thickness follows the bed. The floor is where the tiny plate still reads as
+  // a plate rather than a decal.
+  const buildPlateThicknessMm = Math.min(3, Math.max(1.5, width * 0.05));
   const buildPlateCornerRadiusMm = 3;
   const clampedBuildPlateOpacity = THREE.MathUtils.clamp(buildPlateOpacity ?? 1, 0, 1);
   const buildPlateColor = isLightTheme ? '#8a8e9e' : '#323841';
@@ -776,12 +840,30 @@ export function Helpers({
   }), [buildPlateColor, gridMajorColor, gridMinorColor]);
   const buildPlateWidth = width + buildPlateOversizeEachSideMm * 2;
   const buildPlateDepth = depth + buildPlateOversizeEachSideMm * 2;
+  const buildPlateRadiusMm = Math.min(buildPlateWidth, buildPlateDepth) * 0.5;
   const buildPlateCenterZ = -buildPlateThicknessMm * 0.5 - 0.08;
+  // Axes, their letters and the printed plate decorations follow the build volume.
+  // The reference is the plate's width, so the arrows keep the same share of the front
+  // edge at any size — `min(width, depth)` under-scaled normal wide-and-shallow beds.
+  // The upper clamp keeps a very large machine from growing walls of arrow.
+  // The floor is what a tiny machine reads: at 0.4 a 10mm printer drew an 8.8mm
+  // arrow whose head was larger than the part. 0.16 gives that plate a 3.5mm arrow,
+  // while a 50mm one and up stays on the proportional size.
+  const plateScale = Math.min(1.5, Math.max(0.16, width / 200));
   // The tab the FRONT marker is printed on. Its depth is what sizes that marker: the
   // label's texture is fitted to the plane, and the plane is aspect-locked to the tab
   // (256/72), so a deeper tab is a larger label: the tab's 3.2mm -> 4.2mm takes the
   // marker from 11.4 x 3.2mm to 13.5 x 3.8mm, the "a little larger" range.
-  const frontTabDepth = buildPlateOversizeEachSideMm + 1.2;
+  // The FRONT wordmark is printed on a tab on the front edge, and *every* length here
+  // is a constant fraction of the plate's width — the 200mm sizing divided down, no
+  // minimums. A clamp or an absolute inset made small plates carry a proportionally
+  // bigger tab, which is what read as "the font is huge" on a tiny machine. With pure
+  // fractions the tab, the marker and the word look identical at any printer size.
+  // 1.2 turns the old 200mm tab up a notch: uniform at every size, just a little
+  // larger than the sizes it was first drawn at. The floor is the case the fractions
+  // alone got wrong: below ~110mm the tab became a speck, so it stops shrinking there.
+  const plateFrontScale = Math.min(1.5, Math.max(0.55, width / 200)) * 1.2;
+  const frontTabDepth = 4.2 * plateFrontScale;
   // A hair more than the overhang the mock plate draws past the build volume, so the
   // buttons sit just outside the plate you can see. Their spacing is CSS inside the
   // component; only this clearance is a plate measurement.
@@ -790,33 +872,57 @@ export function Helpers({
   // physical size as a 300mm one's. 5 is what a 200mm plate has always used; the
   // clamp keeps a very small plate legible and a very large one from dominating.
   const plateWidgetScale = Math.min(14, Math.max(3, width / 40));
-  const frontTabBackWidth = Math.min(buildPlateWidth - 12, 24);
-  const frontTabFrontWidth = Math.min(frontTabBackWidth - 3, 16);
-  const frontMarkerInsetMm = 0.2;
+  const frontTabBackWidth = Math.min(buildPlateWidth - width * 0.072, 24 * plateFrontScale);
+  const frontTabFrontWidth = Math.min(frontTabBackWidth - width * 0.018, 16 * plateFrontScale);
+  const frontMarkerInsetMm = width * 0.0012;
   const frontMarkerAspect = 256 / 72;
-  const markerAvailableDepth = Math.max(2.8, frontTabDepth - frontMarkerInsetMm * 2);
-  const markerAvailableWidth = Math.max(12, frontTabBackWidth - frontMarkerInsetMm * 2);
-  const frontMarkerDepth = Math.min(markerAvailableDepth, markerAvailableWidth / frontMarkerAspect);
+  // The rectangle prints FRONT on a tab that grows with the bed. A circle has no
+  // tab: the free space is the cap between the rectangular build volume's front
+  // edge and the disc's edge, so the word is sized to that band and to the chord
+  // available inside the disc at the height it sits on.
+  const circleFrontFreeDepth = Math.max(0, buildPlateRadiusMm - depth * 0.5);
+  const circleFrontMarkerCenterY = depth * 0.5 + circleFrontFreeDepth * 0.5;
+  const circleFrontChord = 2 * Math.sqrt(Math.max(
+    0,
+    buildPlateRadiusMm * buildPlateRadiusMm - circleFrontMarkerCenterY * circleFrontMarkerCenterY,
+  )) * 0.8;
+  const rectangleMarkerDepth = Math.min(
+    frontTabDepth - frontMarkerInsetMm * 2,
+    (frontTabBackWidth - frontMarkerInsetMm * 2) / frontMarkerAspect,
+  );
+  const circleMarkerDepth = Math.min(
+    frontTabDepth,
+    circleFrontFreeDepth * 0.55,
+    circleFrontChord / frontMarkerAspect,
+  );
+  const frontMarkerDepth = plateShape === 'circle' ? circleMarkerDepth : rectangleMarkerDepth;
   const frontMarkerWidth = frontMarkerDepth * frontMarkerAspect;
   const axisBaseZ = 0.5;
-  const axisLength = 22;
-  const axisShaftRadius = 0.42;
-  const axisHeadRadius = 1.3;
-  const axisHeadLength = 1.9;
-  const axisLabelLift = 1.0;
+  const axisLength = 22 * plateScale;
+  const axisShaftRadius = Math.max(0.05, 0.42 * plateScale);
+  const axisHeadRadius = Math.max(0.18, 1.3 * plateScale);
+  const axisHeadLength = Math.max(0.28, 1.9 * plateScale);
+  const axisLabelLift = Math.max(0.12, 1.0 * plateScale);
   // Keep decal geometry in lockstep with the logo SVG's intrinsic viewBox ratio
   // to avoid non-uniform stretching on the build plate.
   const plateLogoAspect = 1772 / 304;
-  const plateLogoBaseWidth = Math.max(16, Math.min(42, width * 0.2));
+  // The 16mm floor was a 100mm-machine value; on a 10mm bed it made the wordmark
+  // wider than the part. Keep the width proportional, with only enough of a floor
+  // that a tiny plate still has a legible mark.
+  const plateLogoBaseWidth = Math.max(3, Math.min(42, width * 0.2));
   const plateLogoScale = 1.0;
   const plateLogoWidth = plateLogoBaseWidth * plateLogoScale;
   const plateLogoHeight = (plateLogoBaseWidth / plateLogoAspect) * plateLogoScale;
-  const plateLogoInset = 1.6;
+  const plateLogoInset = Math.min(1.6, width * 0.08);
   const plateLogoX = resolvedOriginMinX + width - plateLogoInset - plateLogoWidth * 0.5;
   const plateLogoY = resolvedOriginMinY + plateLogoInset + plateLogoHeight * 0.5;
   const plateLogoZ = 0.12;
-  // Seat marker over the front tab so it reads as part of the build plate geometry.
-  const frontMarkerY = -buildPlateDepth * 0.5 - frontTabDepth * 0.1;
+  // Seat the marker a little above the tab's geometric centre: the tab tapers toward
+  // its front edge, so dead centre plus the texture's optical nudge reads low. 0.35 is
+  // the middle of the range that looked right between "too high" and "too low".
+  const frontMarkerY = plateShape === 'circle'
+    ? -circleFrontMarkerCenterY
+    : -buildPlateDepth * 0.5 - frontTabDepth * 0.35;
 
   const frontTexture = React.useMemo(() => {
     const canvas = document.createElement('canvas');
@@ -975,6 +1081,21 @@ export function Helpers({
   }, [plateLogoTexture]);
 
   const buildPlateGeometry = React.useMemo(() => {
+    if (plateShape === 'circle') {
+      const radius = buildPlateRadiusMm;
+      const shape = new THREE.Shape();
+      shape.absarc(0, 0, radius, 0, Math.PI * 2, false);
+      const geom = new THREE.ExtrudeGeometry(shape, {
+        depth: buildPlateThicknessMm,
+        bevelEnabled: false,
+        curveSegments: 96,
+        steps: 1,
+      });
+      geom.translate(0, 0, -buildPlateThicknessMm * 0.5);
+      geom.computeVertexNormals();
+      return geom;
+    }
+
     const halfW = buildPlateWidth * 0.5;
     const halfD = buildPlateDepth * 0.5;
     const r = Math.max(0.2, Math.min(buildPlateCornerRadiusMm, halfW - 0.2, halfD - 0.2));
@@ -1016,6 +1137,8 @@ export function Helpers({
     frontTabBackWidth,
     frontTabDepth,
     frontTabFrontWidth,
+    buildPlateRadiusMm,
+    plateShape,
   ]);
 
   React.useEffect(() => {
@@ -1168,6 +1291,7 @@ export function Helpers({
     showGrid: shouldShowGrid,
     showBuildPlate: shouldShowBuildPlate,
     buildPlateOpacity: clampedBuildPlateOpacity,
+    plateShape,
     plate: {
       geometry: buildPlateGeometry,
       color: buildPlateColor,
@@ -1194,6 +1318,7 @@ export function Helpers({
     axes: {
       position: [resolvedOriginMinX, resolvedOriginMinY, axisBaseZ],
       length: axisLength,
+      labelScale: plateScale,
       shaftRadius: axisShaftRadius,
       headRadius: axisHeadRadius,
       headLength: axisHeadLength,
@@ -1204,6 +1329,7 @@ export function Helpers({
     },
     frontMarker: {
       position: [buildVolumeCenterX, buildVolumeCenterY + frontMarkerY, 0.001],
+      centerY: buildVolumeCenterY,
       widthMm: frontMarkerWidth,
       depthMm: frontMarkerDepth,
       texture: frontTexture,
@@ -1262,6 +1388,7 @@ export function Helpers({
    * hiding the name while the plate is empty.
    */
   const nameLabelFor = (plate: PlateLayerSpec | null): PlateLayerNameLabel | undefined => {
+    if (!allowMultiPlate) return undefined;
     if (!shouldShowBuildPlate || !plateNameEditTitle || !plateNameEmptyTitle) return undefined;
     if (plate) {
       if (!onRenamePlate) return undefined;
@@ -1290,6 +1417,7 @@ export function Helpers({
    * there is somewhere to add a plate to.
    */
   const sideButtonsFor = (plate: PlateLayerSpec | null, isActive: boolean): PlateSideButtonsProps | undefined => {
+    if (!allowMultiPlate) return undefined;
     if (!shouldShowBuildPlate) return undefined;
     if (!showPlateWidgets) return undefined;
     if (plate ? !isActive : (!showPlateName || !addPlateComingSoonTitle)) return undefined;

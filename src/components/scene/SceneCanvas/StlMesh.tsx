@@ -1,10 +1,13 @@
 "use client";
 
-import React, { useEffect } from 'react';
+import React from 'react';
 import * as THREE from 'three';
+import { assignFields } from '@/utils/compilerControlFlow';
+import { getSceneClipPlanes } from '@/features/slicing/sceneClipStore';
+import { MODEL_EDGE_OVERLAY_ENABLED } from '@/hooks/useStlGeometry';
 import { useFrame, useThree } from '@react-three/fiber';
 import { usePicking } from '@/components/picking';
-import { MeshShaderMaterial, type MeshShaderType } from '@/features/shaders/mesh';
+import { MeshShaderMaterial, type MatcapVariant, type MeshShaderType } from '@/features/shaders/mesh';
 import { isKeyPressedSync } from '@/hotkeys/hotkeyStore';
 import { OpaqueWireOverlayMaterial } from '@/features/shaders/mesh/opaqueWireMesh';
 import {
@@ -17,8 +20,8 @@ import {
   recordMeshSmoothingEngineStrokeSample,
   ensureMeshSmoothingEngineReady,
 } from '@/features/mesh-smoothing/meshSmoothingEngine';
-import { clampMeshSmoothingBrushSizeMm, getMeshSmoothingSettings } from '@/features/mesh-smoothing/settings';
 import {
+  getSupportBlockerBrushSizeMm,
   paintSupportBlockers,
   beginSupportBlockerStroke,
   setSupportBlockerHover,
@@ -29,11 +32,28 @@ import { quaternionFromGlobalEuler } from '@/utils/rotation';
 import { emitImmediateModelHover } from '@/supports/interaction/pointerOcclusion';
 import { MARQUEE_CANDIDATE_TINT_FACTOR } from '@/utils/marqueeCandidateTint';
 import { getSupportPlacementGuideZ } from './supportPlacementGuideStore';
-import { BAKED_OCCLUSION_ATTRIBUTE, bakedOcclusionStrength, bakedOcclusionVersion, getBakedOcclusionServerVersion, subscribeToBakedOcclusionVersions } from '@/features/scene/bakedOcclusion';
+import { useOptimisticSelectedModelId } from './optimisticModelSelection';
+import { BAKED_OCCLUSION_ATTRIBUTE, bakedOcclusionStrength, subscribeToBakedOcclusionVersions } from '@/features/scene/bakedOcclusion';
+import { prewarmSupportPlacementAsync } from '@/supports/PlacementLogicV3/supportPlacementPrewarm';
+import { modelGeometryOf, setModelNodeGeometries } from '@/supports/autoSupport/meshStore';
 
 // Scratch raycaster reused for clip-zone fallback raycasts.
-const _clipFallbackRaycaster = new THREE.Raycaster();
-const _interiorCavityRaycaster = new THREE.Raycaster();
+/** three-mesh-bvh reads `firstHitOnly` off the raycaster; three's own type lacks it. */
+type BvhRaycaster = THREE.Raycaster & { firstHitOnly?: boolean };
+const _clipFallbackRaycaster: BvhRaycaster = new THREE.Raycaster();
+const _plateScale = new THREE.Vector3();
+
+/**
+ * Printed millimetres per unit of `object`'s mesh. The brushes are sized in millimetres
+ * and paint the mesh in its own units, so a model scaled on the plate needs its radius
+ * divided by this. A non-uniform scale gets the mean.
+ */
+function mmPerMeshUnit(object: THREE.Object3D): number {
+  _plateScale.setFromMatrixScale(object.matrixWorld);
+  const scale = Math.cbrt(Math.abs(_plateScale.x * _plateScale.y * _plateScale.z));
+  return Number.isFinite(scale) && scale > 0 ? scale : 1;
+}
+const _interiorCavityRaycaster: BvhRaycaster = new THREE.Raycaster();
 const _interiorCavityRaycastMesh = new THREE.Mesh();
 
 // Mini-cache for clip-aware fallback raycasts.  Near the clip boundary the
@@ -42,6 +62,391 @@ const _interiorCavityRaycastMesh = new THREE.Mesh();
 // result by quantised ray origin + direction eliminates redundant raycasts
 // when the pointer hasn't moved meaningfully.
 const _clipCacheQuant = 0.15; // mm position quantisation
+const EMPTY_BODY_INDICES: number[] = [];
+
+/** Stencil passes for the selection silhouette: the mask, then the rim above the scene. */
+const MATERIAL_OUTLINE_MASK_ORDER = 100000;
+const MATERIAL_OUTLINE_ORDER = 100001;
+const MATERIAL_HOVER_OUTLINE_MASK_ORDER = 99998;
+const MATERIAL_HOVER_OUTLINE_ORDER = 99999;
+
+/**
+ * One body of a multi-body 3MF. When a body is selected it has to sit above its
+ * X-rayed neighbours even where a neighbour's surface is nearer the camera (a box
+ * around a sphere), so the selected body is drawn last, in the transparent pass,
+ * without depth testing. Everything else behaves like any opaque surface.
+ */
+/**
+ * The support placement guide's material. Width, colour and opacity are written
+ * by `stylePlacementGuide`, so changing one does not rebuild the material and
+ * recompile its shader.
+ */
+function createPlacementGuideMaterial(planes: THREE.Plane[]): THREE.ShaderMaterial {
+  const material = new THREE.ShaderMaterial({
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    clippingPlanes: planes,
+    side: THREE.FrontSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+    toneMapped: false,
+    uniforms: {
+      uPlaneZ: { value: 0 },
+      uLineWidthMm: { value: 0 },
+      uLineColor: { value: new THREE.Color() },
+      uOpacity: { value: 0 },
+    },
+    vertexShader: `
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      uniform float uPlaneZ;
+      uniform float uLineWidthMm;
+      uniform vec3 uLineColor;
+      uniform float uOpacity;
+
+      void main() {
+        // How steeply the surface crosses the guide plane: 1 on a vertical
+        // wall, 0 on a face lying in the plane.
+        vec3 worldNormal = normalize(vWorldNormal);
+        float slope = sqrt(max(0.0, 1.0 - worldNormal.z * worldNormal.z));
+
+        // Distance from the plane's contour measured *along the surface*, so
+        // uLineWidthMm paints the same stripe width at any tilt. Measured in
+        // world Z alone the stripe smears to width / sin(tilt) -- a wide band
+        // on shallow faces, the whole face on one parallel to the plane.
+        float surfaceDist = abs(vWorldPos.z - uPlaneZ) / max(slope, 0.02);
+
+        float baseHalfWidth = max(0.0005, uLineWidthMm * 0.5);
+        float aa = max(fwidth(surfaceDist) * 1.15, 0.0012);
+        float feather = min(
+          max(aa * 1.15, baseHalfWidth * 0.16),
+          max(aa * 1.1, baseHalfWidth * 0.55)
+        );
+
+        float lineMask = 1.0 - smoothstep(baseHalfWidth - feather, baseHalfWidth + feather, surfaceDist);
+        if (lineMask <= 0.001) discard;
+
+        // A face lying in the plane has no contour to trace, only a coincident
+        // region: keep it a faint wash rather than a stripe as wide as the face.
+        // Above ~3 degrees of tilt the stripe is real and gets full strength.
+        float slopeFade = mix(0.18, 1.0, smoothstep(0.01, 0.06, slope));
+
+        float alpha = uOpacity * lineMask * slopeFade;
+        gl_FragColor = vec4(uLineColor, alpha);
+      }
+    `,
+  });
+  return material;
+}
+
+function stylePlacementGuide(
+  material: THREE.ShaderMaterial,
+  lineWidthMm: number | undefined,
+  opacity: number | undefined,
+  color: string | undefined,
+): void {
+  material.uniforms.uLineWidthMm.value = Math.max(0.02, lineWidthMm ?? 0.24);
+  material.uniforms.uOpacity.value = THREE.MathUtils.clamp(opacity ?? 0.62, 0, 1);
+  (material.uniforms.uLineColor.value as THREE.Color).set(color ?? '#baf72e');
+}
+
+/** No bake has landed in a render that has no window. */
+function noBakedAo(): number {
+  return 0;
+}
+
+/** The AO strength `geometry` draws with: 0 until a bake covering every vertex lands in it. */
+function bakedAoStrengthOf(geometry: THREE.BufferGeometry, intensity: number): number {
+  const occlusion = geometry.getAttribute(BAKED_OCCLUSION_ATTRIBUTE);
+  return occlusion && occlusion.count === geometry.getAttribute('position').count
+    ? bakedOcclusionStrength(intensity)
+    : 0;
+}
+
+/**
+ * A raycast that delegates to THREE.Mesh.prototype.raycast unless the ghost is
+ * dissolved close to the camera. Both flags are read at call time.
+ */
+function createSupportDimRaycast(
+  dimmed: { readonly current: boolean },
+  blocked: { readonly current: boolean },
+): THREE.Mesh['raycast'] {
+  return function supportDimRaycast(
+    this: THREE.Mesh,
+    raycaster: THREE.Raycaster,
+    intersects: THREE.Intersection[],
+  ) {
+    if (dimmed.current && blocked.current) return;
+    // Hit the model's own mesh, not the display mesh it draws, so every
+    // `faceIndex` a consumer reads addresses `geometry` — the mesh the scans,
+    // the blockers and the BVH are built on.
+    const own = modelGeometryOf(this);
+    const drawn = this.geometry;
+    if (own === drawn) {
+      THREE.Mesh.prototype.raycast.call(this, raycaster, intersects);
+      return;
+    }
+    this.geometry = own;
+    try {
+      THREE.Mesh.prototype.raycast.call(this, raycaster, intersects);
+    } finally {
+      this.geometry = drawn;
+    }
+  } as THREE.Mesh['raycast'];
+}
+
+/** Hands a mounted node to a ref a parent passed in, callback or object. */
+function forwardNode<T>(ref: React.Ref<T> | undefined, node: T | null): void {
+  if (typeof ref === 'function') ref(node);
+  else if (ref) (ref as React.RefObject<T | null>).current = node;
+}
+
+/**
+ * The ghost material for a dimmed model while supports are edited, with a Bayer
+ * dither dissolve driven by `userData.ditherAmount` (0 = solid, 1 = gone).
+ */
+function createSupportDimMaterial(color: THREE.ColorRepresentation, opacity: number): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
+    color,
+    transparent: true,
+    opacity,
+    roughness: 0.55,
+    metalness: 0.02,
+    side: THREE.FrontSide,
+    depthWrite: true,
+  });
+  // Custom cache key ensures this program is never shared with other MeshStandardMaterials.
+  mat.customProgramCacheKey = () => 'df-support-dim-dither';
+  // The frame loop ramps this one uniform; the compiled program shares it.
+  const ditherAmount: THREE.IUniform<number> = { value: 0.0 };
+  mat.userData.ditherAmount = ditherAmount;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms['uDitherAmount'] = ditherAmount;
+    shader.fragmentShader = 'uniform float uDitherAmount;\n' + shader.fragmentShader;
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <dithering_fragment>',
+      `#include <dithering_fragment>
+if (uDitherAmount > 0.0) {
+int _bx = int(mod(gl_FragCoord.x, 4.0));
+int _by = int(mod(gl_FragCoord.y, 4.0));
+vec4 _brow;
+if      (_by == 0) _brow = vec4( 0.0,  8.0,  2.0, 10.0);
+else if (_by == 1) _brow = vec4(12.0,  4.0, 14.0,  6.0);
+else if (_by == 2) _brow = vec4( 3.0, 11.0,  1.0,  9.0);
+else               _brow = vec4(15.0,  7.0, 13.0,  5.0);
+float _bv;
+if      (_bx == 0) _bv = _brow.x;
+else if (_bx == 1) _bv = _brow.y;
+else if (_bx == 2) _bv = _brow.z;
+else               _bv = _brow.w;
+if (uDitherAmount > _bv / 16.0) discard;
+}`,
+    );
+  };
+  return mat;
+}
+
+function BodySurface({
+  geometry,
+  position,
+  color,
+  shaderType,
+  selected,
+  hiddenBySelectedBody,
+  hovered,
+  useVertexColors,
+  hoverTintColor,
+  selectedTintColor,
+  hoverTintStrength,
+  selectedTintStrength,
+  matcapVariant,
+  flatUseVertexColors,
+  materialRoughness,
+  clippingPlanes,
+  xrayOpacity,
+  heatmapMinAngle,
+  heatmapMaxAngle,
+  heatmapColors,
+  bakedAoStrength,
+}: {
+  geometry: THREE.BufferGeometry;
+  position: THREE.Vector3;
+  color?: string;
+  shaderType: MeshShaderType;
+  selected: boolean;
+  /** X-rayed while another body of the same model is selected: masked against it. */
+  hiddenBySelectedBody: boolean;
+  hovered: boolean;
+  useVertexColors: boolean;
+  hoverTintColor?: string;
+  selectedTintColor?: string;
+  hoverTintStrength?: number;
+  selectedTintStrength?: number;
+  matcapVariant?: MatcapVariant;
+  flatUseVertexColors?: boolean;
+  materialRoughness?: number;
+  clippingPlanes: THREE.Plane[];
+  xrayOpacity?: number;
+  heatmapMinAngle?: number;
+  heatmapMaxAngle?: number;
+  heatmapColors?: string[];
+  bakedAoStrength?: number;
+}) {
+  const meshRef = React.useRef<THREE.Mesh>(null);
+  // An X-rayed neighbour is stencil-masked against the selected body's silhouette,
+  // which is drawn by its rim pass. That keeps the selected body's own surface an
+  // ordinary opaque draw — lifting it through the transparent pass made a hollow
+  // box self-overdraw and look like glass.
+  const savedByMaterial = React.useRef(new Map<string, {
+    stencilWrite: boolean;
+    stencilRef: number;
+    stencilFunc: THREE.StencilFunc;
+    stencilFail: THREE.StencilOp;
+    stencilZFail: THREE.StencilOp;
+    stencilZPass: THREE.StencilOp;
+  }>());
+
+  React.useEffect(() => {
+    const material = meshRef.current?.material as THREE.Material | undefined;
+    if (!material) return;
+    const saved = savedByMaterial.current;
+    const key = material.uuid;
+
+    if (hiddenBySelectedBody) {
+      if (!saved.has(key)) {
+        saved.set(key, {
+          stencilWrite: material.stencilWrite,
+          stencilRef: material.stencilRef,
+          stencilFunc: material.stencilFunc,
+          stencilFail: material.stencilFail,
+          stencilZFail: material.stencilZFail,
+          stencilZPass: material.stencilZPass,
+        });
+      }
+      material.stencilWrite = true;
+      material.stencilRef = 1;
+      material.stencilFunc = THREE.NotEqualStencilFunc;
+      material.stencilFail = THREE.KeepStencilOp;
+      material.stencilZFail = THREE.KeepStencilOp;
+      material.stencilZPass = THREE.KeepStencilOp;
+    } else {
+      const prior = saved.get(key);
+      if (!prior) return;
+      Object.assign(material, prior);
+      saved.delete(key);
+    }
+    material.needsUpdate = true;
+  }, [hiddenBySelectedBody, shaderType]);
+
+  return (
+    <mesh
+      ref={meshRef}
+      geometry={geometry}
+      position={position}
+      renderOrder={selected ? 0 : 10010}
+      raycast={() => {}}
+    >
+      <MeshShaderMaterial
+        shaderType={shaderType}
+        isSelected={selected}
+        isHovered={hovered}
+        useVertexColors={useVertexColors}
+        hoverTintColor={hoverTintColor}
+        selectedTintColor={selectedTintColor}
+        hoverTintStrength={hoverTintStrength}
+        selectedTintStrength={selectedTintStrength}
+        meshColor={color}
+        matcapVariant={matcapVariant}
+        flatUseVertexColors={flatUseVertexColors}
+        materialRoughness={materialRoughness}
+        clippingPlanes={clippingPlanes}
+        xrayOpacity={xrayOpacity}
+        heatmapMinAngle={heatmapMinAngle}
+        heatmapMaxAngle={heatmapMaxAngle}
+        heatmapColors={heatmapColors}
+        bakedAoStrength={bakedAoStrength}
+      />
+    </mesh>
+  );
+}
+
+type MaterialOutlineRimProps = {
+  geometry: THREE.BufferGeometry;
+  position: THREE.Vector3;
+  scale: number;
+  color: string;
+  opacity: number;
+  maskOrder: number;
+  rimOrder: number;
+  planes?: THREE.Plane[];
+};
+
+/**
+ * A stencil-masked silhouette: backfaces of the model, expanded, drawn only where
+ * the model's own stencil is clear, with no depth test.
+ *
+ * Without the mask a depth-test-free rim paints the whole model; without clearing
+ * the depth test it is hidden under the plate and grid, which draw after it.
+ */
+function MaterialOutlineRim({
+  geometry,
+  position,
+  scale,
+  color,
+  opacity,
+  maskOrder,
+  rimOrder,
+  planes,
+}: MaterialOutlineRimProps) {
+  return (
+    <>
+      <mesh geometry={geometry} position={position} renderOrder={maskOrder} raycast={() => {}}>
+        <meshBasicMaterial
+          colorWrite={false}
+          depthWrite={false}
+          depthTest={false}
+          stencilWrite
+          stencilRef={1}
+          stencilFunc={THREE.AlwaysStencilFunc}
+          stencilZPass={THREE.ReplaceStencilOp}
+          clippingPlanes={planes}
+        />
+      </mesh>
+      <mesh geometry={geometry} position={position} scale={scale} renderOrder={rimOrder} raycast={() => {}}>
+        <meshBasicMaterial
+          color={color}
+          side={THREE.BackSide}
+          transparent
+          opacity={opacity}
+          depthWrite={false}
+          depthTest={false}
+          // Mask wrote 1 across the model; draw the rim only where it is not 1.
+          stencilWrite
+          stencilRef={1}
+          stencilFunc={THREE.NotEqualStencilFunc}
+          stencilFail={THREE.KeepStencilOp}
+          stencilZFail={THREE.KeepStencilOp}
+          stencilZPass={THREE.KeepStencilOp}
+          toneMapped={false}
+          clippingPlanes={planes}
+        />
+      </mesh>
+    </>
+  );
+}
 let _clipCacheKey = '';
 let _clipCacheResult: THREE.Intersection | null = null;
 
@@ -82,13 +487,13 @@ function findClipAwareHit(
   rc.near = primaryDistance + 0.05;
   // Bound the search — models fit within the build volume.
   rc.far = primaryDistance + 500;
-  (rc as any).firstHitOnly = true;
+  rc.firstHitOnly = true;
   const hits: THREE.Intersection[] = [];
   (mesh as THREE.Mesh).raycast(rc, hits);
   // Reset to safe defaults.
   rc.near = 0;
   rc.far = Infinity;
-  (rc as any).firstHitOnly = false;
+  rc.firstHitOnly = false;
   if (hits.length === 0) {
     _clipCacheKey = cacheKey;
     _clipCacheResult = null;
@@ -124,7 +529,7 @@ function findInteriorCavityHit(
   // like. `firstHitOnly` already makes this cheap, so there is no bound to keep.
   rc.near = 0;
   rc.far = Infinity;
-  (rc as any).firstHitOnly = true;
+  rc.firstHitOnly = true;
 
   const mesh = _interiorCavityRaycastMesh;
   mesh.geometry = cavityGeometry;
@@ -140,7 +545,7 @@ function findInteriorCavityHit(
 
   rc.near = 0;
   rc.far = Infinity;
-  (rc as any).firstHitOnly = false;
+  rc.firstHitOnly = false;
 
   if (hits.length === 0) return null;
   const hit = hits[0];
@@ -190,6 +595,7 @@ function hasVisibleHolePunchIntersection(
 
 function StlMeshComponent({
   geometry,
+  displayGeometry,
   clipLower,
   clipUpper,
   meshColor,
@@ -218,9 +624,12 @@ function StlMeshComponent({
   onSelectModeDragStart,
   disableRaycast,
   blockSupportPlacement,
-  suppressNextClickRef,
   modelId,
   isSelected,
+  materialOutlineEnabled = false,
+  bodyGeometries,
+  bodyColors,
+  selectedBodyIndices = EMPTY_BODY_INDICES,
   isMarqueeCandidate,
   onModelHoverPointChange,
   onModelHoverModelChange,
@@ -251,7 +660,10 @@ function StlMeshComponent({
   cavityGeometry,
   children,
 }: {
+  /** The model's own mesh: picking, painting, smoothing and the triangle-id overlays use it. */
   geometry: THREE.BufferGeometry;
+  /** What to draw instead, when the model has a display mesh (see `GeometryWithBounds`). */
+  displayGeometry?: THREE.BufferGeometry;
   clipLower?: number | null;
   clipUpper?: number | null;
   meshColor?: string;
@@ -297,6 +709,22 @@ function StlMeshComponent({
   suppressNextClickRef?: React.RefObject<boolean>;
   /** Model ID for picking registration */
   modelId: string;
+  /**
+   * A multi-body 3MF's bodies, in this model's local space. When their resolved
+   * colours differ (or one is selected) each body is drawn on its own so it can
+   * carry its own material colour without splitting the model.
+   */
+  bodyGeometries?: THREE.BufferGeometry[];
+  /** Resolved colour per body, aligned with `bodyGeometries`. */
+  bodyColors?: Array<string | undefined>;
+  /** Indices of this model's bodies that are selected. */
+  selectedBodyIndices?: number[];
+  /**
+   * Draw a silhouette around the selected model. Multi-material printing colours
+   * each mesh by its resin, so the selection tint alone can disappear into a
+   * similar hue; the outline is the second, colour-independent cue.
+   */
+  materialOutlineEnabled?: boolean;
   /** Whether model is selected (tints material) */
   isSelected?: boolean;
   /** Whether model is currently inside marquee drag window */
@@ -336,6 +764,59 @@ function StlMeshComponent({
   children?: React.ReactNode;
 }) {
   // Access GPU picking state to detect gizmo hover
+  // A viewport click announces its model before the page selection render
+  // lands; only the clicked mesh changes tint for that frame.
+  const optimisticSelectedModelId = useOptimisticSelectedModelId();
+  // A pending single-selection click is authoritative for the tint, so the
+  // previous model clears in the same frame instead of waiting for the commit.
+  const isEffectivelySelected = optimisticSelectedModelId !== null
+    ? optimisticSelectedModelId === modelId
+    : !!isSelected;
+  // In multi-material mode the mesh colour *is* the assigned resin, so selection is
+  // carried by the rim alone; tinting would hide the colour the user just chose.
+  // Hover keeps its tint, which is transient and not the selection cue.
+  const selectionTintActive = isEffectivelySelected && !materialOutlineEnabled;
+
+  // Inverted-hull silhouette: backfaces of the model, pushed out along a uniform
+  // scale. Sharing the geometry costs no extra vertex memory, and the shell is
+  // mounted only while this model is selected in multi-material mode. Thin and
+  // white on purpose - a rim, not a halo, and independent of the resin colour.
+  const materialHoverOutlineScale = React.useMemo(() => {
+    if (!materialOutlineEnabled) return 1;
+    if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+    const radius = geometry.boundingSphere?.radius ?? 0;
+    if (!(radius > 0)) return 1;
+    return 1 + Math.min(0.008, 0.18 / radius);
+  }, [geometry, materialOutlineEnabled]);
+
+  const materialOutlineScale = React.useMemo(() => {
+    if (!materialOutlineEnabled || !isEffectivelySelected) return 1;
+    if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+    const radius = geometry.boundingSphere?.radius ?? 0;
+    if (!(radius > 0)) return 1;
+    // A hairline: about 0.3 mm on a typical part, capped so small parts do not
+    // get a fat rim.
+    return 1 + Math.min(0.012, 0.3 / radius);
+  }, [geometry, isEffectivelySelected, materialOutlineEnabled]);
+
+  // Per-body drawing: only when the bodies actually differ in colour, or one is
+  // selected. A single-colour model keeps the one-mesh path.
+  // While one body is being worked on, its neighbours turn to X-ray: the selected
+  // body is the only solid one, and what it hides is visible through it.
+  const hasBodySelection = selectedBodyIndices.length > 0;
+  const bodyRenderInfos = React.useMemo(() => {
+    // Interior view draws its own cavity shell, and only the merged surface.
+    if (interiorView || !bodyGeometries || bodyGeometries.length < 2) return null;
+    const resolved = bodyGeometries.map((_, index) => bodyColors?.[index] ?? meshColor);
+    const distinct = new Set(resolved).size;
+    if (distinct < 2 && selectedBodyIndices.length === 0) return null;
+    return bodyGeometries.map((geometry, index) => ({
+      geometry,
+      color: resolved[index],
+      selected: selectedBodyIndices.includes(index),
+    }));
+  }, [bodyColors, bodyGeometries, interiorView, meshColor, selectedBodyIndices]);
+
   // Note: This works because StlMesh is rendered inside PickingProvider
   const { hit } = usePicking(); // Import usePicking at top if not already used inside StlMesh
   const [isPointerHovered, setIsPointerHovered] = React.useState(false);
@@ -351,42 +832,16 @@ function StlMeshComponent({
   const supportDimCameraLocalPointRef = React.useRef(new THREE.Vector3());
   const supportDimWorldScaleRef = React.useRef(new THREE.Vector3());
   const supportDimMaterialRef = React.useRef<THREE.MeshStandardMaterial | null>(null);
-  const supportDimShaderUniformsRef = React.useRef<{ uDitherAmount: THREE.IUniform<number> } | null>(null);
   const supportDimRaycastBlockedRef = React.useRef(false);
-  // Updated each render — readable inside stable callbacks without causing re-renders.
+  // Kept current after each render — readable inside stable callbacks without causing re-renders.
   const isSupportDimmedRef = React.useRef(false);
-  // Stable shim that delegates to THREE.Mesh.prototype.raycast unless the ghost is
-  // currently dissolved close to the camera. Assigned to mesh.raycast on mount so
-  // there is one consistent owner — no two code paths fight over the value.
-  const supportDimRaycastRef = React.useRef<THREE.Mesh['raycast']>(
-    function supportDimRaycast(
-      this: THREE.Mesh,
-      raycaster: THREE.Raycaster,
-      intersects: THREE.Intersection[],
-    ) {
-      if (isSupportDimmedRef.current && supportDimRaycastBlockedRef.current) return;
-      THREE.Mesh.prototype.raycast.call(this, raycaster, intersects);
-    } as THREE.Mesh['raycast'],
-  );
+  // Stable shim assigned to mesh.raycast so there is one consistent owner — no
+  // two code paths fight over the value. Made on first use; see createSupportDimRaycast.
+  const supportDimRaycastRef = React.useRef<THREE.Mesh['raycast'] | null>(null);
 
-  // Build clipping planes directly from current props so clipping never lags
-  // by one frame when layer slider updates.
-  const planes = React.useMemo(() => {
-    const next: THREE.Plane[] = [];
-
-    if (clipLower != null) {
-      // Clip below clipLower in world space
-      // Normal points up (0,0,1), hide points where world Z < clipLower
-      next.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), -clipLower));
-    }
-    if (clipUpper != null) {
-      // Clip above clipUpper in world space
-      // Normal points down (0,0,-1), hide points where world Z > clipUpper
-      next.push(new THREE.Plane(new THREE.Vector3(0, 0, -1), clipUpper));
-    }
-
-    return next;
-  }, [clipLower, clipUpper]);
+  // The scene's two shared planes, updated in place by the clip store. The
+  // identity and length never change, so a scrub never recompiles a material.
+  const planes = getSceneClipPlanes();
 
   React.useEffect(() => {
     if (mode === 'prepare' && transformMode === 'smoothing' && isActiveModel) {
@@ -414,23 +869,26 @@ function StlMeshComponent({
     );
   }, [geometry]);
 
+  // The viewport draws the display mesh: the same surface with its long faces split
+  // for the AO. Picking, painting, smoothing and the overlays keyed by triangle id
+  // stay on `geometry`, the model's own mesh — the raycast swaps it in. Two
+  // views draw `geometry` itself because they are about its triangles: the
+  // wireframe shader, and smoothing, which edits `geometry` in place mid-stroke.
+  const isSmoothingThisModel = mode === 'prepare' && transformMode === 'smoothing' && Boolean(isActiveModel);
+  const renderGeometry = displayGeometry && shaderType !== 'wireframe' && !isSmoothingThisModel
+    ? displayGeometry
+    : geometry;
+
   // Baked per-vertex occlusion (see docs/dev/backlog.md). The bake attaches the
   // attribute in the background, so a model can gain it while mounted, and the
-  // geometry object keeps its identity — the store's per-geometry counter is what
-  // re-runs this memo. It is subscribed to rather than read from the `models`
-  // array, which every landing bake used to replace and invalidate the clearance
-  // map and the raft with.
-  const bakedAoVersion = React.useSyncExternalStore(
+  // geometry object keeps its identity: the strength is read from the store on
+  // every bake that lands, not from the `models` array, which every landing bake
+  // used to replace and invalidate the clearance map and the raft with.
+  const bakedAoStrength = React.useSyncExternalStore(
     subscribeToBakedOcclusionVersions,
-    () => bakedOcclusionVersion(geometry),
-    getBakedOcclusionServerVersion,
+    () => bakedAoStrengthOf(renderGeometry, bakedAoIntensity),
+    noBakedAo,
   );
-  const bakedAoStrength = React.useMemo(() => {
-    const occlusion = geometry.getAttribute(BAKED_OCCLUSION_ATTRIBUTE);
-    return occlusion && occlusion.count === geometry.getAttribute('position').count
-      ? bakedOcclusionStrength(bakedAoIntensity)
-      : 0;
-  }, [geometry, bakedAoVersion, bakedAoIntensity]);
 
   const hasVertexColorAttribute = React.useMemo(() => {
     const colorAttr = geometry.getAttribute('color');
@@ -467,6 +925,17 @@ function StlMeshComponent({
   const internalMeshRef = React.useRef<THREE.Mesh>(null);
   const groupRef = React.useRef<THREE.Group | null>(null);
 
+  // The model's own mesh and its cavity live beside the node, not in its
+  // `userData`: three deep-copies `userData` through JSON on every clone, which
+  // would serialize both geometries (see setModelNodeGeometries). A layout
+  // effect, so they are in place before the first raycast reaches the node.
+  React.useLayoutEffect(() => {
+    const mesh = internalMeshRef.current;
+    if (!mesh) return;
+    setModelNodeGeometries(mesh, { raycast: geometry, cavity: cavityGeometry ?? null });
+    return () => setModelNodeGeometries(mesh, null);
+  }, [geometry, cavityGeometry]);
+
   const { register, unregister } = usePicking();
   const pickIdRef = React.useRef<number | null>(null);
 
@@ -487,6 +956,46 @@ function StlMeshComponent({
     };
   }, [modelId, register, unregister]);
 
+  /**
+   * Warm the distance field and column maps for the model that can receive
+   * placement, so the first Support hover never pays the router's cold-start
+   * build.
+   *
+   * The build runs in the column-map worker, but preparing it copies the
+   * model's position array, which is large enough to matter on a plate. So it
+   * runs in either editing mode, once the model has settled: opening Support
+   * later then finds the map already built, instead of the first hover paying
+   * for it. Prepare warms the active clearance only; Support warms the pinned
+   * presets' maps as well.
+   */
+  React.useEffect(() => {
+    if ((mode !== 'prepare' && mode !== 'support') || !isActiveModel) return;
+    const mesh = internalMeshRef.current;
+    if (!mesh) return;
+
+    let cancelled = false;
+    const warm = () => {
+      if (cancelled) return;
+      void prewarmSupportPlacementAsync(
+        mesh,
+        () => cancelled,
+        { allClearances: mode === 'support' },
+      ).catch(() => {
+        // The warmup is opportunistic; an unaccelerated mesh must not break
+        // the scene. The hover path reports the same problem if it matters.
+      });
+    };
+    // Debounced: a transform drag replaces the timer on every frame, so the
+    // worker is asked once the model settles rather than once per pointer move.
+    // Long enough that a gesture's release is settled, never on its frame.
+    const handle = window.setTimeout(warm, 250);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [mode, isActiveModel, geometry, transform]);
+
   const defaultPosition = React.useMemo(() => new THREE.Vector3(0, 0, 0), []);
   const defaultQuaternion = React.useMemo(() => new THREE.Quaternion(), []);
   const defaultScale = React.useMemo(() => new THREE.Vector3(1, 1, 1), []);
@@ -505,6 +1014,9 @@ function StlMeshComponent({
     if (previousDisableState.current === shouldDisable) return;
 
     previousDisableState.current = shouldDisable;
+    if (supportDimRaycastRef.current === null) {
+      supportDimRaycastRef.current = createSupportDimRaycast(isSupportDimmedRef, supportDimRaycastBlockedRef);
+    }
     mesh.raycast = shouldDisable ? raycastDisabledRef.current : supportDimRaycastRef.current;
   }, []);
 
@@ -618,60 +1130,29 @@ function StlMeshComponent({
     ? isExternallyHoveredModel
     : (isExternallyHoveredModel || isHoveredModelFromPicking);
   const isMarqueeHovered = !shouldSuppressModelInteraction && !!isMarqueeCandidate;
+  // Multi-material meshes show their resin; hover is a faint rim, not a tint.
+  const hoverTintActive = (isHoveredModel || isMarqueeHovered) && !materialOutlineEnabled;
   const isSupportDimmed = typeof supportNonSelectedOpacity === 'number';
-  isSupportDimmedRef.current = isSupportDimmed; // keep ref current every render
+  React.useLayoutEffect(() => {
+    isSupportDimmedRef.current = isSupportDimmed;
+  }, [isSupportDimmed]);
   const dimmedBaseOpacity = isSupportDimmed
     ? Math.min(0.95, Math.max(0.04, supportNonSelectedOpacity))
     : null;
 
   // Imperative material with Bayer 4×4 dither injected via onBeforeCompile.
   // Created once (stable across re-renders) so the shader is compiled exactly once.
-  const supportDimMaterialObj = React.useMemo(() => {
-    if (!isSupportDimmed) return null;
-    const mat = new THREE.MeshStandardMaterial({
-      color: meshColor ?? '#c8c8ce',
-      transparent: true,
-      opacity: dimmedBaseOpacity ?? 0.5,
-      roughness: 0.55,
-      metalness: 0.02,
-      side: THREE.FrontSide,
-      depthWrite: true,
-    });
-    // Custom cache key ensures this program is never shared with other MeshStandardMaterials.
-    mat.customProgramCacheKey = () => 'df-support-dim-dither';
-    mat.onBeforeCompile = (shader) => {
-      shader.uniforms['uDitherAmount'] = { value: 0.0 };
-      supportDimShaderUniformsRef.current = shader.uniforms as unknown as { uDitherAmount: THREE.IUniform<number> };
-      shader.fragmentShader = 'uniform float uDitherAmount;\n' + shader.fragmentShader;
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <dithering_fragment>',
-        `#include <dithering_fragment>
-if (uDitherAmount > 0.0) {
-  int _bx = int(mod(gl_FragCoord.x, 4.0));
-  int _by = int(mod(gl_FragCoord.y, 4.0));
-  vec4 _brow;
-  if      (_by == 0) _brow = vec4( 0.0,  8.0,  2.0, 10.0);
-  else if (_by == 1) _brow = vec4(12.0,  4.0, 14.0,  6.0);
-  else if (_by == 2) _brow = vec4( 3.0, 11.0,  1.0,  9.0);
-  else               _brow = vec4(15.0,  7.0, 13.0,  5.0);
-  float _bv;
-  if      (_bx == 0) _bv = _brow.x;
-  else if (_bx == 1) _bv = _brow.y;
-  else if (_bx == 2) _bv = _brow.z;
-  else               _bv = _brow.w;
-  if (uDitherAmount > _bv / 16.0) discard;
-}`,
-      );
-    };
-    return mat;
-  // dimmedBaseOpacity is always 0.5 at runtime but included for correctness.
-  }, [isSupportDimmed, meshColor, dimmedBaseOpacity]);
+  const supportDimMaterialObj = React.useMemo(
+    () => (isSupportDimmed ? createSupportDimMaterial(meshColor ?? '#c8c8ce', dimmedBaseOpacity ?? 0.5) : null),
+    // dimmedBaseOpacity is always 0.5 at runtime but included for correctness.
+    [isSupportDimmed, meshColor, dimmedBaseOpacity],
+  );
 
   // Keep supportDimMaterialRef in sync (used by useFrame) and update clipping planes.
   React.useLayoutEffect(() => {
     supportDimMaterialRef.current = supportDimMaterialObj;
-    if (!supportDimMaterialObj) { supportDimShaderUniformsRef.current = null; return; }
-    supportDimMaterialObj.clippingPlanes = planes;
+    if (!supportDimMaterialObj) return;
+    assignFields(supportDimMaterialObj, { clippingPlanes: planes });
     return () => { supportDimMaterialRef.current = null; };
   }, [supportDimMaterialObj, planes]);
 
@@ -720,12 +1201,12 @@ if (uDitherAmount > 0.0) {
     }
 
     // Bayer dither dissolve — ramps 0 (far, no dither) → 1 (close, fully discarded).
-    const ditherUniforms = supportDimShaderUniformsRef.current;
-    if (ditherUniforms) {
-      const currentDither = ditherUniforms.uDitherAmount.value;
+    const ditherAmount = material.userData.ditherAmount as THREE.IUniform<number> | undefined;
+    if (ditherAmount) {
+      const currentDither = ditherAmount.value;
       const nextDither = THREE.MathUtils.lerp(currentDither, proximityT, 0.18);
       if (Math.abs(nextDither - currentDither) > 0.0005) {
-        ditherUniforms.uDitherAmount.value = nextDither;
+        ditherAmount.value = nextDither;
       }
     }
 
@@ -746,7 +1227,7 @@ if (uDitherAmount > 0.0) {
     const selectionStrength = Math.min(1, Math.max(0.88, selectedTintStrength ?? 0.75));
     const hoverStrength = Math.min(1, Math.max(0.65, hoverTintStrength ?? 0.5));
 
-    if (isSelected) {
+    if (isEffectivelySelected) {
       return base.clone().lerp(supportTint, selectionStrength).getStyle();
     }
 
@@ -759,7 +1240,7 @@ if (uDitherAmount > 0.0) {
     }
 
     return base.getStyle();
-  }, [hoverTintStrength, isHoveredModel, isMarqueeHovered, isSelected, selectedTintStrength]);
+  }, [hoverTintStrength, isHoveredModel, isMarqueeHovered, isEffectivelySelected, selectedTintStrength]);
 
   const supportSectionOpacity = React.useMemo(() => {
     if (typeof revealGhostOpacity === 'number') {
@@ -826,84 +1307,23 @@ if (uDitherAmount > 0.0) {
     return material;
   }, [outOfBoundsMax, outOfBoundsMin, outOfBoundsStripeColor, showOutOfBoundsOverlay]);
 
-  const supportPlacementGuideMaterial = React.useMemo(() => {
-    const material = new THREE.ShaderMaterial({
-      transparent: true,
-      depthTest: true,
-      depthWrite: false,
-      clippingPlanes: planes,
-      side: THREE.FrontSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-      toneMapped: false,
-      uniforms: {
-        uPlaneZ: { value: 0 },
-        uLineWidthMm: { value: Math.max(0.02, supportPlacementGuideLineWidthMm ?? 0.24) },
-        uLineColor: { value: new THREE.Color(supportPlacementGuideColor ?? '#baf72e') },
-        uOpacity: { value: THREE.MathUtils.clamp(supportPlacementGuideOpacity ?? 0.62, 0, 1) },
-      },
-      vertexShader: `
-        varying vec3 vWorldPos;
-        varying vec3 vWorldNormal;
+  const supportPlacementGuideMaterial = React.useMemo(
+    // Only the active model in placement mode draws the guide; every other mounted
+    // model used to build a ShaderMaterial it never rendered and then write its
+    // uniform on every frame.
+    () => (supportPlacementGuideEnabled ? createPlacementGuideMaterial(planes) : null),
+    [planes, supportPlacementGuideEnabled],
+  );
 
-        void main() {
-          vec4 worldPos = modelMatrix * vec4(position, 1.0);
-          vWorldPos = worldPos.xyz;
-          vWorldNormal = normalize(mat3(modelMatrix) * normal);
-          gl_Position = projectionMatrix * viewMatrix * worldPos;
-        }
-      `,
-      fragmentShader: `
-        varying vec3 vWorldPos;
-        varying vec3 vWorldNormal;
-        uniform float uPlaneZ;
-        uniform float uLineWidthMm;
-        uniform vec3 uLineColor;
-        uniform float uOpacity;
-
-        void main() {
-          // How steeply the surface crosses the guide plane: 1 on a vertical
-          // wall, 0 on a face lying in the plane.
-          vec3 worldNormal = normalize(vWorldNormal);
-          float slope = sqrt(max(0.0, 1.0 - worldNormal.z * worldNormal.z));
-
-          // Distance from the plane's contour measured *along the surface*, so
-          // uLineWidthMm paints the same stripe width at any tilt. Measured in
-          // world Z alone the stripe smears to width / sin(tilt) -- a wide band
-          // on shallow faces, the whole face on one parallel to the plane.
-          float surfaceDist = abs(vWorldPos.z - uPlaneZ) / max(slope, 0.02);
-
-          float baseHalfWidth = max(0.0005, uLineWidthMm * 0.5);
-          float aa = max(fwidth(surfaceDist) * 1.15, 0.0012);
-          float feather = min(
-            max(aa * 1.15, baseHalfWidth * 0.16),
-            max(aa * 1.1, baseHalfWidth * 0.55)
-          );
-
-          float lineMask = 1.0 - smoothstep(baseHalfWidth - feather, baseHalfWidth + feather, surfaceDist);
-          if (lineMask <= 0.001) discard;
-
-          // A face lying in the plane has no contour to trace, only a coincident
-          // region: keep it a faint wash rather than a stripe as wide as the face.
-          // Above ~3 degrees of tilt the stripe is real and gets full strength.
-          float slopeFade = mix(0.18, 1.0, smoothstep(0.01, 0.06, slope));
-
-          float alpha = uOpacity * lineMask * slopeFade;
-          gl_FragColor = vec4(uLineColor, alpha);
-        }
-      `,
-    });
-
-    return material;
-  }, [planes]);
-
-  React.useEffect(() => {
+  // Before the first frame, so a new material never draws with its zeroed style.
+  React.useLayoutEffect(() => {
     if (!supportPlacementGuideMaterial) return;
-
-    supportPlacementGuideMaterial.uniforms.uLineWidthMm.value = Math.max(0.02, supportPlacementGuideLineWidthMm ?? 0.24);
-    supportPlacementGuideMaterial.uniforms.uOpacity.value = THREE.MathUtils.clamp(supportPlacementGuideOpacity ?? 0.62, 0, 1);
-    (supportPlacementGuideMaterial.uniforms.uLineColor.value as THREE.Color).set(supportPlacementGuideColor ?? '#baf72e');
+    stylePlacementGuide(
+      supportPlacementGuideMaterial,
+      supportPlacementGuideLineWidthMm,
+      supportPlacementGuideOpacity,
+      supportPlacementGuideColor,
+    );
   }, [
     supportPlacementGuideColor,
     supportPlacementGuideLineWidthMm,
@@ -916,9 +1336,11 @@ if (uDitherAmount > 0.0) {
   // a render pass quantizes it, which steps the line by z / tan(surface tilt)
   // on screen.
   useFrame(() => {
+    if (!supportPlacementGuideMaterial) return;
     const planeZ = getSupportPlacementGuideZ();
-    supportPlacementGuideMaterial.uniforms.uPlaneZ.value =
-      typeof planeZ === 'number' && Number.isFinite(planeZ) ? planeZ : 0;
+    assignFields(supportPlacementGuideMaterial.uniforms.uPlaneZ, {
+      value: typeof planeZ === 'number' && Number.isFinite(planeZ) ? planeZ : 0,
+    });
   });
 
   // Red/clear striped overlay flagging a non-manifold model (failed the
@@ -990,22 +1412,21 @@ if (uDitherAmount > 0.0) {
 
   return (
     <group
+      userData={{ dfPerfGroup: 'models' }}
       ref={(node) => {
         groupRef.current = node;
-        if (typeof meshRef === 'function') meshRef(node);
-        else if (meshRef) (meshRef as React.MutableRefObject<THREE.Group | null>).current = node;
+        forwardNode(meshRef, node);
       }}
     >
       <mesh
         ref={(node) => {
           // Assign to refs
           internalMeshRef.current = node;
-          if (typeof actualMeshRef === 'function') actualMeshRef(node);
-          else if (actualMeshRef) (actualMeshRef as React.MutableRefObject<THREE.Mesh | null>).current = node;
+          forwardNode(actualMeshRef, node);
           if (node) applyRaycastDisabledState();
         }}
-        userData={{ modelId, thumbnailTintTarget: 'modelMesh', cavityGeometry }}
-        geometry={geometry}
+        userData={{ modelId, thumbnailTintTarget: 'modelMesh' }}
+        geometry={renderGeometry}
         position={meshLocalOffset}
         renderOrder={baseShaderType === 'xray' ? 10010 : isSupportDimmed ? 2 : 0}
         onClick={(e) => {
@@ -1311,7 +1732,7 @@ if (uDitherAmount > 0.0) {
                 localPoint.copy(e.point);
                 e.object.worldToLocal(localPoint);
 
-                paintSupportBlockers(modelId, geometry, localPoint);
+                paintSupportBlockers(modelId, geometry, localPoint, getSupportBlockerBrushSizeMm() / mmPerMeshUnit(e.object));
               }
             }
           }
@@ -1467,7 +1888,7 @@ if (uDitherAmount > 0.0) {
             beginMeshSmoothingStroke(e.point.clone(), normal);
 
             onSmoothingGeometryActivate?.(geometry);
-            beginMeshSmoothingEngineStroke(geometry);
+            beginMeshSmoothingEngineStroke(geometry, mmPerMeshUnit(e.object));
           }
           if ((mode === 'prepare' || mode === 'support') && transformMode === 'supportBlockers' && isActiveModel && e.button === 0) {
             beginSupportBlockerStroke(modelId);
@@ -1476,11 +1897,15 @@ if (uDitherAmount > 0.0) {
             localPoint.copy(e.point);
             e.object.worldToLocal(localPoint);
 
-            paintSupportBlockers(modelId, geometry, localPoint);
+            paintSupportBlockers(modelId, geometry, localPoint, getSupportBlockerBrushSizeMm() / mmPerMeshUnit(e.object));
           }
         }}
       >
-        {interiorView && cavityGeometry ? (
+        {bodyRenderInfos ? (
+          // The bodies below draw the surface; this mesh stays for picking and the
+          // overlay passes, which all use the merged geometry.
+          <meshBasicMaterial colorWrite={false} depthWrite={false} />
+        ) : interiorView && cavityGeometry ? (
           <meshStandardMaterial
             color={meshColor ?? '#c8c8ce'}
             transparent
@@ -1508,8 +1933,8 @@ if (uDitherAmount > 0.0) {
         ) : (
           <MeshShaderMaterial
             shaderType={baseShaderType}
-            isSelected={!!isSelected}
-            isHovered={isHoveredModel || isMarqueeHovered}
+            isSelected={selectionTintActive}
+            isHovered={hoverTintActive}
             useVertexColors={hasVertexColorAttribute}
             hoverTintColor={hoverTintColor}
             selectedTintColor={selectedTintColor}
@@ -1529,6 +1954,73 @@ if (uDitherAmount > 0.0) {
         )}
       </mesh>
 
+      {bodyRenderInfos?.map((info) => (
+        <React.Fragment key={info.geometry.uuid}>
+          <BodySurface
+            geometry={info.geometry}
+            position={meshLocalOffset}
+            color={info.color}
+            shaderType={hasBodySelection && !info.selected ? 'xray' : baseShaderType}
+            selected={info.selected && !materialOutlineEnabled}
+            hiddenBySelectedBody={hasBodySelection && !info.selected}
+            hovered={info.selected && hoverTintActive}
+            useVertexColors={Boolean(info.geometry.getAttribute('color'))}
+            hoverTintColor={hoverTintColor}
+            selectedTintColor={selectedTintColor}
+            hoverTintStrength={hoverTintStrength}
+            selectedTintStrength={selectedTintStrength}
+            matcapVariant={matcapVariant}
+            flatUseVertexColors={flatUseVertexColors}
+            materialRoughness={materialRoughness}
+            clippingPlanes={planes}
+            xrayOpacity={xrayOpacity ?? 0.3}
+            heatmapMinAngle={heatmapMinAngle}
+            heatmapMaxAngle={heatmapMaxAngle}
+            heatmapColors={heatmapColors}
+            bakedAoStrength={bakedAoStrength}
+          />
+          {info.selected && (
+            <MaterialOutlineRim
+              geometry={info.geometry}
+              position={meshLocalOffset}
+              scale={materialOutlineScale}
+              color="#ffffff"
+              opacity={1}
+              maskOrder={MATERIAL_OUTLINE_MASK_ORDER}
+              rimOrder={MATERIAL_OUTLINE_ORDER}
+              planes={planes}
+            />
+          )}
+        </React.Fragment>
+      ))}
+
+      {/* Selection is the rim in multi-material mode, because the mesh colour is the
+          assigned resin. Hover gets a fainter grey rim instead of a tint. */}
+      {materialOutlineEnabled && isEffectivelySelected && selectedBodyIndices.length === 0 && (
+        <MaterialOutlineRim
+          geometry={renderGeometry}
+          position={meshLocalOffset}
+          scale={materialOutlineScale}
+          color="#ffffff"
+          opacity={1}
+          maskOrder={MATERIAL_OUTLINE_MASK_ORDER}
+          rimOrder={MATERIAL_OUTLINE_ORDER}
+          planes={planes}
+        />
+      )}
+      {materialOutlineEnabled && !isEffectivelySelected && (isHoveredModel || isMarqueeHovered) && (
+        <MaterialOutlineRim
+          geometry={renderGeometry}
+          position={meshLocalOffset}
+          scale={materialHoverOutlineScale}
+          color="#9aa0aa"
+          opacity={0.55}
+          maskOrder={MATERIAL_HOVER_OUTLINE_MASK_ORDER}
+          rimOrder={MATERIAL_HOVER_OUTLINE_ORDER}
+          planes={planes}
+        />
+      )}
+
       {/* ── Interior View Mode: cavity shell visual-only ── */}
       {interiorView && cavityGeometry && (
         <>
@@ -1536,8 +2028,8 @@ if (uDitherAmount > 0.0) {
           <mesh geometry={cavityGeometry} position={meshLocalOffset} renderOrder={1} raycast={() => null}>
             <MeshShaderMaterial
               shaderType={baseShaderType}
-              isSelected={!!isSelected}
-              isHovered={isHoveredModel || isMarqueeHovered}
+              isSelected={selectionTintActive}
+              isHovered={hoverTintActive}
               useVertexColors={false}
               hoverTintColor={hoverTintColor}
               selectedTintColor={selectedTintColor}
@@ -1563,20 +2055,20 @@ if (uDitherAmount > 0.0) {
         </mesh>
       )}
 
-      {!interiorView && higherContrastModelEdges && !showOpaqueWireOverlay && baseShaderType !== 'wireframe' && !blockerEditMode && edgeLinesGeometry && (
+      {!interiorView && MODEL_EDGE_OVERLAY_ENABLED && higherContrastModelEdges && !showOpaqueWireOverlay && baseShaderType !== 'wireframe' && !blockerEditMode && edgeLinesGeometry && (
         <lineSegments geometry={edgeLinesGeometry} position={meshLocalOffset} renderOrder={2} raycast={() => null}>
           <lineBasicMaterial color={edgeLinesColor} transparent opacity={0.55} depthTest polygonOffset polygonOffsetFactor={-1} polygonOffsetUnits={-1} clippingPlanes={planes} />
         </lineSegments>
       )}
 
       {outOfBoundsMaterial && (
-        <mesh geometry={geometry} position={meshLocalOffset} renderOrder={3} raycast={() => null}>
+        <mesh geometry={renderGeometry} position={meshLocalOffset} renderOrder={3} raycast={() => null}>
           <primitive object={outOfBoundsMaterial} attach="material" />
         </mesh>
       )}
 
       {supportPlacementGuideEnabled && supportPlacementGuideMaterial && (
-        <mesh geometry={geometry} position={meshLocalOffset} renderOrder={4} raycast={() => null}>
+        <mesh geometry={renderGeometry} position={meshLocalOffset} renderOrder={4} raycast={() => null}>
           <primitive object={supportPlacementGuideMaterial} attach="material" />
         </mesh>
       )}
@@ -1586,7 +2078,7 @@ if (uDitherAmount > 0.0) {
         // striped. Falls back to the full geometry when there is no model/support
         // split, in which case the whole mesh is the part.
         <mesh
-          geometry={modelSectionGeometry ?? geometry}
+          geometry={modelSectionGeometry ?? renderGeometry}
           position={meshLocalOffset}
           renderOrder={5}
           raycast={() => null}

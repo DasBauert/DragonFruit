@@ -3,6 +3,7 @@
 import React from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
+import { assignFields } from '@/utils/compilerControlFlow';
 import type { ModelTransform } from '@/hooks/useModelTransform';
 import { quaternionFromGlobalEuler } from '@/utils/rotation';
 
@@ -25,18 +26,19 @@ type CrossSectionStencilCapProps = {
   /** Live per-model transforms during gizmo drags; stencil passes follow them
    *  per-frame so the cap moves with the mesh instead of snapping on release. */
   liveTransformsRef?: React.RefObject<CrossSectionLiveTransforms | null>;
-  sourceObject?: THREE.Object3D | null;
+  /** The root to collect stencil geometry from, read after commit. */
+  sourceObjectRef?: React.RefObject<THREE.Object3D | null> | null;
+  /** Changes whenever the geometry under `sourceObjectRef` should be collected again. */
   sourceObjectVersion?: unknown;
   /**
    * Extra roots to collect stencil geometry from, for geometry that does not live
-   * under `sourceObject`: in select mode the active model's supports are parented
+   * under `sourceObjectRef`: in select mode the active model's supports are parented
    * to its own group, while the world's stay in the support drag group, and a cap
    * that only saw one of them closed neither.
    */
   extraSources?: ReadonlyArray<THREE.Object3D | null | undefined>;
   /** A stable token for `extraSources`, which is rebuilt on every render. */
   extraSourcesKey?: unknown;
-  skipSourceZBounds?: boolean;
   y: number;
   /** The y position of the OTHER clip boundary (if dual-cut is active).
    *  When provided, the stencil geometry is clipped by both planes so
@@ -104,12 +106,6 @@ type VisibleStaticStencilInstancedEntry = {
   geometry: THREE.BufferGeometry;
   capacity: number;
   matrixElements: Float32Array;
-};
-
-type StencilZBoundsEntry<T> = {
-  item: T;
-  minZ: number;
-  maxZ: number;
 };
 
 type ModelStencilPassEntry = {
@@ -339,6 +335,22 @@ function meshContributesToStencil(mesh: THREE.Mesh): boolean {
   return materialContributesToStencil(material);
 }
 
+/**
+ * Whether the object sits under a group excluded from the cap stencil.
+ *
+ * Scan overlays (the island overhang volume) are painted on top of the model
+ * but are not part of its solid; feeding them to the stencil made the cap cover
+ * the region the cross-section was cutting away.
+ */
+function isNoStencilSubtree(node: THREE.Object3D): boolean {
+  let current: THREE.Object3D | null = node;
+  while (current) {
+    if (current.userData?.noStencil === true) return true;
+    current = current.parent;
+  }
+  return false;
+}
+
 function composeTransformMatrix(transform: ModelTransform): THREE.Matrix4 {
   return new THREE.Matrix4().compose(
     transform.position,
@@ -378,218 +390,92 @@ const STENCIL_GLOW_BACK_ORDER = STENCIL_RENDER_ORDER_BASE + 0.44;
 const STENCIL_GLOW_FRONT_ORDER = STENCIL_RENDER_ORDER_BASE + 0.445;
 const STENCIL_CAP_ORDER = STENCIL_RENDER_ORDER_BASE + 0.45;
 
-function CrossSectionStencilCapInner({
-  entries,
-  liveTransformsRef,
-  sourceObject,
-  sourceObjectVersion,
-  extraSources,
-  extraSourcesKey,
-  skipSourceZBounds = false,
-  y,
-  otherClipY,
-  color = '#ffffff',
-  planeWidthMm,
-  planeHeightMm,
-  planeOffsetMm,
-  visible = true,
-  capOpacity = 1,
-  capDepthTest = true,
-  glowThicknessMm = 0,
-  glowOpacity = 0,
-  glowColor,
-  direction = 'top',
-  renderOrderOffset = 0,
-  debugOverrides,
-}: CrossSectionStencilCapProps) {
-  const isBottom = direction === 'bottom';
+type CachedModelStencilEntry = { signature: string; item: ModelStencilPassEntry };
 
-  const effectiveClipMode: CrossSectionCapDebugClipMode = debugOverrides?.clipMode ?? (isBottom ? 'lower' : 'upper');
-  const effectiveStencilMode: CrossSectionCapDebugStencilMode = debugOverrides?.stencilMode ?? 'standard';
-  const effectiveSide: CrossSectionCapDebugSide = debugOverrides?.side ?? (isBottom ? 'back' : 'front');
-  // Top cap sits slightly above the cut plane; bottom cap sits slightly below.
-  const effectiveOffsetMm = debugOverrides?.offsetMm ?? (isBottom ? -1e-4 : 1e-4);
-  const effectiveRotationXDeg = debugOverrides?.rotationXDeg ?? 0;
+/** One stencil entry per model, reusing the cached one while its signature holds; drops the rest. */
+function updateModelStencilEntries(
+  entries: ReadonlyArray<CrossSectionStencilCapEntry>,
+  cache: Map<string, CachedModelStencilEntry>,
+): ModelStencilPassEntry[] {
+  const liveIds = new Set<string>();
+  const next: ModelStencilPassEntry[] = [];
 
-  const MODEL_BACK_ORDER = STENCIL_MODEL_BACK_ORDER + renderOrderOffset;
-  const MODEL_FRONT_ORDER = STENCIL_MODEL_FRONT_ORDER + renderOrderOffset;
-  const SOURCE_BACK_ORDER = STENCIL_SOURCE_BACK_ORDER + renderOrderOffset;
-  const SOURCE_FRONT_ORDER = STENCIL_SOURCE_FRONT_ORDER + renderOrderOffset;
-  const GLOW_BACK_ORDER = STENCIL_GLOW_BACK_ORDER + renderOrderOffset;
-  const GLOW_FRONT_ORDER = STENCIL_GLOW_FRONT_ORDER + renderOrderOffset;
-  const CAP_ORDER = STENCIL_CAP_ORDER + renderOrderOffset;
+  for (const entry of entries) {
+    liveIds.add(entry.id);
+    const { transform, center, geometry, minZ: providedMinZ, maxZ: providedMaxZ } = entry;
+    const signature = [
+      geometry.uuid,
+      center.x.toFixed(5),
+      center.y.toFixed(5),
+      center.z.toFixed(5),
+      transform.position.x.toFixed(5),
+      transform.position.y.toFixed(5),
+      transform.position.z.toFixed(5),
+      transform.rotation.x.toFixed(5),
+      transform.rotation.y.toFixed(5),
+      transform.rotation.z.toFixed(5),
+      transform.scale.x.toFixed(5),
+      transform.scale.y.toFixed(5),
+      transform.scale.z.toFixed(5),
+    ].join('|');
 
-  // Primary clip plane for this cap's stencil pass.
-  //   • Top cap:    Plane(0,0,-1, y)  → keeps z ≤ y (same as model's clipUpper)
-  //   • Bottom cap: Plane(0,0,1, -y)  → keeps z ≥ y (same as model's clipLower)
-  // As in Three.js clipping-stencil example, stencil geometry uses only this
-  // primary plane. The cap plane itself is clipped by the other boundary.
-  const clipPlaneRef = React.useRef(
-    effectiveClipMode === 'lower'
-      ? new THREE.Plane(new THREE.Vector3(0, 0, 1), -y)
-      : new THREE.Plane(new THREE.Vector3(0, 0, -1), y)
-  );
-
-  // The "other" clip plane constrains the stencil geometry to the same
-  // region the real model is clipped to.  For the top cap (upper clip mode),
-  // the other plane is the lower boundary and vice-versa.
-  // Uses the same mutate-in-place ref pattern as the primary clip plane
-  // so slider dragging doesn't recreate materials every frame.
-  const otherClipPlaneRef = React.useRef(new THREE.Plane());
-  const hasOtherClip = otherClipY != null;
-
-  React.useLayoutEffect(() => {
-    if (effectiveClipMode === 'lower') {
-      clipPlaneRef.current.normal.set(0, 0, 1);
-      clipPlaneRef.current.constant = -y;
-    } else {
-      clipPlaneRef.current.normal.set(0, 0, -1);
-      clipPlaneRef.current.constant = y;
+    const cached = cache.get(entry.id);
+    if (cached && cached.signature === signature) {
+      next.push(cached.item);
+      continue;
     }
-  }, [effectiveClipMode, y]);
 
-  React.useLayoutEffect(() => {
-    if (otherClipY == null) return;
-    // The other boundary is the opposite direction from this cap's clip.
-    // Top cap (upper) → other boundary is lower: Plane(0,0,1, -otherClipY)
-    // Bottom cap (lower) → other boundary is upper: Plane(0,0,-1, otherClipY)
-    if (effectiveClipMode === 'upper') {
-      otherClipPlaneRef.current.normal.set(0, 0, 1);
-      otherClipPlaneRef.current.constant = -otherClipY;
-    } else {
-      otherClipPlaneRef.current.normal.set(0, 0, -1);
-      otherClipPlaneRef.current.constant = otherClipY;
+    const matrix = composeTransformMatrix(transform);
+    const worldMatrix = composeCenteredGeometryMatrix(matrix, center);
+    const hasProvidedBounds = Number.isFinite(providedMinZ) && Number.isFinite(providedMaxZ);
+    const resolvedMinZ = hasProvidedBounds ? Number(providedMinZ) : null;
+    const resolvedMaxZ = hasProvidedBounds ? Number(providedMaxZ) : null;
+
+    let minZ = resolvedMinZ;
+    let maxZ = resolvedMaxZ;
+
+    if (minZ == null || maxZ == null) {
+      const bounds = getGeometryWorldZBounds(geometry, worldMatrix);
+      if (!bounds) continue;
+      minZ = bounds.min;
+      maxZ = bounds.max;
     }
-  }, [effectiveClipMode, otherClipY]);
 
-  const stencilBase = React.useMemo(() => {
-    const material = new THREE.MeshBasicMaterial();
-    material.depthWrite = false;
-    material.depthTest = false;
-    material.colorWrite = false;
-    material.stencilWrite = true;
-    material.stencilFunc = THREE.AlwaysStencilFunc;
-    return material;
-  }, []);
+    const rebuilt: ModelStencilPassEntry = {
+      id: entry.id,
+      geometry,
+      matrix,
+      offset: new THREE.Vector3(-center.x, -center.y, -center.z),
+      minZ,
+      maxZ,
+    };
 
-  // Secondary clip plane for the cap plane itself when dual-cutting.
-  const capClipPlanes = React.useMemo(() => {
-    if (!hasOtherClip) return null;
-    return [otherClipPlaneRef.current];
-  }, [hasOtherClip]);
-
-  const stencilBack = React.useMemo(() => {
-    const material = stencilBase.clone();
-    material.side = THREE.BackSide;
-    // IMPORTANT: Keep stencil source clipped by the PRIMARY plane only.
-    // Clipping stencil source by both boundaries makes the source geometry
-    // open at both ends, which can corrupt winding parity (e.g. bottom cap
-    // appearing both up into the model and down out of it).
-    material.clippingPlanes = [clipPlaneRef.current];
-    const op = effectiveStencilMode === 'mirrored' ? THREE.DecrementWrapStencilOp : THREE.IncrementWrapStencilOp;
-    material.stencilFail = op;
-    material.stencilZFail = op;
-    material.stencilZPass = op;
-    return material;
-  }, [clipPlaneRef, effectiveStencilMode, stencilBase]);
-
-  const stencilFront = React.useMemo(() => {
-    const material = stencilBase.clone();
-    material.side = THREE.FrontSide;
-    material.clippingPlanes = [clipPlaneRef.current];
-    const op = effectiveStencilMode === 'mirrored' ? THREE.IncrementWrapStencilOp : THREE.DecrementWrapStencilOp;
-    material.stencilFail = op;
-    material.stencilZFail = op;
-    material.stencilZPass = op;
-    return material;
-  }, [clipPlaneRef, effectiveStencilMode, stencilBase]);
-
-  const capPlaneGeometry = React.useMemo(() => {
-    return new THREE.PlaneGeometry(
-      Math.max(1, planeWidthMm),
-      Math.max(1, planeHeightMm),
-    );
-  }, [planeHeightMm, planeWidthMm]);
-
-  const capPlaneMaterial = React.useMemo(() => {
-    const resolvedOpacity = Math.max(0, Math.min(1, capOpacity));
-    const isOpaqueCap = resolvedOpacity >= 0.999;
-    const resolvedSide = effectiveSide === 'back'
-      ? THREE.BackSide
-      : effectiveSide === 'double'
-        ? THREE.DoubleSide
-        : THREE.FrontSide;
-    const material = new THREE.MeshBasicMaterial({
-      color,
-      side: resolvedSide,
-      clippingPlanes: capClipPlanes,
-      transparent: !isOpaqueCap,
-      opacity: resolvedOpacity,
-      // Opaque caps must contribute depth so later transparent passes
-      // (e.g. build plate helpers) don't overdraw and make the cap look
-      // like it's rendering behind the plate.
-      depthWrite: isOpaqueCap,
-      depthTest: debugOverrides?.depthTest ?? capDepthTest,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-      stencilWrite: true,
-      stencilRef: 0,
-      stencilFunc: THREE.NotEqualStencilFunc,
-      stencilFail: THREE.ReplaceStencilOp,
-      stencilZFail: THREE.ReplaceStencilOp,
-      stencilZPass: THREE.ReplaceStencilOp,
+    cache.set(entry.id, {
+      signature,
+      item: rebuilt,
     });
-    return material;
-  }, [capClipPlanes, capDepthTest, capOpacity, color, debugOverrides?.depthTest, effectiveSide]);
+    next.push(rebuilt);
+  }
 
-  const glowPlaneMaterial = React.useMemo(() => {
-    if (glowThicknessMm <= 0 || glowOpacity <= 0) return null;
-
-    const material = new THREE.MeshBasicMaterial({
-      color: glowColor ?? color,
-      side: THREE.DoubleSide,
-      clippingPlanes: capClipPlanes,
-      transparent: true,
-      opacity: Math.max(0, Math.min(1, glowOpacity)),
-      depthWrite: false,
-      depthTest: false,
-      blending: THREE.AdditiveBlending,
-      toneMapped: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-      stencilWrite: true,
-      stencilRef: 0,
-      stencilFunc: THREE.NotEqualStencilFunc,
-      stencilFail: THREE.ReplaceStencilOp,
-      stencilZFail: THREE.ReplaceStencilOp,
-      stencilZPass: THREE.ReplaceStencilOp,
-    });
-
-    return material;
-  }, [capClipPlanes, color, glowColor, glowOpacity, glowThicknessMm]);
-
-  // R3F adds/removes meshes from the support group during the commit phase,
-  // AFTER React's render phase (where useMemo runs). To avoid traversing a
-  // stale group, we gate the traversal on a post-commit counter that is
-  // incremented by a useLayoutEffect after each version change. This ensures
-  // staticSourceEntries is recomputed on the render that follows the commit
-  // in which the scene graph was actually updated.
-  const [postCommitTraversalKey, setPostCommitTraversalKey] = React.useState(0);
-  React.useLayoutEffect(() => {
-    setPostCommitTraversalKey((k) => k + 1);
-  }, [sourceObjectVersion, extraSourcesKey]);
-
-  const staticSourceEntries = React.useMemo<StaticStencilEntry[]>(() => {
-    const results: StaticStencilEntry[] = [];
-    const roots = [sourceObject, ...(extraSources ?? [])].filter((root): root is THREE.Object3D => Boolean(root));
-    for (const root of roots) {
-      collectStaticStencilEntries(root, skipSourceZBounds, results);
+  for (const cachedId of cache.keys()) {
+    if (!liveIds.has(cachedId)) {
+      cache.delete(cachedId);
     }
-    return results;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the extras are read here but keyed through `extraSourcesKey` and the post-commit counter, so the traversal runs on the render after the scene graph moved rather than during it.
-  }, [skipSourceZBounds, sourceObject, postCommitTraversalKey]);
+  }
+
+  return next;
+}
+
+const NO_STENCIL_ENTRIES: StaticStencilEntry[] = [];
+
+/** The stencil geometry under every root present. */
+function collectStaticStencilEntriesUnder(roots: ReadonlyArray<THREE.Object3D | null | undefined>): StaticStencilEntry[] {
+  const results: StaticStencilEntry[] = [];
+  for (const root of roots) {
+    if (root) collectStaticStencilEntries(root, results);
+  }
+  return results;
+}
 
 /**
  * Collect the stencil geometry under one root.
@@ -602,7 +488,6 @@ function CrossSectionStencilCapInner({
  */
 function collectStaticStencilEntries(
     sourceObject: THREE.Object3D,
-    skipSourceZBounds: boolean,
     results: StaticStencilEntry[],
 ): void {
     const instanceMatrix = new THREE.Matrix4();
@@ -610,6 +495,7 @@ function collectStaticStencilEntries(
 
     sourceObject.updateWorldMatrix(true, true);
     sourceObject.traverse((node) => {
+      if (isNoStencilSubtree(node)) return;
       const mesh = node as THREE.Mesh;
       if (!mesh?.isMesh) return;
       if (!meshContributesToStencil(mesh)) return;
@@ -620,19 +506,17 @@ function collectStaticStencilEntries(
       if (maybeInstancedMesh.isInstancedMesh && maybeInstancedMesh.count > 0) {
         const initialCount = maybeInstancedMesh.count;
         const matrixElements = new Float32Array(initialCount * 16);
-        const minBounds = skipSourceZBounds ? null : new Float32Array(initialCount);
-        const maxBounds = skipSourceZBounds ? null : new Float32Array(initialCount);
+        const minBounds = new Float32Array(initialCount);
+        const maxBounds = new Float32Array(initialCount);
         let acceptedCount = 0;
 
         for (let i = 0; i < initialCount; i += 1) {
           maybeInstancedMesh.getMatrixAt(i, instanceMatrix);
           worldInstanceMatrix.multiplyMatrices(mesh.matrixWorld, instanceMatrix);
-          if (!skipSourceZBounds) {
-            const bounds = getGeometryWorldZBounds(geometry, worldInstanceMatrix);
-            if (!bounds) continue;
-            minBounds![acceptedCount] = bounds.min;
-            maxBounds![acceptedCount] = bounds.max;
-          }
+          const bounds = getGeometryWorldZBounds(geometry, worldInstanceMatrix);
+          if (!bounds) continue;
+          minBounds[acceptedCount] = bounds.min;
+          maxBounds[acceptedCount] = bounds.max;
 
           worldInstanceMatrix.toArray(matrixElements, acceptedCount * 16);
           acceptedCount += 1;
@@ -651,20 +535,6 @@ function collectStaticStencilEntries(
           ? (acceptedCount === initialCount ? maxBounds : maxBounds.slice(0, acceptedCount))
           : null;
 
-        if (skipSourceZBounds) {
-          results.push({
-            kind: 'instanced',
-            key: `${mesh.uuid}:instanced`,
-            geometry,
-            count: acceptedCount,
-            matrixElements: compactMatrixElements,
-            minZ: Number.NEGATIVE_INFINITY,
-            maxZ: Number.POSITIVE_INFINITY,
-          });
-          return;
-        }
-
-        if (!compactMinBounds || !compactMaxBounds) return;
         const compactMinBoundsSafe = compactMinBounds as Float32Array;
         const compactMaxBoundsSafe = compactMaxBounds as Float32Array;
 
@@ -737,19 +607,38 @@ function collectStaticStencilEntries(
         return;
       }
 
-      const worldMatrix = mesh.matrixWorld.clone();
-      if (skipSourceZBounds) {
-        results.push({
-          kind: 'single',
-          key: mesh.uuid,
-          geometry,
-          matrix: worldMatrix,
-          minZ: Number.NEGATIVE_INFINITY,
-          maxZ: Number.POSITIVE_INFINITY,
-        });
-        return;
+      // A batched support is a plain mesh whose geometry is an
+      // `InstancedBufferGeometry`: the batch writes each instance's transform
+      // into the geometry's `instanceMatrix` attribute, and its own material
+      // applies it. A stencil material does not, so drawing that geometry once
+      // would stamp a single instance at the batch origin. Read the attribute
+      // and feed the cap's instanced pass instead.
+      const instancedGeometry = geometry as THREE.InstancedBufferGeometry;
+      if (instancedGeometry.isInstancedBufferGeometry) {
+        const matrixAttribute = instancedGeometry.getAttribute('instanceMatrix') as THREE.InstancedBufferAttribute | undefined;
+        if (matrixAttribute && matrixAttribute.count > 0) {
+          const count = matrixAttribute.count;
+          const matrixElements = new Float32Array(count * 16);
+          const meshMatrix = mesh.matrixWorld;
+          for (let i = 0; i < count; i += 1) {
+            instanceMatrix.fromArray(matrixAttribute.array as ArrayLike<number>, i * 16);
+            worldInstanceMatrix.multiplyMatrices(meshMatrix, instanceMatrix);
+            worldInstanceMatrix.toArray(matrixElements, i * 16);
+          }
+          results.push({
+            kind: 'instanced',
+            key: `${mesh.uuid}:instanced`,
+            geometry,
+            count,
+            matrixElements,
+            minZ: Number.NEGATIVE_INFINITY,
+            maxZ: Number.POSITIVE_INFINITY,
+          });
+          return;
+        }
       }
 
+      const worldMatrix = mesh.matrixWorld.clone();
       const bounds = getGeometryWorldZBounds(geometry, worldMatrix);
       if (!bounds) return;
 
@@ -764,81 +653,218 @@ function collectStaticStencilEntries(
     });
 }
 
-  const modelStencilEntryCacheRef = React.useRef<Map<string, {
-    signature: string;
-    item: ModelStencilPassEntry;
-  }>>(new Map());
+function CrossSectionStencilCapInner({
+  entries,
+  liveTransformsRef,
+  sourceObjectRef,
+  sourceObjectVersion,
+  extraSources,
+  extraSourcesKey,
+  y,
+  otherClipY,
+  color = '#ffffff',
+  planeWidthMm,
+  planeHeightMm,
+  planeOffsetMm,
+  visible = true,
+  capOpacity = 1,
+  capDepthTest = true,
+  glowThicknessMm = 0,
+  glowOpacity = 0,
+  glowColor,
+  direction = 'top',
+  renderOrderOffset = 0,
+  debugOverrides,
+}: CrossSectionStencilCapProps) {
+  const isBottom = direction === 'bottom';
 
-  const modelStencilEntries = React.useMemo<ModelStencilPassEntry[]>(() => {
-    const cache = modelStencilEntryCacheRef.current;
-    const liveIds = new Set<string>();
-    const next: ModelStencilPassEntry[] = [];
+  const effectiveClipMode: CrossSectionCapDebugClipMode = debugOverrides?.clipMode ?? (isBottom ? 'lower' : 'upper');
+  const effectiveStencilMode: CrossSectionCapDebugStencilMode = debugOverrides?.stencilMode ?? 'standard';
+  const effectiveSide: CrossSectionCapDebugSide = debugOverrides?.side ?? (isBottom ? 'back' : 'front');
+  // Top cap sits slightly above the cut plane; bottom cap sits slightly below.
+  const effectiveOffsetMm = debugOverrides?.offsetMm ?? (isBottom ? -1e-4 : 1e-4);
+  const effectiveRotationXDeg = debugOverrides?.rotationXDeg ?? 0;
 
-    for (const entry of entries) {
-      liveIds.add(entry.id);
-      const { transform, center, geometry, minZ: providedMinZ, maxZ: providedMaxZ } = entry;
-      const signature = [
-        geometry.uuid,
-        center.x.toFixed(5),
-        center.y.toFixed(5),
-        center.z.toFixed(5),
-        transform.position.x.toFixed(5),
-        transform.position.y.toFixed(5),
-        transform.position.z.toFixed(5),
-        transform.rotation.x.toFixed(5),
-        transform.rotation.y.toFixed(5),
-        transform.rotation.z.toFixed(5),
-        transform.scale.x.toFixed(5),
-        transform.scale.y.toFixed(5),
-        transform.scale.z.toFixed(5),
-      ].join('|');
+  const MODEL_BACK_ORDER = STENCIL_MODEL_BACK_ORDER + renderOrderOffset;
+  const MODEL_FRONT_ORDER = STENCIL_MODEL_FRONT_ORDER + renderOrderOffset;
+  const SOURCE_BACK_ORDER = STENCIL_SOURCE_BACK_ORDER + renderOrderOffset;
+  const SOURCE_FRONT_ORDER = STENCIL_SOURCE_FRONT_ORDER + renderOrderOffset;
+  const GLOW_BACK_ORDER = STENCIL_GLOW_BACK_ORDER + renderOrderOffset;
+  const GLOW_FRONT_ORDER = STENCIL_GLOW_FRONT_ORDER + renderOrderOffset;
+  const CAP_ORDER = STENCIL_CAP_ORDER + renderOrderOffset;
 
-      const cached = cache.get(entry.id);
-      if (cached && cached.signature === signature) {
-        next.push(cached.item);
-        continue;
-      }
+  // Primary clip plane for this cap's stencil pass.
+  //   • Top cap:    Plane(0,0,-1, y)  → keeps z ≤ y (same as model's clipUpper)
+  //   • Bottom cap: Plane(0,0,1, -y)  → keeps z ≥ y (same as model's clipLower)
+  // As in Three.js clipping-stencil example, stencil geometry uses only this
+  // primary plane. The cap plane itself is clipped by the other boundary.
+  const [clipPlane] = React.useState(() => (
+    effectiveClipMode === 'lower'
+      ? new THREE.Plane(new THREE.Vector3(0, 0, 1), -y)
+      : new THREE.Plane(new THREE.Vector3(0, 0, -1), y)
+  ));
 
-      const matrix = composeTransformMatrix(transform);
-      const worldMatrix = composeCenteredGeometryMatrix(matrix, center);
-      const hasProvidedBounds = Number.isFinite(providedMinZ) && Number.isFinite(providedMaxZ);
-      const resolvedMinZ = hasProvidedBounds ? Number(providedMinZ) : null;
-      const resolvedMaxZ = hasProvidedBounds ? Number(providedMaxZ) : null;
+  // The "other" clip plane constrains the stencil geometry to the same
+  // region the real model is clipped to.  For the top cap (upper clip mode),
+  // the other plane is the lower boundary and vice-versa.
+  // Mutated in place like the primary clip plane, so slider dragging doesn't
+  // recreate materials every frame.
+  const [otherClipPlane] = React.useState(() => new THREE.Plane());
+  const hasOtherClip = otherClipY != null;
 
-      let minZ = resolvedMinZ;
-      let maxZ = resolvedMaxZ;
-
-      if (minZ == null || maxZ == null) {
-        const bounds = getGeometryWorldZBounds(geometry, worldMatrix);
-        if (!bounds) continue;
-        minZ = bounds.min;
-        maxZ = bounds.max;
-      }
-
-      const rebuilt: ModelStencilPassEntry = {
-        id: entry.id,
-        geometry,
-        matrix,
-        offset: new THREE.Vector3(-center.x, -center.y, -center.z),
-        minZ,
-        maxZ,
-      };
-
-      cache.set(entry.id, {
-        signature,
-        item: rebuilt,
-      });
-      next.push(rebuilt);
+  React.useLayoutEffect(() => {
+    if (effectiveClipMode === 'lower') {
+      clipPlane.normal.set(0, 0, 1);
+      assignFields(clipPlane, { constant: -y });
+    } else {
+      clipPlane.normal.set(0, 0, -1);
+      assignFields(clipPlane, { constant: y });
     }
+  }, [clipPlane, effectiveClipMode, y]);
 
-    for (const cachedId of cache.keys()) {
-      if (!liveIds.has(cachedId)) {
-        cache.delete(cachedId);
-      }
+  React.useLayoutEffect(() => {
+    if (otherClipY == null) return;
+    // The other boundary is the opposite direction from this cap's clip.
+    // Top cap (upper) → other boundary is lower: Plane(0,0,1, -otherClipY)
+    // Bottom cap (lower) → other boundary is upper: Plane(0,0,-1, otherClipY)
+    if (effectiveClipMode === 'upper') {
+      otherClipPlane.normal.set(0, 0, 1);
+      assignFields(otherClipPlane, { constant: -otherClipY });
+    } else {
+      otherClipPlane.normal.set(0, 0, -1);
+      assignFields(otherClipPlane, { constant: otherClipY });
     }
+  }, [effectiveClipMode, otherClipPlane, otherClipY]);
 
-    return next;
-  }, [entries]);
+  const stencilBase = React.useMemo(() => {
+    const material = new THREE.MeshBasicMaterial();
+    material.depthWrite = false;
+    material.depthTest = false;
+    material.colorWrite = false;
+    material.stencilWrite = true;
+    material.stencilFunc = THREE.AlwaysStencilFunc;
+    return material;
+  }, []);
+
+  // Secondary clip plane for the cap plane itself when dual-cutting.
+  const capClipPlanes = React.useMemo(() => {
+    if (!hasOtherClip) return null;
+    return [otherClipPlane];
+  }, [hasOtherClip, otherClipPlane]);
+
+  const stencilBack = React.useMemo(() => {
+    const material = stencilBase.clone();
+    material.side = THREE.BackSide;
+    // IMPORTANT: Keep stencil source clipped by the PRIMARY plane only.
+    // Clipping stencil source by both boundaries makes the source geometry
+    // open at both ends, which can corrupt winding parity (e.g. bottom cap
+    // appearing both up into the model and down out of it).
+    material.clippingPlanes = [clipPlane];
+    const op = effectiveStencilMode === 'mirrored' ? THREE.DecrementWrapStencilOp : THREE.IncrementWrapStencilOp;
+    material.stencilFail = op;
+    material.stencilZFail = op;
+    material.stencilZPass = op;
+    return material;
+  }, [clipPlane, effectiveStencilMode, stencilBase]);
+
+  const stencilFront = React.useMemo(() => {
+    const material = stencilBase.clone();
+    material.side = THREE.FrontSide;
+    material.clippingPlanes = [clipPlane];
+    const op = effectiveStencilMode === 'mirrored' ? THREE.IncrementWrapStencilOp : THREE.DecrementWrapStencilOp;
+    material.stencilFail = op;
+    material.stencilZFail = op;
+    material.stencilZPass = op;
+    return material;
+  }, [clipPlane, effectiveStencilMode, stencilBase]);
+
+  const capPlaneGeometry = React.useMemo(() => {
+    return new THREE.PlaneGeometry(
+      Math.max(1, planeWidthMm),
+      Math.max(1, planeHeightMm),
+    );
+  }, [planeHeightMm, planeWidthMm]);
+
+  const capPlaneMaterial = React.useMemo(() => {
+    const resolvedOpacity = Math.max(0, Math.min(1, capOpacity));
+    const isOpaqueCap = resolvedOpacity >= 0.999;
+    const resolvedSide = effectiveSide === 'back'
+      ? THREE.BackSide
+      : effectiveSide === 'double'
+        ? THREE.DoubleSide
+        : THREE.FrontSide;
+    const material = new THREE.MeshBasicMaterial({
+      color,
+      side: resolvedSide,
+      clippingPlanes: capClipPlanes,
+      transparent: !isOpaqueCap,
+      opacity: resolvedOpacity,
+      // Opaque caps must contribute depth so later transparent passes
+      // (e.g. build plate helpers) don't overdraw and make the cap look
+      // like it's rendering behind the plate.
+      depthWrite: isOpaqueCap,
+      depthTest: debugOverrides?.depthTest ?? capDepthTest,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      stencilWrite: true,
+      stencilRef: 0,
+      stencilFunc: THREE.NotEqualStencilFunc,
+      stencilFail: THREE.ReplaceStencilOp,
+      stencilZFail: THREE.ReplaceStencilOp,
+      stencilZPass: THREE.ReplaceStencilOp,
+    });
+    return material;
+  }, [capClipPlanes, capDepthTest, capOpacity, color, debugOverrides?.depthTest, effectiveSide]);
+
+  const glowPlaneMaterial = React.useMemo(() => {
+    if (glowThicknessMm <= 0 || glowOpacity <= 0) return null;
+
+    const material = new THREE.MeshBasicMaterial({
+      color: glowColor ?? color,
+      side: THREE.DoubleSide,
+      clippingPlanes: capClipPlanes,
+      transparent: true,
+      opacity: Math.max(0, Math.min(1, glowOpacity)),
+      depthWrite: false,
+      depthTest: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      stencilWrite: true,
+      stencilRef: 0,
+      stencilFunc: THREE.NotEqualStencilFunc,
+      stencilFail: THREE.ReplaceStencilOp,
+      stencilZFail: THREE.ReplaceStencilOp,
+      stencilZPass: THREE.ReplaceStencilOp,
+    });
+
+    return material;
+  }, [capClipPlanes, color, glowColor, glowOpacity, glowThicknessMm]);
+
+  // R3F adds and removes meshes from the support group during the commit phase,
+  // after render, so the traversal runs once that commit has landed: a layout
+  // effect, whose state update renders again before the frame is painted. The
+  // extras are rebuilt every render and keyed by `extraSourcesKey`, so the
+  // traversal reads the latest ones from a ref.
+  const extraSourcesRef = React.useRef(extraSources);
+  React.useLayoutEffect(() => {
+    extraSourcesRef.current = extraSources;
+  });
+  const [staticSourceEntries, setStaticSourceEntries] = React.useState<StaticStencilEntry[]>(NO_STENCIL_ENTRIES);
+  React.useLayoutEffect(() => {
+    setStaticSourceEntries(collectStaticStencilEntriesUnder([sourceObjectRef?.current, ...(extraSourcesRef.current ?? [])]));
+  }, [sourceObjectRef, sourceObjectVersion, extraSourcesKey]);
+
+  // Entries whose geometry and transform are unchanged keep their object, so the
+  // passes memoized on them skip the render.
+  const [modelStencilEntryCache] = React.useState(() => new Map<string, CachedModelStencilEntry>());
+  const modelStencilEntries = React.useMemo(
+    () => updateModelStencilEntries(entries, modelStencilEntryCache),
+    [entries, modelStencilEntryCache],
+  );
 
   const visibleModelStencilEntries = React.useMemo(() => {
     // IMPORTANT: Do not z-filter here. Cached world bounds can be stale or
@@ -852,16 +878,22 @@ function collectStaticStencilEntries(
     const visibleSingles: StaticStencilMeshEntry[] = [];
     for (const entry of staticSourceEntries) {
       if (entry.kind !== 'single') continue;
+      if (y < entry.minZ || y > entry.maxZ) continue;
       visibleSingles.push(entry);
     }
     return visibleSingles;
-  }, [staticSourceEntries]);
+  }, [staticSourceEntries, y]);
 
+  // Only the instances that reach the cap's plane can contribute to it. The
+  // batches are bucketed by Z when the source is traversed, so this drops the
+  // buckets the plane never crosses instead of drawing every support instance
+  // twice per frame.
   const visibleStaticInstancedEntries = React.useMemo<VisibleStaticStencilInstancedEntry[]>(() => {
     const visibleInstanced: VisibleStaticStencilInstancedEntry[] = [];
 
     for (const entry of staticSourceEntries) {
       if (entry.kind !== 'instanced') continue;
+      if (y < entry.minZ || y > entry.maxZ) continue;
 
       visibleInstanced.push({
         key: entry.key,
@@ -872,7 +904,7 @@ function collectStaticStencilEntries(
     }
 
     return visibleInstanced;
-  }, [staticSourceEntries]);
+  }, [staticSourceEntries, y]);
 
   const hasVisibleStaticSource = visibleStaticSingleEntries.length > 0 || visibleStaticInstancedEntries.length > 0;
 
@@ -927,7 +959,7 @@ function collectStaticStencilEntries(
         frontRenderOrder={SOURCE_FRONT_ORDER}
       />
     ));
-  }, [stencilBack, stencilFront, visibleStaticInstancedEntries]);
+  }, [stencilBack, stencilFront, visibleStaticInstancedEntries, SOURCE_BACK_ORDER, SOURCE_FRONT_ORDER]);
 
   if (!visible || (visibleModelStencilEntries.length === 0 && !hasVisibleStaticSource)) return null;
 
@@ -983,10 +1015,9 @@ const areCrossSectionStencilCapPropsEqual = (
   return (
     prev.entries === next.entries
     && prev.liveTransformsRef === next.liveTransformsRef
-    && prev.sourceObject === next.sourceObject
+    && prev.sourceObjectRef === next.sourceObjectRef
     && prev.sourceObjectVersion === next.sourceObjectVersion
     && prev.extraSourcesKey === next.extraSourcesKey
-    && prev.skipSourceZBounds === next.skipSourceZBounds
     && prev.y === next.y
     && prev.otherClipY === next.otherClipY
     && prev.color === next.color

@@ -20,6 +20,7 @@ import { resolveConeAxisPolicy } from '@/supports/PlacementLogic/ConeAxisPolicy'
 import { calculateDiskThickness } from '@/supports/SupportPrimitives/ContactDisk/contactDiskUtils';
 import type { SupportTipProfile } from '@/supports/SupportPrimitives/ContactCone/types';
 import { NumberInput } from '@/components/ui/NumberInput';
+import { assignFields } from '@/utils/compilerControlFlow';
 
 // Define the shape of our captured config
 interface CapturedConfig {
@@ -305,7 +306,7 @@ function PreviewContent({
     manualOverride?: { data: Partial<CapturedConfig>; category: 'camera' | 'support'; timestamp: number } | null;
     autoCameraEnabled: boolean;
 }) {
-    const { camera } = useThree();
+    const { camera, invalidate } = useThree();
     const settings = React.useSyncExternalStore(subscribeToSettings, getSettingsSnapshot, getSettingsSnapshot);
     const previewState = React.useSyncExternalStore(subscribeToAnatomyPreviewState, getAnatomyPreviewState, getAnatomyPreviewState);
     const previewSettings = previewState.hoveredPresetSettings ?? settings;
@@ -404,7 +405,7 @@ function PreviewContent({
         // Camera Updates
         if (manualOverride.category === 'camera' && manualOverride.data.camera) {
             const c = manualOverride.data.camera;
-            if (c.zoom !== undefined) camera.zoom = c.zoom;
+            if (c.zoom !== undefined) assignFields(camera, { zoom: c.zoom });
 
             // Force Z=10 when applying position updates
             if (c.position !== undefined) {
@@ -448,6 +449,9 @@ function PreviewContent({
     useFrame((state, delta) => {
         if (!autoCameraEnabled) return;
         if (!isAnimating) return;
+        // Demand rendering: keep frames coming only while the auto-camera is
+        // actually interpolating.
+        invalidate();
 
         // If user starts dragging/orbiting, stop the auto-animator
         if (isUserInteractingRef.current) {
@@ -591,7 +595,7 @@ function PreviewContent({
 
         // 3. Animate Zoom
         if (Math.abs(camera.zoom - finalZoom) > eps) {
-            camera.zoom = THREE.MathUtils.lerp(camera.zoom, finalZoom, lerpFactor);
+            assignFields(camera, { zoom: THREE.MathUtils.lerp(camera.zoom, finalZoom, lerpFactor) });
             camera.updateProjectionMatrix();
             zoomFinished = false;
         }
@@ -601,7 +605,7 @@ function PreviewContent({
             // Explicit Snap to target values to prevent residual floating point jitter
             camera.position.set(...finalPosition);
             if (orbitRef.current) orbitRef.current.target.set(...finalTarget);
-            camera.zoom = finalZoom;
+            assignFields(camera, { zoom: finalZoom });
             camera.updateProjectionMatrix();
 
             setIsAnimating(false);
@@ -649,7 +653,7 @@ function PreviewContent({
             }
 
             if (ANATOMY_CONFIG.camera.type === 'orthographic') {
-                camera.zoom = home.zoom;
+                assignFields(camera, { zoom: home.zoom });
             }
 
             camera.updateProjectionMatrix();
@@ -837,6 +841,9 @@ export function SupportAnatomyPreviewCanvas() {
                 />
             )}
             <Canvas
+                // The preview is static except while its auto-camera animates,
+                // so do not run a permanent WebGL frame loop in the sidebar.
+                frameloop={showPreviewTuner ? 'always' : 'demand'}
                 gl={{ alpha: true, antialias: true }}
                 orthographic={ANATOMY_CONFIG.camera.type === 'orthographic'}
                 camera={{

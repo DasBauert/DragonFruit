@@ -1,44 +1,73 @@
-import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useState, useCallback, useEffect, useInsertionEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useLingui } from '@lingui/react';
 import { msg } from '@lingui/core/macro';
 import type { MessageDescriptor } from '@lingui/core';
 import * as THREE from 'three';
-import { loadTauriCore, refineCoarseFaces } from '@/utils/tauriMeshBridge';
-import { solidRemeshFromGeometry, tetSurfaceFromGeometry, type SolidRemeshProgressSink, type SolidRemeshOptions, type TetSurfaceProgressSink, type TetWrapOptions } from '@/utils/meshShrinkwrap';
+import { loadTauriCore } from '@/utils/tauriMeshBridge';
+import {
+  acknowledgeEditInPlace,
+  hasDisplayGeometryInFlight,
+  isDisplayGeometryPending,
+  requestDisplayGeometry,
+  settleDisplayGeometry,
+  settledDisplayGeometry,
+  subscribeDisplayGeometry,
+  wasEditedInPlace,
+} from './displayMesh';
+import { SOLID_REMESH_DEFAULT_OPTIONS, TET_SURFACE_DEFAULT_OPTIONS, solidRemeshFromGeometry, tetSurfaceFromGeometry, type SolidRemeshProgressSink, type SolidRemeshOptions, type TetSurfaceProgressSink, type TetWrapOptions } from '@/utils/meshShrinkwrap';
 import { useLocaleFormat } from '@/hooks/useLocaleFormat';
-import { loadMeshGeometry, loadMeshGeometryFromRange, load3mfGeometryMergedWithSplitData, processGeometry, type GeometryWithBounds, type ProcessGeometryOptions } from '@/hooks/useStlGeometry';
+import { loadMeshGeometry, loadMeshGeometryFromRange, load3mfGeometryMergedWithSplitData, processGeometry, skipsNativePassForModelOnly, type GeometryWithBounds, type ProcessGeometryOptions } from '@/hooks/useStlGeometry';
 import type { MeshHealthReport, MeshAnalysisJson, MeshRepairProgressSink } from '@/utils/meshRepair';
 import { loadMeshFromPath } from '@/utils/meshRepair';
 import { computeFlatteningPlanes } from '@/features/placeOnFace/logic/computeFlatteningPlanes';
 import {
   DYNAMIC_PLATE_ORDERING,
   VOXL_PLATE_ORDERING_EXTENSION,
-  plateCascadeOffsetMm,
+  VOXL_PLATE_ORIGIN_EXTENSION,
   readPlateOrdering,
+  readPlateOriginMode,
   type PlateOrdering,
 } from '@/features/scene/plates/plateCascade';
 import {
   computePlateFrames,
+  modelsOnPlate,
+  originModeShift,
+  plateCanBeRemoved,
+  plateCenterFor,
+  plateFrameFor,
   plateLocalRect,
+  relaidPlateShifts,
   resolveModelPlateId as plateIdForModel,
+  withPlateMembership,
+  type PlateFootprint,
   type PlateFrame,
 } from '@/features/scene/plates/plateLayout';
-import { detectObsoleteVoxlVersion, isVoxlBinaryV2, meshChunkStore, parseVoxlBinaryV2, readScenePlates, readSidecarFileBytes, resolveOriginalRefSidecar, VoxlObsoleteVersionError, type VoxlDocumentV1, type VoxlMeshRef, type VoxlMeshRange } from '@/features/scene/voxl';
+import { decodeVoxlBodyChunk, detectObsoleteVoxlVersion, isVoxlBinaryV2, meshChunkStore, parseVoxlBinaryV2, readScenePlates, readSidecarFileBytes, resolveOriginalRefSidecar, VoxlObsoleteVersionError, type VoxlDocumentV1, type VoxlMeshRef, type VoxlMeshRange } from '@/features/scene/voxl';
 import { clearPaintToBase } from '@/components/analysis/MeshPainter';
-import { getSnapshot, loadFromImportFormat, mergeFromImportFormat, reassignAllSupportModelIds, resetStore, setSnapshot as setSupportSnapshot, transformAllSupportsForSingleModel, transformSupportsForModel } from '@/supports/state';
+import { countSupportEntities, getSnapshot, loadFromImportFormat, mergeFromImportFormat, reassignAllSupportModelIds, removeSupportEntitiesForModels, resetStore, setSnapshot as setSupportSnapshot, transformAllSupportsForSingleModel, transformSupportsForModel } from '@/supports/state';
 import { registerDeleteHandler } from '@/features/delete/deleteRegistry';
 import { peekUndo } from '@/history/historyStore';
 import { createTypedHistory } from '@/history/typedHistory';
 import type { ModelTransform } from '@/hooks/useModelTransform';
+import { forgetCenteredPositions } from '@/utils/modelBounds';
+import { releasePrepareMergedSupportsFor } from '@/supports/prepare/mergedSupportCache';
+import { releaseGeometryStorage as releaseGeometryStorageBase } from '@/utils/releaseGeometry';
+import { disposeSpilledSceneSnapshot, hasSpilledSceneSnapshot, modelGeometries, pruneSpilledSceneSnapshots, rehydrateSceneSnapshotPair, spillSceneSnapshotPair, spilledSceneSnapshotBytes } from './sceneSnapshotSpill';
 import type { DragonfruitImportFormat, SupportMode, SupportState } from '@/supports/types';
 import { getBuiltinComplexPluginDefinitions } from '@/features/plugins/builtinComplexPlugins';
 import { getBuiltinComplexPluginFileTypeHandlers } from '@/features/plugins/builtinComplexPluginFileTypeHandlers';
 import type { PluginFileTypeDefinition } from '@/features/plugins/complexPluginContracts';
 import type { PluginFileTypeHandler } from '@/features/plugins/pluginFileTypeBridge';
+import {
+  createSideloadedFileTypeHandler,
+  getSideloadedFileTypesSnapshot,
+  refreshSideloadedContributions,
+  subscribeSideloadedFileTypes,
+} from '@/features/plugins/sideloadedFileTypes';
 import { accelerateGeometry, disposeGeometryBVH } from '@/utils/bvh';
 import { runWithConcurrency } from '@/utils/runWithConcurrency';
 import { logToNativeFile } from '@/utils/nativeLog';
-import { BAKED_OCCLUSION_ATTRIBUTE, DEFAULT_BAKED_OCCLUSION_INTENSITY, bakeOcclusionForGeometry, bumpBakedOcclusionVersion, canBakeOcclusion, isOcclusionUnavailable, setBakedOcclusionIntensity } from '@/features/scene/bakedOcclusion';
+import { BAKED_OCCLUSION_ATTRIBUTE, DEFAULT_BAKED_OCCLUSION_INTENSITY, bakeAndAttachOcclusionForGeometry, bakeOcclusionForGeometry, bumpBakedOcclusionVersion, canBakeOcclusion, canBakeOcclusionAsync, isOcclusionUnavailable, setBakedOcclusionIntensity } from '@/features/scene/bakedOcclusion';
 import { computeProjectedFootprintSize } from '@/utils/modelFootprint';
 import { shelfPack, type ShelfItem } from '@/features/scene/arrange/shelfPack';
 import { eulerFromGlobalEuler, quaternionFromGlobalEuler } from '@/utils/rotation';
@@ -92,15 +121,18 @@ import {
   reportVoxlUnsupportedVersion,
 } from '@/features/scene/sceneImportMessages';
 import { duplicatedModelName, pastedModelName } from '@/features/scene/modelCopyNames';
+import { dissolveLoneLinkGroups } from '@/features/scene/linkGroups';
 import {
   repairCancelledMessage,
   repairedModelsMessage,
   remeshedMessage,
+  remeshFailedMessage,
   repairFailedForModelMessage,
   repairFailedMessage,
   repairStoppedMessage,
   tetSurfacedMessage,
   shrinkWrappedMessage,
+  shrinkWrapFailedMessage,
 } from '@/features/scene/meshRepairMessages';
 import {
   addPlateLabel,
@@ -109,6 +141,7 @@ import {
   deleteModelLabel,
   deleteModelsLabel,
   deletePlateLabel,
+  renamePlateLabel,
   deleteSupportsForModelLabel,
   deleteSupportsForModelsLabel,
   duplicateModelLabel,
@@ -116,6 +149,7 @@ import {
   hideModelLabel,
   linkModelsLabel,
   MARK_AS_MODEL_LABEL,
+  ASSIGN_MATERIAL_LABEL,
   MARK_AS_SUPPORT_LABEL,
   mergeSupportsLabel,
   pasteModelLabel,
@@ -137,7 +171,7 @@ import {
   unlinkModelsLabel,
 } from '@/features/scene/sceneHistoryLabels';
 import { registerMeshForAutoBrace, unregisterMeshForAutoBrace } from '@/supports/autoBracing/meshGeometryStore';
-import { buildModelEdgeGeometry } from '@/hooks/useStlGeometry';
+import { MODEL_EDGE_OVERLAY_ENABLED, buildModelEdgeGeometry, displayGeometryOf } from '@/hooks/useStlGeometry';
 import { MESH_SHADER_TYPES, type MatcapVariant, type MeshShaderType } from '@/features/shaders/mesh';
 import {
   getSavedWorkspaceCameraSettings,
@@ -164,8 +198,11 @@ import {
   getMaterialProfilesForPrinter,
   getProfileStoreSnapshot,
   getProfileStoreServerSnapshot,
+  addPrinterProfileFromPresetIfAvailable,
   importPrinterBundle,
+  importSceneMaterials,
   setActivePrinterProfile,
+  updatePrinterProfile,
   subscribeToProfileStore,
 } from '@/features/profiles/profileStore';
 import {
@@ -216,6 +253,26 @@ type PersistedMeshAppearance = {
 };
 
 /**
+ * Run `cb` once the browser is idle, or on a short timer in a runtime without an idle
+ * callback (Safari, Node).
+ */
+function scheduleWhenIdle(cb: () => void, timeoutMs: number): void {
+  const idleWindow: { requestIdleCallback?: Window['requestIdleCallback'] } | undefined =
+    typeof window === 'undefined' ? undefined : window;
+  if (typeof idleWindow?.requestIdleCallback === 'function') {
+    idleWindow.requestIdleCallback(cb, { timeout: timeoutMs });
+  } else {
+    setTimeout(cb, 16);
+  }
+}
+
+/** The parts of a support that widen its footprint, read off any support type. */
+type FootprintPoint = { x: number; y: number; z: number };
+type FootprintJoint = { pos?: FootprintPoint; diameter?: number };
+type FootprintSegment = { diameter: number; topJoint?: FootprintJoint; bottomJoint?: FootprintJoint };
+type FootprintContact = { pos?: FootprintPoint; contactDiameterMm?: number; profile?: { contactDiameterMm?: number } };
+
+/**
  * Ambient-occlusion bakes in flight at once (see the scheduling comment in the
  * bake effect). Each command is internally parallel across vertices, so this is
  * about hiding the serial phases — weld, tree build, IPC — of one model behind
@@ -228,8 +285,8 @@ const AO_BAKE_CONCURRENCY = 2;
  *
  * Was two, on the reasoning that each build is a native round trip whose serial
  * phases want overlapping. Measured on the 13-model scene, two left both workers
- * stalled: the native load is only 0.17-0.25 s (`[load_mesh_bytes] parsed, refined
- * and encoded in …`) while the round trip a build waits on is 1.4-2.3 s, because
+ * stalled: the native load is only 0.17-0.25 s (`[load_mesh_bytes] parsed and
+ * encoded in …`, measured when it also refined) while the round trip a build waits on is 1.4-2.3 s, because
  * the wire (65-81 MB a model at ~125 MB/s) and the *single main thread* that
  * decodes, accelerates and computes planes for each model are shared resources. A
  * build's own work is ~1.2 s of that, so the rest is one worker waiting for the
@@ -283,6 +340,10 @@ const SCENE_HISTORY_MAX_SNAPSHOTS = 200;
 // can retain far more memory per snapshot than typical small edits, so the
 // flat count cap alone can leave a lot of stale geometry pinned alive.
 const SCENE_HISTORY_MAX_ESTIMATED_GEOMETRY_BYTES = 300 * 1024 * 1024;
+// A clear spills the scene's whole geometry — hundreds of MB to a few GB — so
+// the scratch store needs its own ceiling: the RAM budget above never sees a
+// spilled snapshot's bytes, and a long session would otherwise fill the disk.
+const SCENE_HISTORY_MAX_SPILLED_BYTES = 4 * 1024 * 1024 * 1024;
 // Modifier edits of the same kind on the same model this close together are one
 // step: the panels' number fields report every keystroke and every wheel notch.
 const MODIFIER_HISTORY_MERGE_WINDOW_MS = 1000;
@@ -297,7 +358,7 @@ const sceneHistory = createTypedHistory<SceneHistoryPayloadMap>({
   [SCENE_MODELS_SNAPSHOT_APPLY]: SCENE_CHANGE_LABEL,
 });
 
-type SceneSnapshot = {
+export type SceneSnapshot = {
   models: LoadedModel[];
   activeModelId: string | null;
   selectedModelIds: string[];
@@ -323,6 +384,8 @@ type SceneSnapshot = {
 type SceneSnapshotCaptureOptions = {
   includeSupportState?: boolean;
   supportStateOverride?: SupportState;
+  /** The override is already an owned snapshot and must not be cloned again. */
+  supportStateOwned?: boolean;
   /** Record the plate list on this snapshot, for the entries that change it. */
   plates?: ScenePlate[];
   activePlateId?: string;
@@ -340,9 +403,26 @@ type TransformHistorySupportSnapshotOptions = {
   includeSupportState?: boolean;
 };
 
-type SceneSnapshotPair = {
+/**
+ * One model whose supports were moved with it, recorded instead of a copy of the
+ * whole support store. A transform rewrites positions by a delta, so undo is the
+ * same call with the ends swapped; cloning ~20k entities twice per drag bell was
+ * the single biggest cost of committing a move.
+ */
+export type SupportTransformMove = {
+  modelId: string;
+  from: ModelTransform;
+  to: ModelTransform;
+};
+
+export type SceneSnapshotPair = {
   before: SceneSnapshot;
   after: SceneSnapshot;
+  /**
+   * Present on a pure transform step: the pair carries no support state, and the
+   * history handler replays these transforms instead (inverse on undo).
+   */
+  supportMoves?: SupportTransformMove[];
 };
 
 const sceneSnapshotRegistry = new Map<string, SceneSnapshotPair>();
@@ -455,7 +535,9 @@ function captureSceneSnapshot(
     printerProfileId,
     ...(includeSupportState
       ? {
-          supportState: clonePlainData(supportStateOverride ?? getSnapshot()),
+          supportState: options?.supportStateOwned && supportStateOverride
+            ? supportStateOverride
+            : clonePlainData(supportStateOverride ?? getSnapshot()),
         }
       : {}),
     ...(options?.plates
@@ -465,6 +547,71 @@ function captureSceneSnapshot(
         }
       : {}),
   };
+}
+
+/**
+ * `BODY` chunk (VOXL V3.4) → one geometry per split 3MF body, in the merged
+ * model's own space. The binary layout lives in `decodeVoxlBodyChunk`; this adds
+ * what the scene needs from a geometry.
+ */
+async function decodeBodyChunk(bytes: Uint8Array, targetCenter: { x: number; y: number; z: number }): Promise<GeometryWithBounds[]> {
+  const decoded = decodeVoxlBodyChunk(bytes);
+  // The bodies were captured in the merged mesh's space at save time. Loading
+  // re-processes that mesh (centring, normalising Y), which translates it; the
+  // bodies carry no such pass, so they move by the same delta.
+  const dx = targetCenter.x - decoded.center.x;
+  const dy = targetCenter.y - decoded.center.y;
+  const dz = targetCenter.z - decoded.center.z;
+  const bodies: GeometryWithBounds[] = [];
+  for (const body of decoded.bodies) {
+    if (dx !== 0 || dy !== 0 || dz !== 0) {
+      for (let i = 0; i + 2 < body.positions.length; i += 3) {
+        body.positions[i] += dx;
+        body.positions[i + 1] += dy;
+        body.positions[i + 2] += dz;
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(body.positions, 3));
+    if (body.index) geometry.setIndex(new THREE.BufferAttribute(body.index, 1));
+    geometry.computeVertexNormals();
+    geometry.computeBoundingBox();
+    // The occlusion bake is geometry state, not container state. Without it the
+    // shader reads an empty attribute as 0 and every body renders darker than it
+    // did when it was imported; a plain web build cannot bake, so it gets a flat
+    // 1 (no occlusion) rather than black.
+    const baked = await bakeAndAttachOcclusionForGeometry(geometry);
+    if (!baked && !geometry.getAttribute(BAKED_OCCLUSION_ATTRIBUTE)) {
+      const flat = new Float32Array(geometry.getAttribute('position')?.count ?? 0).fill(1);
+      geometry.setAttribute(BAKED_OCCLUSION_ATTRIBUTE, new THREE.BufferAttribute(flat, 1));
+    }
+    const bbox = geometry.boundingBox ? geometry.boundingBox.clone() : new THREE.Box3();
+    bodies.push({
+      geometry,
+      bbox,
+      center: bbox.getCenter(new THREE.Vector3()),
+      size: bbox.getSize(new THREE.Vector3()),
+      flatteningPlanes: [],
+    });
+  }
+  return bodies;
+}
+
+/**
+ * The material an imported model starts with on a multi-tank printer: the resin in
+ * Tank 1. A model must always name a material there — an unassigned one would print
+ * in no tank at all.
+ */
+function resolveMultiTankImportDefault(): { materialProfileId: string; materialColor?: string } | null {
+  const printer = getActivePrinterProfile();
+  if (printer?.materialMode !== 'multiTank') return null;
+
+  const tankMaterialId = (printer.tankMaterials ?? []).find((id) => typeof id === 'string' && id.length > 0);
+  if (!tankMaterialId) return null;
+
+  const material = getMaterialProfilesForPrinter(printer.id).find((entry) => entry.id === tankMaterialId);
+  if (!material) return null;
+  return { materialProfileId: material.id, materialColor: material.color };
 }
 
 /** Repaints a model's vertex colours, when it has any, to a flat `color`. */
@@ -481,6 +628,12 @@ function paintModelBaseColor(model: LoadedModel, color: string): void {
 function hasSupportsForModel(modelId: string, supportState: SupportState): boolean {
   const supportIds = getSupportsForModel(supportState, modelId);
   return Object.values(supportIds).some((ids) => ids.length > 0);
+}
+
+/** What the beds were laid out with, when it is not the current footprint or ordering. */
+interface PlateRelayoutOptions {
+  laidOut?: PlateFootprint;
+  wasOrdering?: PlateOrdering;
 }
 
 /**
@@ -517,6 +670,171 @@ function estimateGeometryBytes(geometry: THREE.BufferGeometry): number {
   return total;
 }
 
+let liveModelsProvider: (() => LoadedModel[]) | null = null;
+let extraRetainedGeometriesProvider: (() => Iterable<THREE.BufferGeometry>) | null = null;
+
+function installLiveModelsProvider(provider: (() => LoadedModel[]) | null): void {
+  liveModelsProvider = provider;
+}
+
+function installExtraRetainedGeometries(provider: (() => Iterable<THREE.BufferGeometry>) | null): void {
+  extraRetainedGeometriesProvider = provider;
+}
+
+/**
+ * Releases everything a geometry owns, not just its GPU buffers. `dispose()`
+ * alone leaves the typed arrays reachable while any stale fiber, render list or
+ * module cache still points at the geometry — which is what kept a cleared scene
+ * resident. Attributes are dropped too, so those references become cheap.
+ */
+function releaseGeometryStorage(geometry: THREE.BufferGeometry): void {
+  forgetCenteredPositions(geometry);
+  releaseGeometryStorageBase(geometry);
+}
+
+/**
+ * Disposes the geometry a history pair owned once no snapshot, live model or
+ * clipboard still references it. Deleting a registry entry alone leaves the
+ * renderer's attribute buffers and the mesh arrays resident for the rest of the
+ * session, which is why an emptied scene used to keep its whole RAM footprint.
+ *
+ * The release runs on an idle callback and re-checks the retained set there:
+ * the frame that stopped drawing these geometries must finish first, and an
+ * undo that lands in between puts one of them back in the scene.
+ */
+function disposeEvictedSnapshot(pair: SceneSnapshotPair): void {
+  const candidates = new Set<THREE.BufferGeometry>();
+  for (const model of pair.before.models) modelGeometries(model).forEach((geometry) => candidates.add(geometry));
+  for (const model of pair.after.models) modelGeometries(model).forEach((geometry) => candidates.add(geometry));
+  if (candidates.size === 0) return;
+
+  const release = () => {
+    const retained = retainedSnapshotGeometries('');
+    for (const geometry of candidates) {
+      if (retained.has(geometry)) continue;
+      releaseGeometryStorage(geometry);
+    }
+  };
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(release, { timeout: 500 });
+  } else {
+    setTimeout(release, 50);
+  }
+}
+
+/** Geometry another snapshot, a live model or the clipboard still needs. */
+function retainedSnapshotGeometries(
+  excludeKey: string,
+  liveModels?: readonly LoadedModel[],
+  includeSceneProvider = true,
+): Set<THREE.BufferGeometry> {
+  const retained = new Set<THREE.BufferGeometry>();
+  for (const [key, pair] of sceneSnapshotRegistry) {
+    if (key === excludeKey) continue;
+    pair.before.models.forEach((model) => modelGeometries(model).forEach((geometry) => retained.add(geometry)));
+    pair.after.models.forEach((model) => modelGeometries(model).forEach((geometry) => retained.add(geometry)));
+  }
+  // The caller's list is the scene the action is about to commit; the provider
+  // is whatever is drawn RIGHT NOW. A spill awaits disk writes, so an undo can
+  // land in between — both sets have to be treated as live.
+  for (const model of liveModels ?? []) {
+    modelGeometries(model).forEach((geometry) => retained.add(geometry));
+  }
+  if (includeSceneProvider) {
+    for (const model of liveModelsProvider?.() ?? []) {
+      modelGeometries(model).forEach((geometry) => retained.add(geometry));
+    }
+  }
+  for (const geometry of extraRetainedGeometriesProvider?.() ?? []) retained.add(geometry);
+  return retained;
+}
+
+/**
+ * Moves a snapshot's geometry to the scratch store. `liveModels` is the set that
+ * will be standing after the action that pushed the pair; pass it explicitly when
+ * the ref has not committed yet (a delete), or the deleted meshes still look live
+ * and nothing is released.
+ *
+ * Selection uses that list ALONE: React has not committed the delete when the
+ * pair is pushed, so the scene provider still reports the deleted models as
+ * live. The release predicate is a different question — by the time the arrays
+ * are dropped the commit has landed, and an undo may have restored them — so it
+ * asks the live scene again.
+ */
+async function spillSceneSnapshotKey(key: string, liveModels?: readonly LoadedModel[]): Promise<boolean> {
+  const pair = sceneSnapshotRegistry.get(key);
+  if (!pair || hasSpilledSceneSnapshot(key)) return false;
+  const retainedAtSpill = retainedSnapshotGeometries(key, liveModels, liveModels === undefined);
+  const spilled = await spillSceneSnapshotPair(
+    key,
+    pair,
+    (geometry) => !retainedAtSpill.has(geometry),
+    (geometry) => !retainedSnapshotGeometries(key).has(geometry),
+  );
+  if (spilled && !sceneSnapshotRegistry.has(key)) disposeSpilledSceneSnapshot(key);
+  if (spilled) trimSpilledSnapshots();
+  return spilled;
+}
+
+let spillingSnapshots = false;
+
+/**
+ * Evicts the oldest spilled snapshot while the scratch store is over its
+ * ceiling. Its file goes with it; the history entry that pointed at it becomes
+ * unrecoverable, exactly like a RAM eviction.
+ */
+function trimSpilledSnapshots(): void {
+  while (sceneSnapshotOrder.length > 1 && spilledSceneSnapshotBytes() > SCENE_HISTORY_MAX_SPILLED_BYTES) {
+    const key = sceneSnapshotOrder.find((candidate) => hasSpilledSceneSnapshot(candidate));
+    if (!key) return;
+    const index = sceneSnapshotOrder.indexOf(key);
+    if (index >= 0) sceneSnapshotOrder.splice(index, 1);
+    sceneSnapshotRegistry.delete(key);
+    disposeSpilledSceneSnapshot(key);
+  }
+}
+
+/**
+ * Keeps the in-RAM history inside its budget by moving the oldest snapshots to
+ * the scratch store. Undo remains available; the geometry is re-read on demand.
+ */
+async function spillSnapshotsOverBudget(): Promise<void> {
+  if (spillingSnapshots) return;
+  spillingSnapshots = true;
+  try {
+    while (
+      sceneSnapshotOrder.length > 1
+      && estimateSceneSnapshotRegistryBytes() > SCENE_HISTORY_MAX_ESTIMATED_GEOMETRY_BYTES
+    ) {
+      const key = sceneSnapshotOrder.find((candidate) => (
+        sceneSnapshotRegistry.has(candidate) && !hasSpilledSceneSnapshot(candidate)
+      ));
+      if (!key) break;
+      const spilled = await spillSceneSnapshotKey(key);
+      if (!spilled) break;
+    }
+  } finally {
+    spillingSnapshots = false;
+  }
+  trimSpilledSnapshots();
+}
+
+/**
+ * Rough bytes of a snapshot's support state.
+ *
+ * The pair owns a deep copy (`clonePlainData`), and a supported plate is tens of
+ * thousands of entities — measured at ~14 MB for the 20-model VFX scene. Without
+ * this the ~300 MB budget never sees them: 200 entries of a supported plate are
+ * retained with nothing accounting for their cost. Spilling a pair clears its
+ * support states too, so the budget drives them out rather than destroying undo.
+ */
+const SUPPORT_ENTITY_BYTES = 700;
+function estimateSnapshotSupportBytes(snapshot: SceneSnapshot): number {
+  const state = snapshot.supportState;
+  if (!state) return 0;
+  return countSupportEntities(state) * SUPPORT_ENTITY_BYTES;
+}
+
 // Counts each distinct BufferGeometry ONCE, because that is what the process
 // actually holds: cloneLoadedModel is a shallow clone, so every snapshot that
 // didn't change the mesh shares the same geometry object. A move stores two
@@ -527,18 +845,31 @@ function estimateGeometryBytes(geometry: THREE.BufferGeometry): number {
 // threw away undo entries that cost nothing -- their scene snapshots went with
 // them, and undoing those actions was silently declined and discarded. Only
 // geometry a step genuinely creates (a cut, a hollow) adds to the total now.
+//
+// Support states are the exception: each pair owns its own copy, so they count
+// once per half.
 function estimateSceneSnapshotRegistryBytes(): number {
   const counted = new Set<THREE.BufferGeometry>();
+  const live = new Set<THREE.BufferGeometry>();
+  for (const model of liveModelsProvider?.() ?? []) {
+    for (const geometry of modelGeometries(model)) live.add(geometry);
+  }
   let total = 0;
   const add = (model: LoadedModel) => {
-    const geometry = model.geometry.geometry;
-    if (counted.has(geometry)) return;
-    counted.add(geometry);
-    total += estimateGeometryBytes(geometry);
+    for (const geometry of modelGeometries(model)) {
+      // A mesh the scene is drawing right now is not history cost: the budget is
+      // there to bound what only the undo stack holds. Counting the live plate
+      // kept the estimate permanently over budget, so every commit tried to spill
+      // and none of it could ever be released.
+      if (counted.has(geometry) || live.has(geometry)) continue;
+      counted.add(geometry);
+      total += estimateGeometryBytes(geometry);
+    }
   };
   for (const pair of sceneSnapshotRegistry.values()) {
     pair.before.models.forEach(add);
     pair.after.models.forEach(add);
+    total += estimateSnapshotSupportBytes(pair.before) + estimateSnapshotSupportBytes(pair.after);
   }
   return total;
 }
@@ -559,7 +890,12 @@ function storeSceneSnapshotPair(pair: SceneSnapshotPair): string {
 
   while (sceneSnapshotOrder.length > SCENE_HISTORY_MAX_SNAPSHOTS) {
     const removed = sceneSnapshotOrder.shift();
-    if (removed) sceneSnapshotRegistry.delete(removed);
+    if (removed) {
+      const evicted = sceneSnapshotRegistry.get(removed);
+      sceneSnapshotRegistry.delete(removed);
+      disposeSpilledSceneSnapshot(removed);
+      if (evicted) disposeEvictedSnapshot(evicted);
+    }
   }
 
   // Always keep at least one snapshot so undo of the most recent action
@@ -569,9 +905,15 @@ function storeSceneSnapshotPair(pair: SceneSnapshotPair): string {
     && estimateSceneSnapshotRegistryBytes() > SCENE_HISTORY_MAX_ESTIMATED_GEOMETRY_BYTES
   ) {
     const removed = sceneSnapshotOrder.shift();
-    if (removed) sceneSnapshotRegistry.delete(removed);
+    if (removed) {
+      const evicted = sceneSnapshotRegistry.get(removed);
+      sceneSnapshotRegistry.delete(removed);
+      disposeSpilledSceneSnapshot(removed);
+      if (evicted) disposeEvictedSnapshot(evicted);
+    }
   }
 
+  void spillSnapshotsOverBudget();
   return key;
 }
 
@@ -840,16 +1182,26 @@ function writeRecentOpenedFilesToLocalStorage(entries: RecentOpenedFileEntry[]):
   }
 }
 
-function sanitizeImportedModelDisplayName(rawName: string): string {
-  const trimmed = rawName.trim();
-  if (!trimmed) return 'model';
+/** Extensions stripped from an imported display name, longest first so `.stl.gz` goes before `.gz`. */
+const IMPORTED_NAME_EXTENSIONS = ['.chitubox', '.ctp', '.3mf', '.stl', '.obj', '.ply', '.lys'];
 
-  let base = trimmed;
-  while (true) {
-    const dotIndex = base.lastIndexOf('.');
-    if (dotIndex <= 0) break;
-    base = base.slice(0, dotIndex).trim();
-    if (!base) return 'model';
+function sanitizeImportedModelDisplayName(rawName: string): string {
+  let base = rawName.trim();
+  if (!base) return 'model';
+
+  // Only known extensions come off, repeatedly for a doubled one ("part.stl.stl").
+  // A dot in the name itself is kept: a model called "lid_v1.2" is not "lid_v1".
+  for (let stripped = true; stripped;) {
+    stripped = false;
+    for (const extension of IMPORTED_NAME_EXTENSIONS) {
+      if (base.length <= extension.length) continue;
+      if (!base.toLowerCase().endsWith(extension)) continue;
+      const next = base.slice(0, -extension.length).trim();
+      if (!next) return 'model';
+      base = next;
+      stripped = true;
+      break;
+    }
   }
 
   return base;
@@ -937,6 +1289,8 @@ type PluginSceneImportPayload = {
   objName?: string;
   supportData?: DragonfruitImportFormat | null;
   meshModifiers?: ModelMeshModifiers;
+  /** The plugin built a model-only mesh and supplied supports separately. */
+  skipClassification?: boolean;
 };
 
 function toFiniteNumber(value: unknown): number | null {
@@ -1009,6 +1363,7 @@ function normalizePluginSceneImportPayload(payload: unknown): PluginSceneImportP
     objName?: unknown;
     supportData?: unknown;
     meshModifiers?: unknown;
+    skipClassification?: unknown;
   };
 
   if (!(source.geometry instanceof THREE.BufferGeometry)) return null;
@@ -1047,6 +1402,7 @@ function normalizePluginSceneImportPayload(payload: unknown): PluginSceneImportP
       : undefined,
     supportData: asDragonfruitImportFormat(source.supportData),
     meshModifiers,
+    skipClassification: source.skipClassification === true,
   };
 }
 
@@ -1089,13 +1445,37 @@ export interface LoadedModel {
    *  models for each entry — instant, no reprocessing needed. */
   splitBodies?: GeometryWithBounds[];
   meshModifiers?: ModelMeshModifiers;
-  ignoreAutoLift?: boolean;
-  manualZMoveOverride?: boolean;
+  /**
+   * The model follows the scene's lift distance after transforms. Off means the
+   * model keeps the bottom it was placed at, which is what a project saved before
+   * this flag existed restores to.
+   */
+  autoLift?: boolean;
+  /** The bottom auto-lift returns this model to when it is turned off. */
+  liftRestoreMm?: number;
   isSupportGeometry?: boolean;
   linkGroupId?: string;
+  /**
+   * The material this model prints in, when the printer has more than one tank.
+   * Absent means the plate's own material (the single active profile).
+   */
+  materialProfileId?: string;
+  /**
+   * The mesh colour the model had before a material assignment recoloured it, so
+   * clearing the assignment can give that colour back.
+   */
+  materialBaseColor?: string;
+  /**
+   * Material assigned to each body of a multi-body 3MF, aligned with
+   * `splitBodies`. `undefined` at an index means the body prints in the model's
+   * own material. Bodies stay in the model — assigning does not split it.
+   */
+  bodyMaterialProfileIds?: Array<string | undefined>;
+  /** Resolved colour per body, aligned with `splitBodies`. */
+  bodyColors?: Array<string | undefined>;
 }
 
-import { deleteSupportsForModel, getSupportsForModel, type ModelSupportIds } from '@/supports/PlacementLogic/SupportModelLinker';
+import { getSupportsForModel, type ModelSupportIds } from '@/supports/PlacementLogic/SupportModelLinker';
 import { contactEndpointsFor, MODEL_ID_COLLECTION_KEYS, SUPPORT_COLLECTION_KEYS, SUPPORT_TYPES } from '@/supports/supportTypeRegistry';
 import { beginSupportStateBatch, endSupportStateBatch } from '@/supports/state';
 import {
@@ -1113,8 +1493,9 @@ import { computeRaftOuterBoundary } from '@/supports/Rafts/Crenelated/geometry/c
 import type { SupportBaseCircle } from '@/supports/Rafts/Crenelated/RaftTypes';
 import { getImportDefaultsRaftPatch, getSavedImportDefaultsSettings } from '@/features/scene/importDefaultsPreferences';
 import { readNativeFileSize } from '@/utils/pluginNetworkBridge';
+import { perfMark, perfMeasure } from '@/utils/perfProbe';
 import { clonePlainData } from '@/utils/plainDataClone';
-import { DEFAULT_LIFT_DISTANCE_MM } from '@/features/transform/liftDefaults';
+import { attempt, attemptAsync, withCleanup, withCleanupAsync } from '@/utils/compilerControlFlow';
 
 type ImportProgressState = {
   active: boolean;
@@ -1278,9 +1659,20 @@ export type ObsoleteVoxlScenePrompt = {
  * packed for another printer lands on the wrong ones, and if that printer is the
  * bigger the plates do not fit here at all.
  */
+export type MissingPrinterPluginPrompt = {
+  printerName?: string;
+  pluginName: string;
+};
+
 export type PrinterMismatchPrompt = {
   /** The printer the scene carries, whole, so switching can add it when it is missing here. */
   bundle: VoxlPrinterBundle;
+  /** Material profiles the scene references, adopted once its printer is chosen. */
+  materials?: unknown[];
+  /** The scene names a tank material for models or bodies. */
+  sceneUsesMultiTankMaterials?: boolean;
+  /** Material mode of the profile selected now, so the dialog can warn about losing it. */
+  currentMaterialMode?: string;
   /** The printer's name as the bundle carries it; absent when it has none. */
   recordedName?: string;
   recordedBuildVolumeMm: { width: number; depth: number; height: number };
@@ -1294,6 +1686,12 @@ export type PrinterMismatchPrompt = {
   installedProfileId: string | null;
   /** Whether the selected printer is smaller on some axis, so nothing fits as packed. */
   currentIsSmaller: boolean;
+  /** Whether the selected printer already has every material the scene references. */
+  currentHasRequiredMaterials: boolean;
+  /** The plugin that contributes the recorded printer, when it is not installed. */
+  missingPlugin?: { id: string; name: string };
+  /** Models this import created, so a geometry-only answer can strip their material refs. */
+  importedModelIds: string[];
 };
 
 type MeshRepairConfirmChoice = 'repair' | 'repair_parts' | 'load_as_is' | 'cancel_import';
@@ -1310,6 +1708,10 @@ type ModelClipboardEntry = {
   supportClipboard: SupportClipboardPayload | null;
   isSupportGeometry?: boolean;
   linkGroupId?: string;
+  materialProfileId?: string;
+  materialBaseColor?: string;
+  bodyMaterialProfileIds?: Array<string | undefined>;
+  bodyColors?: Array<string | undefined>;
 };
 
 // ---------------------------------------------------------------------------
@@ -1391,6 +1793,7 @@ function scheduleChunkStoreSweep(getModels: () => LoadedModel[]): void {
   }, 1_500);
 }
 
+
 export function useSceneCollectionManager(options?: {
   /**
    * Called when the plate's lock refuses a gesture, so the caller can say so. The
@@ -1402,6 +1805,18 @@ export function useSceneCollectionManager(options?: {
 }) {
   const { _ } = useLingui();
   const fmt = useLocaleFormat();
+
+  // Extensions contributed by installed .dfplugin packages. Empty in the web
+  // build, and refreshed after an install or removal in Settings.
+  const sideloadedFileTypes = useSyncExternalStore(
+    subscribeSideloadedFileTypes,
+    getSideloadedFileTypesSnapshot,
+    getSideloadedFileTypesSnapshot,
+  );
+
+  useEffect(() => {
+    void refreshSideloadedContributions();
+  }, []);
 
   type ScenePluginImportEntry = {
     pluginId: string;
@@ -1427,8 +1842,13 @@ export function useSceneCollectionManager(options?: {
         }
       }
     }
+    for (const fileType of sideloadedFileTypes) {
+      if (fileType.isSceneFile && normalized.endsWith(fileType.extension)) {
+        return fileType.extension;
+      }
+    }
     return null;
-  }, []);
+  }, [sideloadedFileTypes]);
 
   const scenePluginImportHandlersByExtension = useMemo(() => {
     const handlersByPluginId = new Map(
@@ -1453,8 +1873,23 @@ export function useSceneCollectionManager(options?: {
       }
     }
 
+    // Sideloaded packages register at runtime, so they are appended after the
+    // generated entries and never shadow a compiled-in extension.
+    for (const fileType of sideloadedFileTypes) {
+      if (!fileType.isSceneFile || out.has(fileType.extension)) continue;
+      out.set(fileType.extension, {
+        pluginId: fileType.pluginId,
+        fileType: {
+          fileExtension: fileType.extension,
+          displayName: fileType.displayName,
+          isSceneFile: true,
+        },
+        handler: createSideloadedFileTypeHandler(fileType),
+      });
+    }
+
     return out;
-  }, []);
+  }, [sideloadedFileTypes]);
 
   const waitForUiYield = useCallback(
     () => new Promise<void>((resolve) => {
@@ -1464,6 +1899,21 @@ export function useSceneCollectionManager(options?: {
   );
 
   const [models, setModels] = useState<LoadedModel[]>([]);
+  const modelsRef = useRef<LoadedModel[]>([]);
+  const activeModelIdRef = useRef<string | null>(null);
+  const selectedModelIdsRef = useRef<string[]>([]);
+  // Whether the most recently loaded .voxl was the chunked 3.1 layout. Read by
+  // the import/export manager right after a load to seed the scene's save-format
+  // so autosave preserves an old file's format without ever downgrading a 3.1
+  // one. Defaults to true (newest) for non-voxl / fresh scenes.
+  const lastLoadedVoxlFormatChunkedRef = useRef<boolean>(true);
+  useEffect(() => {
+    installLiveModelsProvider(() => modelsRef.current);
+    return () => installLiveModelsProvider(null);
+  }, []);
+  useEffect(() => {
+    void pruneSpilledSceneSnapshots(new Set(sceneSnapshotRegistry.keys()));
+  }, []);
   const [activeModelId, setActiveModelId] = useState<string | null>(null);
   const [selectedModelIds, setSelectedModelIds] = useState<string[]>([]);
   /**
@@ -1482,7 +1932,12 @@ export function useSceneCollectionManager(options?: {
    */
   const [plateViewRunId, setPlateViewRunId] = useState(0);
   const activePlateIdRef = useRef(activePlateId);
-  activePlateIdRef.current = activePlateId;
+  // The refs below mirror the latest render for callbacks that run before the next one.
+  // They are written at the start of the commit, ahead of every effect, rather than
+  // during render, which the React Compiler refuses (#941).
+  useInsertionEffect(() => {
+    activePlateIdRef.current = activePlateId;
+  });
 
   const activePlate = plates.find((plate) => plate.id === activePlateId) ?? plates[0];
   /**
@@ -1490,9 +1945,10 @@ export function useSceneCollectionManager(options?: {
    * save records as the single-plate shorthand.
    */
   const plateName = activePlate?.name ?? '';
+  // `renamePlate` is defined further down, beside the other plate edits, and pushes the history.
+  const renamePlateRef = useRef<(plateId: string, name: string) => void>(() => {});
   const setPlateName = useCallback((name: string) => {
-    const target = activePlateIdRef.current;
-    setPlates((prev) => prev.map((plate) => (plate.id === target ? { ...plate, name } : plate)));
+    renamePlateRef.current(activePlateIdRef.current, name);
   }, []);
   /**
    * Which plates refuse edits. A lock, not a document field: it is about the
@@ -1503,7 +1959,9 @@ export function useSceneCollectionManager(options?: {
    */
   const [lockedPlateIds, setLockedPlateIds] = useState<string[]>([]);
   const lockedPlateIdsRef = useRef<string[]>([]);
-  lockedPlateIdsRef.current = lockedPlateIds;
+  useInsertionEffect(() => {
+    lockedPlateIdsRef.current = lockedPlateIds;
+  });
   const plateLocked = lockedPlateIds.includes(activePlateId);
   const setPlateLocked = useCallback((locked: boolean) => {
     const target = activePlateIdRef.current;
@@ -1514,29 +1972,30 @@ export function useSceneCollectionManager(options?: {
   }, []);
 
   const platesRef = useRef<ScenePlate[]>(plates);
-  platesRef.current = plates;
+  useInsertionEffect(() => {
+    platesRef.current = plates;
+  });
   /**
-   * The plate resolver, in a ref because the guards and transform writers are
-   * declared above it and must read the live one rather than a stale closure.
-   * Until it is assigned, a model keeps whatever membership it already had.
+   * The plate frames, in a ref because the guards and transform writers are
+   * declared above them and must read the live ones rather than a stale closure.
+   * The rules that read them are plateLayout's; until the frames are computed, a
+   * model keeps whatever membership it already had.
    */
-  const resolveModelPlateIdRef = useRef<(model: LoadedModel) => string>(
-    (model) => model.plateId ?? '',
-  );
+  const plateFramesRef = useRef<readonly PlateFrame[]>([]);
   /**
    * The plate a model stands on. A model with no membership is on the scene's
    * first plate, which is what a scene written before plates meant by it.
    */
   const modelPlateId = useCallback(
-    (model: LoadedModel) => resolveModelPlateIdRef.current(model),
+    (model: LoadedModel) => plateIdForModel({ model, frames: plateFramesRef.current }),
     [],
   );
   /** Whether the plate a model stands on refuses edits. */
   const isModelPlateLocked = useCallback((model: LoadedModel) => {
     const locked = lockedPlateIdsRef.current;
     if (locked.length === 0) return false;
-    return locked.includes(resolveModelPlateIdRef.current(model));
-  }, []);
+    return locked.includes(modelPlateId(model));
+  }, [modelPlateId]);
   /** Whether the plate new work would land on refuses edits. */
   const isActivePlateLocked = useCallback(
     () => lockedPlateIdsRef.current.includes(activePlateIdRef.current),
@@ -1573,28 +2032,38 @@ export function useSceneCollectionManager(options?: {
     setPlates((prev) => (prev[0]?.name ? [{ ...prev[0], name: '' }] : prev));
   }, [models.length, plates.length]);
 
-  const modelsRef = useRef<LoadedModel[]>([]);
-  const activeModelIdRef = useRef<string | null>(null);
-  const selectedModelIdsRef = useRef<string[]>([]);
-  // Whether the most recently loaded .voxl was the chunked 3.1 layout. Read by
-  // the import/export manager right after a load to seed the scene's save-format
-  // so autosave preserves an old file's format without ever downgrading a 3.1
-  // one. Defaults to true (newest) for non-voxl / fresh scenes.
-  const lastLoadedVoxlFormatChunkedRef = useRef<boolean>(true);
-  modelsRef.current = models;
-  onBlockedByLockRef.current = options?.onBlockedByLock;
-  activeModelIdRef.current = activeModelId;
-  selectedModelIdsRef.current = selectedModelIds;
+  useInsertionEffect(() => {
+    modelsRef.current = models;
+    onBlockedByLockRef.current = options?.onBlockedByLock;
+    activeModelIdRef.current = activeModelId;
+    selectedModelIdsRef.current = selectedModelIds;
+  });
 
   // Keep the COW chunk store in step with the scene (Ph0.1 sub-phase C).
   // Coalesced and idle-scheduled, so a burst of imports or an Auto-Arrange
   // sweeps once. See `scheduleChunkStoreSweep` for why this is a sweep rather
   // than a hook on every model-producing path.
+  //
+  // The sweep must also run when the scene EMPTIES: the store is keyed by model
+  // id, and skipping the empty case retained every deleted model's compressed
+  // mesh (~150-200 MB on a loaded scene) for the rest of the session. The first
+  // mount is skipped so an empty app does not pay the export module's load.
+  const hasHadModelsRef = useRef(false);
   useEffect(() => {
-    if (models.length === 0) return;
+    if (models.length > 0) hasHadModelsRef.current = true;
+    else if (!hasHadModelsRef.current) return;
     scheduleChunkStoreSweep(() => modelsRef.current);
   }, [models]);
   const [modelClipboard, setModelClipboard] = useState<ModelClipboardEntry[]>([]);
+
+  useEffect(() => {
+    installExtraRetainedGeometries(() => {
+      const geometries: THREE.BufferGeometry[] = [];
+      for (const entry of modelClipboard) modelGeometries(entry).forEach((geometry) => geometries.push(geometry));
+      return geometries;
+    });
+    return () => installExtraRetainedGeometries(null);
+  }, [modelClipboard]);
   const [recentOpenedFiles, setRecentOpenedFiles] = useState<RecentOpenedFileEntry[]>([]);
   const [importProgress, setImportProgress] = useState<ImportProgressState>({
     active: false,
@@ -1607,6 +2076,7 @@ export function useSceneCollectionManager(options?: {
   const [sceneImportPlacementPrompt, setSceneImportPlacementPrompt] = useState<SceneImportPlacementPrompt | null>(null);
   const [obsoleteVoxlScene, setObsoleteVoxlScene] = useState<ObsoleteVoxlScenePrompt | null>(null);
   const [printerMismatch, setPrinterMismatch] = useState<PrinterMismatchPrompt | null>(null);
+  const [missingPrinterPluginPrompt, setMissingPrinterPluginPrompt] = useState<MissingPrinterPluginPrompt | null>(null);
   const [sceneImportHollowingPrompt, setSceneImportHollowingPrompt] = useState<SceneImportHollowingPrompt | null>(null);
   const [meshRepairConfirmPrompt, setMeshRepairConfirmPrompt] = useState<MeshRepairConfirmPrompt | null>(null);
   const [meshRepairReports, setMeshRepairReports] = useState<MeshRepairReportEntry[]>([]);
@@ -1620,10 +2090,13 @@ export function useSceneCollectionManager(options?: {
   const sceneImportPlacementResolveRef = useRef<((choice: SceneImportPlacementChoice) => void) | null>(null);
   const sceneImportHollowingResolveRef = useRef<((choice: SceneImportHollowingChoice) => void) | null>(null);
   const meshRepairConfirmResolveRef = useRef<((choice: MeshRepairConfirmChoice) => void) | null>(null);
+  const missingPrinterPluginResolveRef = useRef<((choice: 'geometry' | 'manage') => void) | null>(null);
 
   const deferredAccelerationQueueRef = useRef<THREE.BufferGeometry[]>([]);
   const deferredAccelerationProcessingRef = useRef(false);
-  const deferredAccelerationPausedRef = useRef(false);
+  // Reasons, not a boolean: the camera and a pointer gesture can each pause this
+  // queue, and the first one to resume must not restart it under the other.
+  const deferredAccelerationPauseReasonsRef = useRef<Set<string>>(new Set());
   const deferredDisposalQueueRef = useRef<THREE.BufferGeometry[]>([]);
   const deferredDisposalProcessingRef = useRef(false);
   // Count of scheduled-but-unfinished flattening-plane computations (idle
@@ -1703,14 +2176,128 @@ export function useSceneCollectionManager(options?: {
    * when this machine already has it, and otherwise adds it from the bundle the
    * scene carries, which is the point of shipping it whole.
    */
-  const resolvePrinterMismatch = useCallback((choice: 'switch' | 'keep') => {
-    if (choice === 'switch' && printerMismatch) {
-      const installedId = printerMismatch.installedProfileId;
-      if (installedId) setActivePrinterProfile(installedId);
-      else setActivePrinterProfile(importPrinterBundle(printerMismatch.bundle));
+
+
+  const requestMissingPrinterPluginChoice = useCallback(async (
+    prompt: MissingPrinterPluginPrompt,
+  ): Promise<'geometry' | 'manage'> => {
+    if (typeof window === 'undefined') return 'geometry';
+    if (missingPrinterPluginResolveRef.current) {
+      missingPrinterPluginResolveRef.current('geometry');
+      missingPrinterPluginResolveRef.current = null;
     }
+    setMissingPrinterPluginPrompt(prompt);
+    return await new Promise<'geometry' | 'manage'>((resolve) => {
+      missingPrinterPluginResolveRef.current = resolve;
+    });
+  }, []);
+
+  const resolveMissingPrinterPluginChoice = useCallback((choice: 'geometry' | 'manage') => {
+    missingPrinterPluginResolveRef.current?.(choice);
+    missingPrinterPluginResolveRef.current = null;
+    setMissingPrinterPluginPrompt(null);
+  }, []);
+
+  const clearImportedMaterialAssignments = useCallback((modelIds: string[]) => {
+    const ids = new Set(modelIds);
+    if (ids.size === 0) return;
+    setModels((prev) => prev.map((model) => (
+      ids.has(model.id)
+        ? {
+          ...model,
+          color: model.materialBaseColor
+            ?? (model.materialProfileId
+              || model.bodyMaterialProfileIds?.some(Boolean)
+              || model.bodyColors?.some(Boolean)
+              ? DEFAULT_MESH_COLOR
+              : model.color),
+          materialProfileId: undefined,
+          materialBaseColor: undefined,
+          bodyMaterialProfileIds: undefined,
+          bodyColors: undefined,
+        }
+        : model
+    )));
+  }, []);
+
+  const remapImportedMaterialReferences = useCallback((modelIds: string[], remap: Map<string, string>) => {
+    if (remap.size === 0 || modelIds.length === 0) return;
+    const ids = new Set(modelIds);
+    setModels((prev) => prev.map((model) => {
+      if (!ids.has(model.id)) return model;
+      const materialProfileId = model.materialProfileId
+        ? remap.get(model.materialProfileId) ?? model.materialProfileId
+        : model.materialProfileId;
+      const bodyMaterialProfileIds = model.bodyMaterialProfileIds?.map((id) => (
+        id ? remap.get(id) ?? id : id
+      ));
+      if (materialProfileId === model.materialProfileId
+        && bodyMaterialProfileIds === model.bodyMaterialProfileIds) {
+        return model;
+      }
+      return {
+        ...model,
+        materialProfileId,
+        ...(bodyMaterialProfileIds ? { bodyMaterialProfileIds } : {}),
+      };
+    }));
+  }, []);
+
+  const applyBundleTankAssignments = useCallback((
+    printerId: string,
+    bundle: VoxlPrinterBundle,
+    remap: Map<string, string>,
+  ) => {
+    const sourceTankMaterials = bundle.printer.tankMaterials;
+    if (!Array.isArray(sourceTankMaterials) || sourceTankMaterials.length === 0) return;
+    const tankMaterials = sourceTankMaterials
+      .map((id) => (typeof id === 'string' ? remap.get(id) ?? id : ''))
+      .filter((id) => id.length > 0);
+    if (tankMaterials.length === 0) return;
+    const bundleTankCount = Number(bundle.printer.tankCount);
+    updatePrinterProfile(printerId, {
+      materialMode: 'multiTank',
+      tankCount: Number.isFinite(bundleTankCount)
+        ? Math.max(2, Math.round(bundleTankCount))
+        : Math.max(2, tankMaterials.length),
+      tankMaterials,
+    });
+  }, []);
+
+  const resolvePrinterMismatch = useCallback((choice: 'switch' | 'keep') => {
+    if (!printerMismatch) return;
+
+    // A printer whose plugin is gone cannot be restored from a scene bundle: the
+    // app has no definition for its format or material pane. Keep only geometry.
+    if (printerMismatch.missingPlugin) {
+      clearImportedMaterialAssignments(printerMismatch.importedModelIds);
+      setPrinterMismatch(null);
+      return;
+    }
+
+    if (choice === 'keep') {
+      if (!printerMismatch.currentHasRequiredMaterials) {
+        clearImportedMaterialAssignments(printerMismatch.importedModelIds);
+      }
+      setPrinterMismatch(null);
+      return;
+    }
+
+    const installedId = printerMismatch.installedProfileId;
+    // A scene written on an official machine recreates that official profile from
+    // the installed preset, not as a custom copy with a blank thumbnail.
+    const officialPresetId = printerMismatch.bundle.printer.officialPresetId;
+    const resolvedId = installedId
+      ?? addPrinterProfileFromPresetIfAvailable(officialPresetId)
+      ?? importPrinterBundle(printerMismatch.bundle);
+    setActivePrinterProfile(resolvedId);
+    const remap = printerMismatch.materials && printerMismatch.materials.length > 0
+      ? importSceneMaterials(resolvedId, printerMismatch.materials)
+      : new Map<string, string>();
+    remapImportedMaterialReferences(printerMismatch.importedModelIds, remap);
+    applyBundleTankAssignments(resolvedId, printerMismatch.bundle, remap);
     setPrinterMismatch(null);
-  }, [printerMismatch]);
+  }, [applyBundleTankAssignments, clearImportedMaterialAssignments, printerMismatch, remapImportedMaterialReferences]);
 
   /**
    * Show the report a model already carries, from its recorded repair.
@@ -1873,12 +2460,16 @@ export function useSceneCollectionManager(options?: {
     getMultiPlateSettingsServerSnapshot,
   );
   const followLandedPlateRef = useRef(multiPlateSettings.followLandedPlate);
-  followLandedPlateRef.current = multiPlateSettings.followLandedPlate;
+  useInsertionEffect(() => {
+    followLandedPlateRef.current = multiPlateSettings.followLandedPlate;
+  });
   /** The grid the beds are laid out on, in the shape the cascade reads. */
   const plateOrdering = useMemo<PlateOrdering>(() => plateOrderingFor(multiPlateSettings), [multiPlateSettings]);
   /** Read inside callbacks that must not be rebuilt when the layout changes. */
   const plateOrderingRef = useRef(plateOrdering);
-  plateOrderingRef.current = plateOrdering;
+  useInsertionEffect(() => {
+    plateOrderingRef.current = plateOrdering;
+  });
   /** The ordering the models' positions were last laid out under. */
   const appliedPlateOrderingRef = useRef(plateOrdering);
 
@@ -1994,27 +2585,121 @@ export function useSceneCollectionManager(options?: {
   const [mode, setMode] = useState<SupportMode>('prepare');
 
   /**
+   * Every plate's world rect: its cascade offset, and the build volume it holds
+   * in world coordinates. Computed once here because the canvas, the placement
+   * search and the out-of-bounds check all have to agree about where a plate is,
+   * and three separate derivations is how they stop agreeing.
+   */
+  const plateFrames = useMemo<PlateFrame[]>(() => {
+    const { widthMm, depthMm, originMode } = view3dSettings;
+    return computePlateFrames({ plates, footprint: { widthMm, depthMm, originMode }, ordering: plateOrdering });
+  }, [plateOrdering, plates, view3dSettings]);
+
+  useInsertionEffect(() => {
+    plateFramesRef.current = plateFrames;
+  });
+
+  /**
+   * The frames of `plateList` under the live ordering, for callbacks that read the plates
+   * from `platesRef` because they run before the render that refreshes `plateFrames`.
+   */
+  const liveFramesFor = useCallback((plateList: readonly { id: string }[]): PlateFrame[] => computePlateFrames({
+    plates: plateList,
+    footprint: {
+      widthMm: view3dSettings.widthMm,
+      depthMm: view3dSettings.depthMm,
+      originMode: view3dSettings.originMode,
+    },
+    ordering: plateOrderingRef.current,
+  }), [view3dSettings.widthMm, view3dSettings.depthMm, view3dSettings.originMode]);
+
+  /**
+   * The models, moved with their beds when the grid is re-laid: `relaidPlateShifts` in
+   * plateLayout decides how far each one moves, and this applies it to the app's models.
+   * A model that stays put keeps its transform object, which is how the support shift
+   * knows to skip it.
+   */
+  const modelsShiftedForRelaidPlates = useCallback((
+    before: readonly ScenePlate[],
+    after: readonly ScenePlate[],
+    models: readonly LoadedModel[],
+    options?: PlateRelayoutOptions,
+  ): LoadedModel[] => {
+    const { widthMm, depthMm, originMode } = view3dSettings;
+    const shifts = relaidPlateShifts({
+      before,
+      after,
+      models,
+      footprint: { widthMm, depthMm, originMode },
+      ordering: plateOrderingRef.current,
+      laidOut: options?.laidOut,
+      wasOrdering: options?.wasOrdering,
+    });
+    if (shifts.size === 0) return models as LoadedModel[];
+
+    return models.map((model) => {
+      const shift = shifts.get(model.id);
+      if (!shift) return model;
+      return {
+        ...model,
+        transform: {
+          ...model.transform,
+          position: model.transform.position.clone().add(new THREE.Vector3(shift.dxMm, shift.dyMm, 0)),
+        },
+      };
+    });
+  }, [view3dSettings]);
+
+  /**
+   * Where a plate sits in the world, from its place in the cascade. The first
+   * plate is the origin, so a single-plate scene is exactly where it always was.
+   */
+  const plateOffsetFor = useCallback((plateId: string): { dxMm: number; dyMm: number } => {
+    // From the refs, not `plateFrames`: a caller that has just added beds asks in the
+    // same tick, before the render that would refresh the memo.
+    const frame = plateFrameFor({ frames: liveFramesFor(platesRef.current), plateId });
+    return { dxMm: frame?.dxMm ?? 0, dyMm: frame?.dyMm ?? 0 };
+  }, [liveFramesFor]);
+  /**
+   * The offset lookup and the batched bed insert, for callers declared above `addPlates`.
+   *
+   * A paste that overflows needs both, and it is defined earlier in this hook than the
+   * insert is; going through refs keeps the hook's declaration order intact instead of
+   * rearranging a thousand lines to satisfy it. `addPlatesRef` is filled in where
+   * `addPlates` is declared.
+   */
+  const plateOffsetForRef = useRef(plateOffsetFor);
+  useInsertionEffect(() => {
+    plateOffsetForRef.current = plateOffsetFor;
+  });
+  const addPlatesRef = useRef<(count: number) => {
+    plates: ScenePlate[];
+    added: ScenePlate[];
+    offsets: Map<string, { dxMm: number; dyMm: number }>;
+  }>(() => ({ plates: [], added: [], offsets: new Map() }));
+  // The footprint the beds were last laid out for; see the layout effect that keeps it.
+  const laidOutFootprintRef = useRef<{
+    printerId: string | null;
+    widthMm: number;
+    depthMm: number;
+  } | null>(null);
+
+  /** The plate new work goes to: the active one, or the first when it is gone. */
+  const activePlateFrame = useMemo(
+    () => plateFrameFor({ frames: plateFrames, plateId: activePlateId }),
+    [activePlateId, plateFrames],
+  );
+
+  /**
    * Where new work goes: the middle of the **active** plate, in world
    * coordinates. The plate's own frame is what the app's rect maths speaks, so
    * the cascade offset is added here and in `isRectInsidePlate` rather than at
    * every caller.
    */
   const defaultImportCenterXY = useMemo(() => {
-    const { centerX: localX, centerY: localY } = plateLocalRect(view3dSettings);
-    const index = Math.max(0, plates.findIndex((plate) => plate.id === activePlateId));
-    const { dxMm, dyMm } = plateCascadeOffsetMm(index, {
-      widthMm: view3dSettings.widthMm,
-      depthMm: view3dSettings.depthMm,
-    }, plates.length, plateOrdering);
-    return new THREE.Vector2(localX + dxMm, localY + dyMm);
-  }, [
-    activePlateId,
-    plateOrdering,
-    plates,
-    view3dSettings.depthMm,
-    view3dSettings.originMode,
-    view3dSettings.widthMm,
-  ]);
+    const { x, y } = plateCenterFor({ frames: plateFrames, plateId: activePlateId, footprint: view3dSettings });
+    return new THREE.Vector2(x, y);
+  }, [activePlateId, plateFrames, view3dSettings]);
 
   type Rect2D = { minX: number; maxX: number; minY: number; maxY: number };
 
@@ -2024,21 +2709,13 @@ export function useSceneCollectionManager(options?: {
 
   /** The active plate's build volume in world coordinates. */
   const activePlateRect = useMemo<Rect2D>(() => {
-    const index = Math.max(0, plates.findIndex((plate) => plate.id === activePlateId));
-    const { dxMm, dyMm } = plateCascadeOffsetMm(index, {
-      widthMm: view3dSettings.widthMm,
-      depthMm: view3dSettings.depthMm,
-    }, plates.length, plateOrdering);
-    const local = plateLocalRect(view3dSettings);
-    const minX = local.minX + dxMm;
-    const minY = local.minY + dyMm;
-    return {
-      minX,
-      maxX: minX + view3dSettings.widthMm,
-      minY,
-      maxY: minY + view3dSettings.depthMm,
-    };
-  }, [activePlateId, plateOrdering, plates, view3dSettings.depthMm, view3dSettings.originMode, view3dSettings.widthMm]);
+    if (activePlateFrame) {
+      const { minX, maxX, minY, maxY } = activePlateFrame;
+      return { minX, maxX, minY, maxY };
+    }
+    const { minX, maxX, minY, maxY } = plateLocalRect(view3dSettings);
+    return { minX, maxX, minY, maxY };
+  }, [activePlateFrame, view3dSettings]);
 
   const isRectInsidePlate = useCallback((rect: Rect2D) => {
     return (
@@ -2109,7 +2786,7 @@ export function useSceneCollectionManager(options?: {
 
     const centerX = defaultImportCenterXY.x;
     const centerY = defaultImportCenterXY.y;
-    const activePlateOffset = plateOffsetForRef.current(activePlateIdRef.current);
+    const bedFrames = liveFramesFor(platesRef.current);
     // The search runs in world coordinates over the ACTIVE plate's volume, so a
     // model imported onto the second plate lands on the second plate.
     const { minX, maxX, minY, maxY } = activePlateRect;
@@ -2236,15 +2913,8 @@ export function useSceneCollectionManager(options?: {
       // Then the scene's other beds, in cascade order, each checked in its own frame. A paste has
       // always filled the beds that exist before adding one; an import used to give up after the
       // active plate and set the model down beside the plates.
-      for (const plate of platesRef.current) {
-        if (plate.id === activePlateIdRef.current) continue;
-        const { dxMm, dyMm } = plateOffsetForRef.current(plate.id);
-        const bedRect: Rect2D = {
-          minX: activePlateRect.minX - activePlateOffset.dxMm + dxMm,
-          maxX: activePlateRect.maxX - activePlateOffset.dxMm + dxMm,
-          minY: activePlateRect.minY - activePlateOffset.dyMm + dyMm,
-          maxY: activePlateRect.maxY - activePlateOffset.dyMm + dyMm,
-        };
+      for (const bedRect of bedFrames) {
+        if (bedRect.id === activePlateIdRef.current) continue;
         const fitsBed = (rect: Rect2D) => (
           rect.minX >= bedRect.minX && rect.maxX <= bedRect.maxX
           && rect.minY >= bedRect.minY && rect.maxY <= bedRect.maxY
@@ -2271,7 +2941,7 @@ export function useSceneCollectionManager(options?: {
     });
 
     return assignedCenters;
-  }, [activePlateRect, buildMeshPlacementOffsets, defaultImportCenterXY.x, defaultImportCenterXY.y, estimateSupportBoundsForModel, intersectsRect, isRectInsidePlate]);
+  }, [activePlateRect, buildMeshPlacementOffsets, defaultImportCenterXY.x, defaultImportCenterXY.y, estimateSupportBoundsForModel, intersectsRect, isRectInsidePlate, liveFramesFor]);
 
   const applySceneSnapshot = useCallback((snapshot: SceneSnapshot) => {
     if (snapshot.modifierRecord) {
@@ -2344,6 +3014,30 @@ export function useSceneCollectionManager(options?: {
         const pair = sceneSnapshotRegistry.get(payload.key);
         if (!pair) return false;
 
+        const moveSupports = () => {
+          if (!pair.supportMoves || pair.supportMoves.length === 0) return;
+          for (const move of pair.supportMoves) {
+            // Undo puts the supports back where they were; redo moves them again.
+            if (direction === 'undo') transformSupportsForModel(move.modelId, move.to, move.from);
+            else transformSupportsForModel(move.modelId, move.from, move.to);
+          }
+        };
+
+        if (hasSpilledSceneSnapshot(payload.key)) {
+          void rehydrateSceneSnapshotPair(payload.key, pair)
+            .then((restored) => {
+              if (!restored) {
+                console.warn('[UndoSpill] Scene snapshot scratch data is missing; undo was not applied.');
+                return;
+              }
+              moveSupports();
+              applySceneSnapshot(direction === 'undo' ? pair.before : pair.after);
+            })
+            .catch((error) => console.warn('[UndoSpill] Failed restoring scene snapshot.', error));
+          return true;
+        }
+
+        moveSupports();
         applySceneSnapshot(direction === 'undo' ? pair.before : pair.after);
         return true;
       },
@@ -2354,13 +3048,18 @@ export function useSceneCollectionManager(options?: {
     };
   }, [applySceneSnapshot]);
 
-  const pushSceneSnapshotHistory = useCallback((before: SceneSnapshot, after: SceneSnapshot, description?: MessageDescriptor, modelId?: string) => {
-    const key = storeSceneSnapshotPair({ before, after });
+  const pushSceneSnapshotHistory = useCallback((before: SceneSnapshot, after: SceneSnapshot, description?: MessageDescriptor, modelId?: string, supportMoves?: SupportTransformMove[]): string => {
+    const key = storeSceneSnapshotPair({
+      before,
+      after,
+      ...(supportMoves && supportMoves.length > 0 ? { supportMoves } : {}),
+    });
     sceneHistory.push({
       type: SCENE_MODELS_SNAPSHOT_APPLY,
       description,
       payload: { key, ...(modelId ? { modelId } : {}) },
     });
+    return key;
   }, []);
 
   const cloneGeometryWithBounds = useCallback((source: GeometryWithBounds, options?: { accelerate?: boolean; shared?: boolean }): GeometryWithBounds => {
@@ -2383,6 +3082,13 @@ export function useSceneCollectionManager(options?: {
           center: plane.center.clone(),
         })),
         meshDefects: source.meshDefects,
+        // A duplicate shares the source's vertex data, so it shares the edge
+        // overlay derived from it. Leaving this out made every duplicated model
+        // look like it had never been edged: the idle edge pass rebuilt the
+        // overlay for each copy, which is O(triangles) and blocked the main
+        // thread for most of a second on an 8-model duplicate.
+        ...(source.edgeGeometry ? { edgeGeometry: source.edgeGeometry } : {}),
+        ...(source.displayGeometry ? { displayGeometry: source.displayGeometry } : {}),
       };
     }
 
@@ -2401,9 +3107,13 @@ export function useSceneCollectionManager(options?: {
     if (options?.accelerate ?? true) {
       accelerateGeometry(clonedGeometry);
     }
+    // The display mesh only draws (no BVH), and a clone may be edited on its own, so
+    // it gets its own copy — its AO included — rather than a stale share.
+    const clonedDisplay = source.displayGeometry?.clone();
 
     return {
       geometry: clonedGeometry,
+      ...(clonedDisplay ? { displayGeometry: clonedDisplay } : {}),
       bbox: source.bbox.clone(),
       center: source.center.clone(),
       size: source.size.clone(),
@@ -2419,21 +3129,15 @@ export function useSceneCollectionManager(options?: {
 
   const processDeferredAccelerationQueue = useCallback(() => {
     if (deferredAccelerationProcessingRef.current) return;
-    if (deferredAccelerationPausedRef.current) return;
+    if (deferredAccelerationPauseReasonsRef.current.size > 0) return;
     if (deferredAccelerationQueueRef.current.length === 0) return;
 
     deferredAccelerationProcessingRef.current = true;
 
-    const scheduleNext = (cb: () => void) => {
-      if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
-        (window as any).requestIdleCallback(cb, { timeout: 120 });
-      } else {
-        setTimeout(cb, 16);
-      }
-    };
+    const scheduleNext = (cb: () => void) => scheduleWhenIdle(cb, 120);
 
     const step = () => {
-      if (deferredAccelerationPausedRef.current) {
+      if (deferredAccelerationPauseReasonsRef.current.size > 0) {
         deferredAccelerationProcessingRef.current = false;
         return;
       }
@@ -2464,9 +3168,11 @@ export function useSceneCollectionManager(options?: {
     processDeferredAccelerationQueue();
   }, [processDeferredAccelerationQueue]);
 
-  const setBackgroundGeometryWorkPaused = useCallback((paused: boolean) => {
-    deferredAccelerationPausedRef.current = paused;
-    if (!paused) {
+  const setBackgroundGeometryWorkPaused = useCallback((paused: boolean, reason = 'camera') => {
+    const reasons = deferredAccelerationPauseReasonsRef.current;
+    if (paused) reasons.add(reason);
+    else reasons.delete(reason);
+    if (reasons.size === 0) {
       processDeferredAccelerationQueue();
     }
   }, [processDeferredAccelerationQueue]);
@@ -2487,6 +3193,7 @@ export function useSceneCollectionManager(options?: {
     || pendingFlatteningPlanesRef.current > 0
     || pendingAoBakeRef.current > 0
     || pendingAoQueueRef.current.length > 0
+    || hasDisplayGeometryInFlight()
   ), []);
 
   const processDeferredDisposalQueue = useCallback(() => {
@@ -2495,13 +3202,7 @@ export function useSceneCollectionManager(options?: {
 
     deferredDisposalProcessingRef.current = true;
 
-    const scheduleNext = (cb: () => void) => {
-      if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
-        (window as any).requestIdleCallback(cb, { timeout: 120 });
-      } else {
-        setTimeout(cb, 16);
-      }
-    };
+    const scheduleNext = (cb: () => void) => scheduleWhenIdle(cb, 120);
 
     const step = () => {
       const geometry = deferredDisposalQueueRef.current.shift();
@@ -2728,20 +3429,14 @@ export function useSceneCollectionManager(options?: {
     }
     trackRecentOpenedFiles(files, 'mesh', { sourcePaths: meshSourcePaths, fileSizes: meshFileSizes });
 
-    // Read auto-lift settings from storage (mirroring useTransformManager logic)
-    let autoLift = false;
-    let liftDistance = DEFAULT_LIFT_DISTANCE_MM;
     let preferredMeshColor = DEFAULT_MESH_COLOR;
     if (typeof window !== 'undefined') {
-      try {
-        const savedLift = window.localStorage.getItem('autoLift');
-        if (savedLift) autoLift = JSON.parse(savedLift);
-        const savedDist = window.localStorage.getItem('liftDistance');
-        if (savedDist) liftDistance = parseFloat(savedDist);
-
+      const outcome = attempt(() => {
         const savedAppearance = readMeshAppearanceFromLocalStorage();
         if (savedAppearance?.meshColor) preferredMeshColor = savedAppearance.meshColor;
-      } catch { }
+      });
+      if (!outcome.ok) { 
+      }
     }
 
     const stagedNewModels: LoadedModel[] = [];
@@ -2760,14 +3455,10 @@ export function useSceneCollectionManager(options?: {
     ): void => {
       if (!assignedCenter) return;
 
-      const { minX: localMinX, minY: localMinY } = plateLocalRect(view3dSettings);
-      const insideAnyBed = platesRef.current.some((plate) => {
-        const { dxMm, dyMm } = plateOffsetForRef.current(plate.id);
-        const minX = localMinX + dxMm;
-        const minY = localMinY + dyMm;
-        return assignedCenter.x >= minX && assignedCenter.x <= minX + view3dSettings.widthMm
-          && assignedCenter.y >= minY && assignedCenter.y <= minY + view3dSettings.depthMm;
-      });
+      const insideAnyBed = liveFramesFor(platesRef.current).some((frame) => (
+        assignedCenter.x >= frame.minX && assignedCenter.x <= frame.maxX
+        && assignedCenter.y >= frame.minY && assignedCenter.y <= frame.maxY
+      ));
       if (insideAnyBed) return;
 
       const placement = buildMeshPlacementOffsets(
@@ -2790,10 +3481,10 @@ export function useSceneCollectionManager(options?: {
     const hadActiveModelAtStart = Boolean(activeModelIdRef.current);
     let firstLoadedModelId: string | null = null;
 
-    try {
+    return withCleanupAsync(async () => {
       // Process sequentially to avoid freezing UI too much
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
+      for (const [i, file] of files.entries()) {
+        const multiTankImportDefault = resolveMultiTankImportDefault();
         const url = URL.createObjectURL(file);
 
         setImportProgress({
@@ -2808,7 +3499,7 @@ export function useSceneCollectionManager(options?: {
 
         console.log(`[SceneCollection] Loading ${file.name}... (${(file.size / 1_000_000).toFixed(0)} MB)`);
 
-        try {
+        const outcome = await attemptAsync(async () => {
           console.log(`[SceneCollection] Loading ${file.name}...`);
 
           // Shared loading options for all mesh types
@@ -2903,8 +3594,7 @@ export function useSceneCollectionManager(options?: {
 
             const bbox = merged.bbox;
             const center = merged.center;
-            const heightOffset = center.z - bbox.min.z;
-            const initialZ = autoLift ? heightOffset + liftDistance : heightOffset;
+            const initialZ = center.z - bbox.min.z;
 
             const model: LoadedModel = {
               id: uuidv4(),
@@ -2923,7 +3613,20 @@ export function useSceneCollectionManager(options?: {
                 scale: new THREE.Vector3(1, 1, 1),
               },
               visible: true,
-              color,
+              color: multiTankImportDefault?.materialColor ?? color,
+              ...(multiTankImportDefault
+                ? {
+                  materialProfileId: multiTankImportDefault.materialProfileId,
+                  materialBaseColor: color,
+                  // Each body starts in Tank 1 too, so every body names a material.
+                  ...(splitBodies.length > 1
+                    ? {
+                      bodyMaterialProfileIds: splitBodies.map(() => multiTankImportDefault.materialProfileId),
+                      bodyColors: splitBodies.map(() => multiTankImportDefault.materialColor),
+                    }
+                    : {}),
+                }
+                : {}),
               polygonCount: merged.nativePreview?.originalTriangleCount
                 ?? countTriangles(merged.geometry),
             };
@@ -2949,8 +3652,7 @@ export function useSceneCollectionManager(options?: {
             const geom = await loadMeshGeometry(url, file.name, loadOptions);
             const bbox = geom.bbox;
             const center = geom.center;
-            const heightOffset = center.z - bbox.min.z;
-            const initialZ = autoLift ? heightOffset + liftDistance : heightOffset;
+            const initialZ = center.z - bbox.min.z;
 
             const model: LoadedModel = {
               id: uuidv4(),
@@ -2966,7 +3668,13 @@ export function useSceneCollectionManager(options?: {
                 scale: new THREE.Vector3(1, 1, 1),
               },
               visible: true,
-              color,
+              color: multiTankImportDefault?.materialColor ?? color,
+              ...(multiTankImportDefault
+                ? {
+                  materialProfileId: multiTankImportDefault.materialProfileId,
+                  materialBaseColor: color,
+                }
+                : {}),
               polygonCount: geom.nativePreview?.originalTriangleCount
                 ?? countTriangles(geom.geometry),
             };
@@ -2989,7 +3697,9 @@ export function useSceneCollectionManager(options?: {
               });
             }
           }
-        } catch (err) {
+        });
+        if (!outcome.ok) {
+          const err = outcome.error;
           const message = err instanceof Error ? err.message : String(err);
           if (message === 'MESH_IMPORT_CANCELLED_BY_USER') {
             console.log(`[SceneCollection] Import cancelled for ${file.name}`);
@@ -3041,7 +3751,7 @@ export function useSceneCollectionManager(options?: {
           }
         }
       }
-    } finally {
+    }, () => {
       setImportProgress({
         active: false,
         type: null,
@@ -3049,8 +3759,8 @@ export function useSceneCollectionManager(options?: {
         detail: '',
         progress: null,
       });
-    }
-  }, [_, defaultImportCenterXY.x, defaultImportCenterXY.y, emitSceneImportReport, findFreeSpotCentersForModels, getMeshExtension, requestMeshRepairConfirmation, trackRecentOpenedFiles, waitForUiYield]);
+    });
+  }, [_, buildMeshPlacementOffsets, defaultImportCenterXY.x, defaultImportCenterXY.y, emitSceneImportReport, findFreeSpotCentersForModels, getMeshExtension, isActivePlateLocked, liveFramesFor, requestMeshRepairConfirmation, trackRecentOpenedFiles, view3dSettings, waitForUiYield]);
 
   const onFileChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -3070,7 +3780,7 @@ export function useSceneCollectionManager(options?: {
     // place for a side effect, and the active plate is a second piece of state.
     const current = modelsRef.current.find((m) => m.id === id);
     if (current) {
-      const plateId = resolveModelPlateIdRef.current({ ...current, transform });
+      const plateId = plateIdForModel({ model: { ...current, transform }, frames: plateFramesRef.current });
       if (plateId && plateId !== current.plateId && followLandedPlateRef.current) {
         setActivePlateId((active) => (active === plateId ? active : plateId));
       }
@@ -3078,10 +3788,8 @@ export function useSceneCollectionManager(options?: {
 
     setModels((prev) => prev.map((m) => {
       if (m.id !== id) return m;
-      const moved = { ...m, transform };
       // Membership follows the model: it stands on whichever plate it now does.
-      const plateId = resolveModelPlateIdRef.current(moved);
-      return plateId ? { ...moved, plateId } : moved;
+      return withPlateMembership({ model: { ...m, transform }, frames: plateFramesRef.current });
     }));
   }, []);
 
@@ -3115,6 +3823,7 @@ export function useSceneCollectionManager(options?: {
         updated: false,
         supportsChanged: false,
         kickstandsChanged: false,
+        supportLocalFramePreserved: false,
       };
     }
     if (!currentModel) {
@@ -3122,6 +3831,7 @@ export function useSceneCollectionManager(options?: {
         updated: false,
         supportsChanged: false,
         kickstandsChanged: false,
+        supportLocalFramePreserved: false,
       };
     }
 
@@ -3135,8 +3845,26 @@ export function useSceneCollectionManager(options?: {
         updated: false,
         supportsChanged: false,
         kickstandsChanged: false,
+        supportLocalFramePreserved: false,
       };
     }
+
+    const deltaRotationEqual = Math.abs(beforeTransform.rotation.x - transform.rotation.x) <= 1e-8
+      && Math.abs(beforeTransform.rotation.y - transform.rotation.y) <= 1e-8
+      && Math.abs(beforeTransform.rotation.z - transform.rotation.z) <= 1e-8
+      && beforeTransform.rotation.order === transform.rotation.order;
+    const deltaScaleEqual = Math.abs(beforeTransform.scale.x - transform.scale.x) <= 1e-8
+      && Math.abs(beforeTransform.scale.y - transform.scale.y) <= 1e-8
+      && Math.abs(beforeTransform.scale.z - transform.scale.z) <= 1e-8;
+    /**
+     * A pure XY translation moves the world support data and the model frame by
+     * the same delta, so the supports' model-local coordinates are unchanged.
+     * Z is not rigid (roots stay on the plate) and rotation/scale move the
+     * contacts relative to the frame, so both must re-merge.
+     */
+    const supportLocalFramePreserved = deltaRotationEqual
+      && deltaScaleEqual
+      && Math.abs(beforeTransform.position.z - transform.position.z) <= 1e-8;
 
     let supportsChanged = false;
     let kickstandsChanged = false;
@@ -3195,7 +3923,7 @@ export function useSceneCollectionManager(options?: {
     for (const model of modelsRef.current) {
       const nextTransform = updateMap.get(model.id);
       if (!nextTransform) continue;
-      const plateId = resolveModelPlateIdRef.current({ ...model, transform: nextTransform });
+      const plateId = plateIdForModel({ model: { ...model, transform: nextTransform }, frames: plateFramesRef.current });
       if (plateId) landedPlateIds.add(plateId);
     }
     // A drag that lands on another bed makes that bed the one you are working on,
@@ -3209,10 +3937,12 @@ export function useSceneCollectionManager(options?: {
     setModels(prev => prev.map(m => {
       const nextTransform = updateMap.get(m.id);
       if (!nextTransform) return m;
-      const moved = { ...m, transform: nextTransform };
       // Membership follows the model: it stands on whichever plate it now does.
-      const plateId = options?.landedPlateId ?? resolveModelPlateIdRef.current(moved);
-      return plateId ? { ...moved, plateId } : moved;
+      return withPlateMembership({
+        model: { ...m, transform: nextTransform },
+        frames: plateFramesRef.current,
+        landedPlateId: options?.landedPlateId,
+      });
     }));
 
     if (followedPlateId && activePlateIdRef.current !== followedPlateId) {
@@ -3226,6 +3956,7 @@ export function useSceneCollectionManager(options?: {
       updated: true,
       supportsChanged,
       kickstandsChanged,
+      supportLocalFramePreserved,
     };
   }, []);
 
@@ -3286,31 +4017,43 @@ export function useSceneCollectionManager(options?: {
       return m;
     });
 
+    // A transform moves supports by the same delta as the model; the store already
+    // holds them at the "after" position, so the undo step only needs the two
+    // transforms. An explicit support state (a caller that also changed support
+    // content) still takes the snapshot path.
     const includeSupportByOption = supportSnapshotOptions?.includeSupportState === true
       || !!supportSnapshotOptions?.supportBefore
-      || !!supportSnapshotOptions?.supportAfter
-;
-
-    const includeSupportByState = (() => {
+      || !!supportSnapshotOptions?.supportAfter;
+    const supportMoves: SupportTransformMove[] = [];
+    if (!includeSupportByOption) {
       const supportStateNow = getSnapshot();
-      return hasSupportsForModel(id, supportStateNow);
-    })();
-
-    const includeSupportHistory = includeSupportByOption || includeSupportByState;
+      if (hasSupportsForModel(id, supportStateNow)) {
+        supportMoves.push({ modelId: id, from: beforeTransform, to: afterTransform });
+      }
+      for (const model of beforeModels) {
+        if (model.id === id) continue;
+        const current = currentModels.find((candidate) => candidate.id === model.id);
+        if (!current || transformsEqual(model.transform, current.transform)) continue;
+        if (!hasSupportsForModel(model.id, supportStateNow)) continue;
+        supportMoves.push({ modelId: model.id, from: model.transform, to: current.transform });
+      }
+    }
 
     const spawn = supportSnapshotOptions?.plateSpawn;
     const before = captureSceneSnapshot(beforeModels, currentActiveModelId, currentSelectedModelIds, {
-      includeSupportState: includeSupportHistory,
+      includeSupportState: includeSupportByOption,
       supportStateOverride: supportSnapshotOptions?.supportBefore,
+      supportStateOwned: !!supportSnapshotOptions?.supportBefore,
       ...(spawn ? { plates: spawn.platesBefore, activePlateId: spawn.activePlateIdBefore } : {}),
     });
     const after = captureSceneSnapshot(afterModels, currentActiveModelId, currentSelectedModelIds, {
-      includeSupportState: includeSupportHistory,
+      includeSupportState: includeSupportByOption,
       supportStateOverride: supportSnapshotOptions?.supportAfter,
+      supportStateOwned: !!supportSnapshotOptions?.supportAfter,
       ...(spawn ? { plates: platesRef.current, activePlateId: activePlateIdRef.current } : {}),
     });
     const targetModelName = targetModel.name ?? id;
-    pushSceneSnapshotHistory(before, after, description ?? transformModelLabel(targetModelName));
+    pushSceneSnapshotHistory(before, after, description ?? transformModelLabel(targetModelName), undefined, supportMoves);
     return true;
   }, [pushSceneSnapshotHistory]);
 
@@ -3340,24 +4083,31 @@ export function useSceneCollectionManager(options?: {
     const includeSupportByOption = supportSnapshotOptions?.includeSupportState === true
       || !!supportSnapshotOptions?.supportBefore
       || !!supportSnapshotOptions?.supportAfter;
-    const supportStateNow = getSnapshot();
-    const includeSupportByState = changedIds.some((id) => hasSupportsForModel(id, supportStateNow));
-    const includeSupportHistory = includeSupportByOption || includeSupportByState;
+    const supportMoves: SupportTransformMove[] = [];
+    if (!includeSupportByOption) {
+      const supportStateNow = getSnapshot();
+      for (const model of currentModels) {
+        const beforeTransform = beforeTransformMap.get(model.id);
+        if (!beforeTransform || transformsEqual(beforeTransform, model.transform)) continue;
+        if (!hasSupportsForModel(model.id, supportStateNow)) continue;
+        supportMoves.push({ modelId: model.id, from: beforeTransform, to: model.transform });
+      }
+    }
 
     const before = captureSceneSnapshot(beforeModels, currentActiveModelId, currentSelectedModelIds, {
-      includeSupportState: includeSupportHistory,
+      includeSupportState: includeSupportByOption,
       supportStateOverride: supportSnapshotOptions?.supportBefore,
     });
     const after = captureSceneSnapshot(currentModels, currentActiveModelId, currentSelectedModelIds, {
-      includeSupportState: includeSupportHistory,
+      includeSupportState: includeSupportByOption,
       supportStateOverride: supportSnapshotOptions?.supportAfter,
     });
-    pushSceneSnapshotHistory(before, after, description ?? transformModelsLabel(beforeTransforms.length));
+    pushSceneSnapshotHistory(before, after, description ?? transformModelsLabel(beforeTransforms.length), undefined, supportMoves);
     return true;
   }, [pushSceneSnapshotHistory]);
 
   const updateModelTransforms = useCallback((
-    updates: Array<{ id: string; transform: ModelTransform }>,
+    updates: Array<{ id: string; transform: ModelTransform; autoLift?: boolean; liftRestoreMm?: number | null }>,
     options?: {
       pushHistory?: boolean;
       /**
@@ -3387,6 +4137,7 @@ export function useSceneCollectionManager(options?: {
         updated: false,
         supportsChanged: false,
         kickstandsChanged: false,
+        supportLocalFramePreserved: false,
       };
     }
     if (updates.length === 0) {
@@ -3394,6 +4145,7 @@ export function useSceneCollectionManager(options?: {
         updated: false,
         supportsChanged: false,
         kickstandsChanged: false,
+        supportLocalFramePreserved: false,
       };
     }
 
@@ -3402,7 +4154,13 @@ export function useSceneCollectionManager(options?: {
     const currentSelectedModelIds = selectedModelIdsRef.current;
 
     const updateMap = new Map<string, ModelTransform>();
-    updates.forEach((entry) => updateMap.set(entry.id, entry.transform));
+    const autoLiftMap = new Map<string, boolean>();
+    const liftRestoreMap = new Map<string, number | null>();
+    updates.forEach((entry) => {
+      updateMap.set(entry.id, entry.transform);
+      if (entry.autoLift !== undefined) autoLiftMap.set(entry.id, entry.autoLift);
+      if (entry.liftRestoreMm !== undefined) liftRestoreMap.set(entry.id, entry.liftRestoreMm);
+    });
 
     updates.forEach((entry) => {
       const model = currentModels.find((m) => m.id === entry.id);
@@ -3453,32 +4211,64 @@ export function useSceneCollectionManager(options?: {
     let supportsChanged = false;
     let kickstandsChanged = false;
     let updated = false;
+    let supportLocalFramePreserved = true;
+    const perfStoreStart = perfMark();
     updateMap.forEach((nextTransform, id) => {
       const currentModel = currentModels.find((model) => model.id === id);
       if (!currentModel) return;
-      if (transformsEqual(currentModel.transform, nextTransform)) return;
-      const commit = transformSupportsForModel(id, currentModel.transform, nextTransform);
+      const nextAutoLift = autoLiftMap.get(id);
+      const autoLiftChanged = nextAutoLift !== undefined && currentModel.autoLift !== nextAutoLift;
+      const nextRestore = liftRestoreMap.get(id);
+      const restoreChanged = nextRestore !== undefined
+        && (currentModel.liftRestoreMm ?? null) !== nextRestore;
+      if (transformsEqual(currentModel.transform, nextTransform)) {
+        if (autoLiftChanged || restoreChanged) updated = true;
+        return;
+      }
+      const before = currentModel.transform;
+      if (Math.abs(before.rotation.x - nextTransform.rotation.x) > 1e-8
+        || Math.abs(before.rotation.y - nextTransform.rotation.y) > 1e-8
+        || Math.abs(before.rotation.z - nextTransform.rotation.z) > 1e-8
+        || before.rotation.order !== nextTransform.rotation.order
+        || Math.abs(before.scale.x - nextTransform.scale.x) > 1e-8
+        || Math.abs(before.scale.y - nextTransform.scale.y) > 1e-8
+        || Math.abs(before.scale.z - nextTransform.scale.z) > 1e-8
+        || Math.abs(before.position.z - nextTransform.position.z) > 1e-8) {
+        supportLocalFramePreserved = false;
+      }
+      const commit = transformSupportsForModel(id, before, nextTransform);
       supportsChanged = supportsChanged || commit.supportsChanged;
       kickstandsChanged = kickstandsChanged || commit.kickstandsChanged;
       updated = true;
     });
+
+    perfMeasure('store:transform', perfStoreStart);
 
     if (!updated) {
       return {
         updated: false,
         supportsChanged,
         kickstandsChanged,
+        supportLocalFramePreserved: false,
       };
     }
 
     const nextModels = currentModels.map((m) => {
       const nextTransform = updateMap.get(m.id);
-      if (!nextTransform) return m;
-      const moved = { ...m, transform: nextTransform };
+      const nextAutoLift = autoLiftMap.get(m.id);
+      const nextRestore = liftRestoreMap.get(m.id);
+      if (!nextTransform && nextAutoLift === undefined && nextRestore === undefined) return m;
+      const nextModel = {
+        ...m,
+        ...(nextTransform ? { transform: nextTransform } : {}),
+        ...(nextAutoLift !== undefined ? { autoLift: nextAutoLift } : {}),
+        ...(nextRestore !== undefined
+          ? { liftRestoreMm: nextRestore === null ? undefined : nextRestore }
+          : {}),
+      };
       // Membership follows the model, folded into the same update so a drag does
       // not cost a second render.
-      const plateId = resolveModelPlateIdRef.current(moved);
-      return plateId ? { ...moved, plateId } : moved;
+      return withPlateMembership({ model: nextModel, frames: plateFramesRef.current });
     });
 
     // Follow the moved set when it lands wholly on one plate, which is a drag of one or a
@@ -3522,6 +4312,7 @@ export function useSceneCollectionManager(options?: {
       updated,
       supportsChanged,
       kickstandsChanged,
+      supportLocalFramePreserved,
     };
   }, [pushSceneSnapshotHistory]);
 
@@ -3541,6 +4332,11 @@ export function useSceneCollectionManager(options?: {
        * that previewed its change on the model (Mirror) passes the state from before it.
        */
       historyBefore?: { transform?: ModelTransform; supportState?: SupportState };
+      /**
+       * The new mesh's display mesh, when the operation has it already (Mirror). It
+       * lands with the mesh, so no frame draws the model without its AO.
+       */
+      displayGeometry?: THREE.BufferGeometry;
     },
   ) => {
     const currentModels = modelsRef.current;
@@ -3571,20 +4367,18 @@ export function useSceneCollectionManager(options?: {
       flatteningPlanes: target.geometry.flatteningPlanes,
       ...(nextEdgeGeometry ? { edgeGeometry: nextEdgeGeometry } : {}),
     };
+    if (options?.displayGeometry) {
+      settleDisplayGeometry(nextBufferGeometry, options.displayGeometry);
+      nextGeometry.displayGeometry = options.displayGeometry;
+    }
 
     if (!options?.deferPostProcessing) {
       deferAccelerateGeometry([nextGeometry]);
 
-      const scheduleIdle = (cb: () => void) => {
-        if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
-          (window as any).requestIdleCallback(cb, { timeout: 250 });
-        } else {
-          setTimeout(cb, 16);
-        }
-      };
+      const scheduleIdle = (cb: () => void) => scheduleWhenIdle(cb, 250);
       pendingFlatteningPlanesRef.current += 1;
       scheduleIdle(() => {
-        try {
+        return withCleanup(() => {
           const planes = computeFlatteningPlanes(nextBufferGeometry);
           nextGeometry.flatteningPlanes = planes;
           setModels((prev) => prev.map((m) => (
@@ -3592,9 +4386,9 @@ export function useSceneCollectionManager(options?: {
               ? { ...m, geometry: { ...m.geometry, flatteningPlanes: planes } }
               : m
           )));
-        } finally {
+        }, () => {
           pendingFlatteningPlanesRef.current = Math.max(0, pendingFlatteningPlanesRef.current - 1);
-        }
+        });
       });
     }
 
@@ -3722,13 +4516,7 @@ export function useSceneCollectionManager(options?: {
     setModels(nextModels);
 
     // Defer post-processing (flattening planes) like replaceModelGeometry does.
-    const scheduleIdle = (cb: () => void) => {
-      if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
-        (window as any).requestIdleCallback(cb, { timeout: 250 });
-      } else {
-        setTimeout(cb, 16);
-      }
-    };
+    const scheduleIdle = (cb: () => void) => scheduleWhenIdle(cb, 250);
     scheduleIdle(() => {
       const planes = computeFlatteningPlanes(bufferGeometry);
       setModels((prev) => prev.map((m) => (
@@ -3860,13 +4648,7 @@ export function useSceneCollectionManager(options?: {
     setModels(nextModels);
 
     // Defer flattening-plane computation for every new geometry.
-    const scheduleIdle = (cb: () => void) => {
-      if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
-        (window as any).requestIdleCallback(cb, { timeout: 250 });
-      } else {
-        setTimeout(cb, 16);
-      }
-    };
+    const scheduleIdle = (cb: () => void) => scheduleWhenIdle(cb, 250);
     scheduleIdle(() => {
       const planes = built.map((b) => computeFlatteningPlanes(b.geometry));
       setModels((prev) => prev.map((m) => {
@@ -3898,7 +4680,7 @@ export function useSceneCollectionManager(options?: {
   ).higherContrastModelEdges;
 
   useEffect(() => {
-    if (!higherContrastModelEdges) return;
+    if (!MODEL_EDGE_OVERLAY_ENABLED || !higherContrastModelEdges) return;
 
     const queue = modelsRef.current
       .filter((model) => !model.geometry.edgeGeometry && model.geometry.geometry.getAttribute('position'))
@@ -3938,6 +4720,65 @@ export function useSceneCollectionManager(options?: {
   }, [higherContrastModelEdges, setModels]);
 
   /**
+   * Display meshes.
+   *
+   * Every model mesh — loaded, replaced by an operation, split by a cut, restored by
+   * undo — gets its display mesh here, the one place that asks for it, and has it
+   * attached when it lands. Keyed on the model mesh, so a mesh history already holds
+   * is not refined twice. See `displayMesh.ts`.
+   *
+   * Only while there is occlusion to draw on it: the display mesh exists for the AO
+   * and nothing else, so a machine without a discrete GPU, or with the AO turned
+   * down to nothing, draws every model's own mesh and holds no second one.
+   */
+  const [displayMeshVersion, setDisplayMeshVersion] = useState(0);
+  const [aoHardwareAvailable, setAoHardwareAvailable] = useState<boolean | null>(null);
+  useEffect(() => subscribeDisplayGeometry(() => setDisplayMeshVersion((version) => version + 1)), []);
+  useEffect(() => {
+    let cancelled = false;
+    void canBakeOcclusionAsync().then((available) => {
+      if (!cancelled) setAoHardwareAvailable(available);
+    });
+    return () => { cancelled = true; };
+  }, []);
+  useEffect(() => {
+    if (aoHardwareAvailable !== true || bakedAoIntensity <= 0) return;
+    const attach = new Map<THREE.BufferGeometry, THREE.BufferGeometry | undefined>();
+    const acknowledged: THREE.BufferGeometry[] = [];
+    for (const model of modelsRef.current) {
+      const real = model.geometry.geometry;
+      if (!real.getAttribute('position')) continue;
+      if (wasEditedInPlace(real)) {
+        // Its display mesh shows the shape from before the edit.
+        acknowledged.push(real);
+        if (model.geometry.displayGeometry) attach.set(real, undefined);
+        void requestDisplayGeometry(real);
+        continue;
+      }
+      const known = settledDisplayGeometry(real);
+      if (known === undefined) {
+        // An entry that arrived with one (a clone, a rehydrated snapshot) keeps it.
+        if (!model.geometry.displayGeometry) void requestDisplayGeometry(real);
+        continue;
+      }
+      const display = known ?? undefined;
+      if (model.geometry.displayGeometry !== display) attach.set(real, display);
+    }
+    for (const real of acknowledged) acknowledgeEditInPlace(real);
+    if (attach.size === 0) return;
+    setModels((prev) => prev.map((m) => {
+      const real = m.geometry.geometry;
+      if (!attach.has(real)) return m;
+      const display = attach.get(real);
+      if (m.geometry.displayGeometry === display) return m;
+      const geometry = { ...m.geometry };
+      if (display) geometry.displayGeometry = display;
+      else delete geometry.displayGeometry;
+      return { ...m, geometry };
+    }));
+  }, [models, displayMeshVersion, aoHardwareAvailable, bakedAoIntensity, setModels]);
+
+  /**
    * Baked ambient occlusion.
    *
    * One native bake per model, on an idle callback, off the main thread:
@@ -3960,7 +4801,12 @@ export function useSceneCollectionManager(options?: {
 
     const queue = modelsRef.current
       .filter((model) => {
-        const geometry = model.geometry.geometry;
+        // The bake lands on what the viewport draws: the display mesh when the model
+        // has one. Its values are per vertex of that mesh and nothing else reads them.
+        // Not before the display mesh has landed: baking the model mesh in the
+        // meantime is a bake thrown away.
+        if (isDisplayGeometryPending(model.geometry)) return false;
+        const geometry = displayGeometryOf(model.geometry);
         if (!geometry.getAttribute('position')) return false;
         // A geometry the hardware check skipped has no attribute by design; it
         // must not be re-queued on every model change.
@@ -4006,30 +4852,33 @@ export function useSceneCollectionManager(options?: {
       // work done in the first 200 ms.
       pendingAoBakeRef.current += 1;
       const model = modelsRef.current.find((m) => m.id === id);
-      const geometry = model?.geometry.geometry;
+      const geometry = model ? displayGeometryOf(model.geometry) : undefined;
       if (geometry) pendingAoGeometriesRef.current.add(geometry);
-      try {
-        if (geometry) {
-          const occlusion = await bakeOcclusionForGeometry(geometry);
-          // Attach whatever came back even if this run was superseded: the
-          // values belong to this geometry, and discarding them is what left
-          // it looking unbaked and re-queueable on the next `models` change.
-          if (occlusion) {
-            const attribute = new THREE.BufferAttribute(occlusion, 1);
-            attribute.setUsage(THREE.StaticDrawUsage);
-            geometry.setAttribute(BAKED_OCCLUSION_ATTRIBUTE, attribute);
-            // The store, not the `models` array: replacing that array here
-            // invalidated everything derived from it — the clearance map and
-            // the raft rebuilt on every bake that landed. See
-            // `bumpBakedOcclusionVersion`.
-            bumpBakedOcclusionVersion(geometry);
+      return withCleanupAsync(async () => {
+        const outcome = await attemptAsync(async () => {
+          if (geometry) {
+            const occlusion = await bakeOcclusionForGeometry(geometry);
+            // Attach whatever came back even if this run was superseded: the
+            // values belong to this geometry, and discarding them is what left
+            // it looking unbaked and re-queueable on the next `models` change.
+            if (occlusion) {
+              const attribute = new THREE.BufferAttribute(occlusion, 1);
+              attribute.setUsage(THREE.StaticDrawUsage);
+              geometry.setAttribute(BAKED_OCCLUSION_ATTRIBUTE, attribute);
+              // The store, not the `models` array: replacing that array here
+              // invalidated everything derived from it — the clearance map and
+              // the raft rebuilt on every bake that landed. See
+              // `bumpBakedOcclusionVersion`.
+              bumpBakedOcclusionVersion(geometry);
+            }
           }
-        }
-      } catch (error) {
+        });
+        if (outcome.ok) return outcome.value;
+        const error = outcome.error;
         // A failed bake is not worth surfacing: the model simply keeps the
         // unoccluded look it has today.
         console.warn('[ao] bake failed', error);
-      } finally {
+      }, () => {
         if (geometry) pendingAoGeometriesRef.current.delete(geometry);
         pendingAoBakeRef.current = Math.max(0, pendingAoBakeRef.current - 1);
         // One model per idle callback, not a loop over the queue. The soup copy
@@ -4037,7 +4886,7 @@ export function useSceneCollectionManager(options?: {
         // back is what made a fifteen-model scene stutter for the whole drain
         // rather than between models. Interaction always outranks this.
         scheduleIdle(() => void bakeOne());
-      }
+      });
     };
 
     // Two bakes in flight, not one. The ray pass saturates the pool on its own,
@@ -4052,7 +4901,7 @@ export function useSceneCollectionManager(options?: {
       scheduleIdle(() => void bakeOne());
     }
     return () => { cancelled = true; };
-  }, [models, bakedAoIntensity]);
+  }, [models, bakedAoIntensity, displayMeshVersion]);
 
   const finalizeModelGeometryPostProcessing = useCallback((id: string) => {
     const target = modelsRef.current.find((m) => m.id === id);
@@ -4061,25 +4910,19 @@ export function useSceneCollectionManager(options?: {
 
     deferAccelerateGeometry([target.geometry]);
 
-    const scheduleIdle = (cb: () => void) => {
-      if (typeof window !== 'undefined' && typeof (window as any).requestIdleCallback === 'function') {
-        (window as any).requestIdleCallback(cb, { timeout: 250 });
-      } else {
-        setTimeout(cb, 16);
-      }
-    };
+    const scheduleIdle = (cb: () => void) => scheduleWhenIdle(cb, 250);
     pendingFlatteningPlanesRef.current += 1;
     scheduleIdle(() => {
-      try {
+      return withCleanup(() => {
         const planes = computeFlatteningPlanes(geom);
         setModels((prev) => prev.map((m) => (
           m.id === id && m.geometry.geometry === geom
             ? { ...m, geometry: { ...m.geometry, flatteningPlanes: planes } }
             : m
         )));
-      } finally {
+      }, () => {
         pendingFlatteningPlanesRef.current = Math.max(0, pendingFlatteningPlanesRef.current - 1);
-      }
+      });
     });
   }, [deferAccelerateGeometry]);
 
@@ -4155,16 +4998,22 @@ export function useSceneCollectionManager(options?: {
     )));
   }, []);
 
-  const setModelManualZMoveOverride = useCallback((id: string, manualZMoveOverride: boolean) => {
-    setModels(prev => prev.map((model) => (
-      model.id === id
-        ? (
-            model.manualZMoveOverride === manualZMoveOverride
-              ? model
-              : { ...model, manualZMoveOverride }
-          )
-        : model
-    )));
+  /** Sets the auto-lift mode without moving anything; the transform is the geometry. */
+  const setModelsAutoLift = useCallback((ids: readonly string[], autoLift: boolean) => {
+    const idSet = new Set(ids);
+    const currentModels = modelsRef.current;
+    const nextModels = currentModels.map((model) => {
+      if (!idSet.has(model.id)) return model;
+      if (model.autoLift === autoLift && (autoLift || model.liftRestoreMm === undefined)) return model;
+      return {
+        ...model,
+        autoLift,
+        ...(autoLift ? {} : { liftRestoreMm: undefined }),
+      };
+    });
+    if (nextModels.every((model, index) => model === currentModels[index])) return;
+    modelsRef.current = nextModels;
+    setModels(nextModels);
   }, []);
 
   const renameModel = useCallback((id: string, name: string) => {
@@ -4263,7 +5112,11 @@ export function useSceneCollectionManager(options?: {
         scale: source.transform.scale.clone(),
       },
       visible: source.visible,
-      color: source.color,
+      // A body that already carries its own material keeps it when it becomes a model.
+      color: source.bodyColors?.[i] ?? source.color,
+      ...(source.bodyMaterialProfileIds?.[i]
+        ? { materialProfileId: source.bodyMaterialProfileIds[i] }
+        : {}),
       polygonCount: bodyGeom.nativePreview?.originalTriangleCount
         ?? countTriangles(bodyGeom.geometry),
     }));
@@ -4301,265 +5154,41 @@ export function useSceneCollectionManager(options?: {
     });
     await waitForUiYield();
 
-    try {
-    const source = modelsRef.current.find((m) => m.id === modelId);
-    if (!source) return;
+    return withCleanupAsync(async () => {
+      const outcome = await attemptAsync(async () => {
+      const source = modelsRef.current.find((m) => m.id === modelId);
+      if (!source) return;
 
-    const split = splitClassifiedSupportGeometry(source, {
-      interactive: true,
-      computeEdgeGeometry: getSavedWorkspaceCameraSettings().higherContrastModelEdges,
-    });
-    if (!split) return;
-    const {
-      modelGeometry: modelGeom,
-      supportGeometry: supportGeom,
-      modelPosition,
-      supportPosition,
-      modelTriangleCount: modelTriCount,
-      supportTriangleCount: supportTriCount,
-      totalTriangleCount: totalTris,
-    } = split;
+      const split = splitClassifiedSupportGeometry(source, {
+        interactive: true,
+        computeEdgeGeometry: getSavedWorkspaceCameraSettings().higherContrastModelEdges,
+      });
+      if (!split) return;
+      const {
+        modelGeometry: modelGeom,
+        supportGeometry: supportGeom,
+        modelPosition,
+        supportPosition,
+        modelTriangleCount: modelTriCount,
+        supportTriangleCount: supportTriCount,
+        totalTriangleCount: totalTris,
+      } = split;
 
-    setImportProgress((p) => ({ ...p, detail: importDetailFinalizing(_) }));
-    await waitForUiYield();
+      setImportProgress((p) => ({ ...p, detail: importDetailFinalizing(_) }));
+      await waitForUiYield();
 
-    // Tag the support geometry so the renderer uses orange hover/select tints
-    // (the `likely_support_geometry` flag drives tint color in SceneCanvas).
-    supportGeom.meshDefects = {
-      hasDefects: false,
-      repairedFloats: 0,
-      totalVertices: supportTriCount * 3,
-      nativeRepairReport: {
-        version: 1,
-        source_path: null,
-        pre: {
-          triangle_count: supportTriCount,
-          vertex_count: supportTriCount * 3,
-          non_manifold_edges: 0,
-          non_manifold_vertices: 0,
-          boundary_edges: 0,
-          boundary_loops: 0,
-          inconsistent_edges: 0,
-          degenerate_triangles: 0,
-          duplicate_triangles: 0,
-          component_count: 0,
-          self_intersections: 0,
-          signed_volume: 0,
-          is_watertight: false,
-          timings_ms: { topology_ms: 0, self_intersections_ms: 0, components_ms: 0, total_ms: 0 },
-        },
-        post: {
-          triangle_count: supportTriCount,
-          vertex_count: supportTriCount * 3,
-          non_manifold_edges: 0,
-          non_manifold_vertices: 0,
-          boundary_edges: 0,
-          boundary_loops: 0,
-          inconsistent_edges: 0,
-          degenerate_triangles: 0,
-          duplicate_triangles: 0,
-          component_count: 0,
-          self_intersections: 0,
-          signed_volume: 0,
-          is_watertight: false,
-          timings_ms: { topology_ms: 0, self_intersections_ms: 0, components_ms: 0, total_ms: 0 },
-        },
-        steps: [],
-        likely_support_geometry: true,
-        residual_issues: [],
-        fully_repaired: true,
-        rebuilt: false,
-        cancelled: false,
-        total_ms: 0,
-      },
-    };
-
-    const currentActiveModelId = activeModelIdRef.current;
-    const currentSelectedModelIds = selectedModelIdsRef.current;
-
-    const before = captureSceneSnapshot(
-      modelsRef.current,
-      currentActiveModelId,
-      currentSelectedModelIds,
-      { includeSupportState: true },
-    );
-
-    const baseName = source.name.replace(/\.(stl|obj|3mf)$/i, '');
-    const modelModel: LoadedModel = {
-      id: uuidv4(),
-      name: `${baseName} (Model)`,
-      fileUrl: source.fileUrl,
-      fileSizeBytes: source.fileSizeBytes ? Math.round(source.fileSizeBytes * (modelTriCount / totalTris)) : undefined,
-      // The split geometry no longer matches the original file on disk, so
-      // clear sourcePath to prevent downstream consumers (e.g. island scanner)
-      // from sideloading stale data from the original file.
-      sourcePath: null,
-      geometry: modelGeom,
-      transform: {
-        position: modelPosition,
-        rotation: source.transform.rotation.clone(),
-        scale: source.transform.scale.clone(),
-      },
-      visible: source.visible,
-      color: source.color,
-      polygonCount: modelTriCount,
-      ignoreAutoLift: source.ignoreAutoLift,
-      manualZMoveOverride: source.manualZMoveOverride,
-      isSupportGeometry: false,
-    };
-
-    const supportModel: LoadedModel = {
-      id: uuidv4(),
-      name: `${baseName} (Supports)`,
-      fileUrl: source.fileUrl,
-      fileSizeBytes: source.fileSizeBytes ? Math.round(source.fileSizeBytes * (supportTriCount / totalTris)) : undefined,
-      // The split geometry no longer matches the original file on disk.
-      sourcePath: null,
-      geometry: supportGeom,
-      transform: {
-        position: supportPosition,
-        rotation: source.transform.rotation.clone(),
-        scale: source.transform.scale.clone(),
-      },
-      visible: source.visible,
-      color: source.color,
-      polygonCount: supportTriCount,
-      ignoreAutoLift: source.ignoreAutoLift,
-      manualZMoveOverride: source.manualZMoveOverride,
-      isSupportGeometry: true,
-    };
-
-    const nextModels = [
-      ...modelsRef.current.filter((m) => m.id !== modelId),
-      modelModel,
-      supportModel,
-    ];
-
-    setModels(nextModels);
-    setActiveModelId(modelModel.id);
-    setSelectedModelIds([modelModel.id, supportModel.id]);
-
-    const after = captureSceneSnapshot(
-      nextModels,
-      modelModel.id,
-      [modelModel.id, supportModel.id],
-      { includeSupportState: true },
-    );
-    pushSceneSnapshotHistory(before, after, splitSupportsLabel(source.name));
-    } catch (e) {
-      console.error(e);
-      emitSceneImportReport(reportSplitSupportsFailed(_), 'error');
-    } finally {
-      setImportProgress({ active: false, type: null, label: '', detail: '', progress: null });
-    }
-  }, [_, pushSceneSnapshotHistory, setImportProgress, waitForUiYield, emitSceneImportReport]);
-
-  /** Re-combines split model and support geometries back into a single model,
-   *  transforming the supports to align with any model movement/rotation. */
-  const mergeSupports = useCallback(async () => {
-    setImportProgress({
-      active: true,
-      type: 'mesh',
-      label: importLabelMergingSupports(_),
-      detail: importDetailRecombiningGeometry(_),
-      progress: null,
-    });
-    await waitForUiYield();
-
-    try {
-      const selectedIds = selectedModelIdsRef.current;
-      if (selectedIds.length !== 2) return;
-
-      const selectedModels = modelsRef.current.filter((m) => selectedIds.includes(m.id));
-      if (selectedModels.length !== 2) return;
-
-      const modelModel = selectedModels.find((m) => !m.isSupportGeometry)
-        || selectedModels.find((m) => m.id === activeModelIdRef.current)
-        || selectedModels[0];
-      const supportModel = selectedModels.find((m) => m.id !== modelModel.id)!;
-
-      // Model and Support might have different transformations.
-      // Compute matrix to transform support vertices into model local space.
-      const modelMatrix = new THREE.Matrix4().compose(
-        modelModel.transform.position,
-        new THREE.Quaternion().setFromEuler(modelModel.transform.rotation),
-        modelModel.transform.scale,
-      );
-      const supportMatrix = new THREE.Matrix4().compose(
-        supportModel.transform.position,
-        new THREE.Quaternion().setFromEuler(supportModel.transform.rotation),
-        supportModel.transform.scale,
-      );
-      const supportToModelMatrix = new THREE.Matrix4().copy(modelMatrix).invert().multiply(supportMatrix);
-
-      const modelGeom = modelModel.geometry.geometry;
-      const supportGeom = supportModel.geometry.geometry;
-
-      const modelPositions = modelGeom.getAttribute('position').array;
-      const supportPositions = supportGeom.getAttribute('position').array;
-
-      const modelCenter = modelModel.geometry.center;
-      const supportCenter = supportModel.geometry.center;
-
-      const tempV = new THREE.Vector3();
-      const mappedSupportPositions = new Float32Array(supportPositions.length);
-      for (let i = 0; i < supportPositions.length; i += 3) {
-        tempV.set(
-          supportPositions[i] - supportCenter.x,
-          supportPositions[i + 1] - supportCenter.y,
-          supportPositions[i + 2] - supportCenter.z,
-        );
-        tempV.applyMatrix4(supportToModelMatrix);
-        mappedSupportPositions[i] = tempV.x + modelCenter.x;
-        mappedSupportPositions[i + 1] = tempV.y + modelCenter.y;
-        mappedSupportPositions[i + 2] = tempV.z + modelCenter.z;
-      }
-
-      const combinedPositions = new Float32Array(modelPositions.length + mappedSupportPositions.length);
-      combinedPositions.set(modelPositions, 0);
-      combinedPositions.set(mappedSupportPositions, modelPositions.length);
-
-      const modelTriangleCount = modelPositions.length / 9;
-      const supportTriangleCount = mappedSupportPositions.length / 9;
-
-      const mergedGeometryObj = new THREE.BufferGeometry();
-      mergedGeometryObj.setAttribute('position', new THREE.BufferAttribute(combinedPositions, 3));
-      mergedGeometryObj.computeVertexNormals();
-      mergedGeometryObj.computeBoundingBox();
-
-      const bbox = mergedGeometryObj.boundingBox?.clone() ?? new THREE.Box3();
-      const center = bbox.getCenter(new THREE.Vector3());
-      const size = bbox.getSize(new THREE.Vector3());
-
-      const mergedGeometry: GeometryWithBounds = {
-        geometry: mergedGeometryObj,
-        bbox,
-        center,
-        size,
-        flatteningPlanes: modelModel.geometry.flatteningPlanes || [],
-        edgeGeometry: modelModel.geometry.edgeGeometry,
-      };
-
-      const supportGeo = new THREE.BufferGeometry();
-      supportGeo.setAttribute('position', new THREE.BufferAttribute(mappedSupportPositions, 3));
-      supportGeo.computeVertexNormals();
-
-      const modelGeo = new THREE.BufferGeometry();
-      modelGeo.setAttribute('position', new THREE.BufferAttribute(modelPositions, 3));
-
-      // Set the nativeRepairReport properties to preserve support triangle designation
-      mergedGeometry.meshDefects = {
+      // Tag the support geometry so the renderer uses orange hover/select tints
+      // (the `likely_support_geometry` flag drives tint color in SceneCanvas).
+      supportGeom.meshDefects = {
         hasDefects: false,
         repairedFloats: 0,
-        totalVertices: combinedPositions.length / 3,
-        supportSectionGeometry: supportGeo,
-        modelSectionGeometry: modelGeo,
+        totalVertices: supportTriCount * 3,
         nativeRepairReport: {
           version: 1,
           source_path: null,
           pre: {
-            triangle_count: modelTriangleCount + supportTriangleCount,
-            vertex_count: (modelTriangleCount + supportTriangleCount) * 3,
+            triangle_count: supportTriCount,
+            vertex_count: supportTriCount * 3,
             non_manifold_edges: 0,
             non_manifold_vertices: 0,
             boundary_edges: 0,
@@ -4574,8 +5203,8 @@ export function useSceneCollectionManager(options?: {
             timings_ms: { topology_ms: 0, self_intersections_ms: 0, components_ms: 0, total_ms: 0 },
           },
           post: {
-            triangle_count: modelTriangleCount + supportTriangleCount,
-            vertex_count: (modelTriangleCount + supportTriangleCount) * 3,
+            triangle_count: supportTriCount,
+            vertex_count: supportTriCount * 3,
             non_manifold_edges: 0,
             non_manifold_vertices: 0,
             boundary_edges: 0,
@@ -4590,8 +5219,7 @@ export function useSceneCollectionManager(options?: {
             timings_ms: { topology_ms: 0, self_intersections_ms: 0, components_ms: 0, total_ms: 0 },
           },
           steps: [],
-          likely_support_geometry: false,
-          model_triangle_count: modelTriangleCount,
+          likely_support_geometry: true,
           residual_issues: [],
           fully_repaired: true,
           rebuilt: false,
@@ -4600,61 +5228,292 @@ export function useSceneCollectionManager(options?: {
         },
       };
 
+      const currentActiveModelId = activeModelIdRef.current;
+      const currentSelectedModelIds = selectedModelIdsRef.current;
+
       const before = captureSceneSnapshot(
         modelsRef.current,
-        activeModelIdRef.current,
-        selectedModelIdsRef.current,
+        currentActiveModelId,
+        currentSelectedModelIds,
         { includeSupportState: true },
       );
 
-      const baseName = modelModel.name.replace(/ \(Model\)$/i, '');
-      const mergedModel: LoadedModel = {
+      const baseName = source.name.replace(/\.(stl|obj|3mf)$/i, '');
+      const modelModel: LoadedModel = {
         id: uuidv4(),
-        name: baseName,
-        fileUrl: modelModel.fileUrl,
-        fileSizeBytes: (modelModel.fileSizeBytes || 0) + (supportModel.fileSizeBytes || 0),
+        name: `${baseName} (Model)`,
+        fileUrl: source.fileUrl,
+        fileSizeBytes: source.fileSizeBytes ? Math.round(source.fileSizeBytes * (modelTriCount / totalTris)) : undefined,
+        // The split geometry no longer matches the original file on disk, so
+        // clear sourcePath to prevent downstream consumers (e.g. island scanner)
+        // from sideloading stale data from the original file.
         sourcePath: null,
-        geometry: mergedGeometry,
+        geometry: modelGeom,
         transform: {
-          position: (() => {
-            const rotation = new THREE.Quaternion().setFromEuler(modelModel.transform.rotation);
-            const positionOffset = center.clone().sub(modelCenter);
-            positionOffset.multiply(modelModel.transform.scale).applyQuaternion(rotation);
-            return modelModel.transform.position.clone().add(positionOffset);
-          })(),
-          rotation: modelModel.transform.rotation.clone(),
-          scale: modelModel.transform.scale.clone(),
+          position: modelPosition,
+          rotation: source.transform.rotation.clone(),
+          scale: source.transform.scale.clone(),
         },
-        visible: modelModel.visible,
-        color: modelModel.color,
-        polygonCount: modelTriangleCount + supportTriangleCount,
-        ignoreAutoLift: modelModel.ignoreAutoLift,
-        manualZMoveOverride: modelModel.manualZMoveOverride,
-        isSupportGeometry: undefined,
+        visible: source.visible,
+        color: source.color,
+        polygonCount: modelTriCount,
+        autoLift: source.autoLift,
+        liftRestoreMm: source.liftRestoreMm,
+        isSupportGeometry: false,
+      };
+
+      const supportModel: LoadedModel = {
+        id: uuidv4(),
+        name: `${baseName} (Supports)`,
+        fileUrl: source.fileUrl,
+        fileSizeBytes: source.fileSizeBytes ? Math.round(source.fileSizeBytes * (supportTriCount / totalTris)) : undefined,
+        // The split geometry no longer matches the original file on disk.
+        sourcePath: null,
+        geometry: supportGeom,
+        transform: {
+          position: supportPosition,
+          rotation: source.transform.rotation.clone(),
+          scale: source.transform.scale.clone(),
+        },
+        visible: source.visible,
+        color: source.color,
+        polygonCount: supportTriCount,
+        autoLift: source.autoLift,
+        liftRestoreMm: source.liftRestoreMm,
+        isSupportGeometry: true,
       };
 
       const nextModels = [
-        ...modelsRef.current.filter((m) => m.id !== modelModel.id && m.id !== supportModel.id),
-        mergedModel,
+        ...modelsRef.current.filter((m) => m.id !== modelId),
+        modelModel,
+        supportModel,
       ];
 
       setModels(nextModels);
-      setActiveModelId(mergedModel.id);
-      setSelectedModelIds([mergedModel.id]);
+      setActiveModelId(modelModel.id);
+      setSelectedModelIds([modelModel.id, supportModel.id]);
 
       const after = captureSceneSnapshot(
         nextModels,
-        mergedModel.id,
-        [mergedModel.id],
+        modelModel.id,
+        [modelModel.id, supportModel.id],
         { includeSupportState: true },
       );
-      pushSceneSnapshotHistory(before, after, mergeSupportsLabel(mergedModel.name));
-    } catch (e) {
+      pushSceneSnapshotHistory(before, after, splitSupportsLabel(source.name));
+      });
+      if (outcome.ok) return outcome.value;
+      const e = outcome.error;
+      console.error(e);
+      emitSceneImportReport(reportSplitSupportsFailed(_), 'error');
+    }, () => {
+      setImportProgress({ active: false, type: null, label: '', detail: '', progress: null });
+    });
+  }, [_, pushSceneSnapshotHistory, setImportProgress, waitForUiYield, emitSceneImportReport]);
+
+  /** Re-combines split model and support geometries back into a single model,
+   *  transforming the supports to align with any model movement/rotation. */
+  const mergeSupports = useCallback(async () => {
+    setImportProgress({
+      active: true,
+      type: 'mesh',
+      label: importLabelMergingSupports(_),
+      detail: importDetailRecombiningGeometry(_),
+      progress: null,
+    });
+    await waitForUiYield();
+
+    return withCleanup(() => {
+      const outcome = attempt(() => {
+        const selectedIds = selectedModelIdsRef.current;
+        if (selectedIds.length !== 2) return;
+
+        const selectedModels = modelsRef.current.filter((m) => selectedIds.includes(m.id));
+        if (selectedModels.length !== 2) return;
+
+        const modelModel = selectedModels.find((m) => !m.isSupportGeometry)
+          || selectedModels.find((m) => m.id === activeModelIdRef.current)
+          || selectedModels[0];
+        const supportModel = selectedModels.find((m) => m.id !== modelModel.id)!;
+
+        // Model and Support might have different transformations.
+        // Compute matrix to transform support vertices into model local space.
+        const modelMatrix = new THREE.Matrix4().compose(
+          modelModel.transform.position,
+          new THREE.Quaternion().setFromEuler(modelModel.transform.rotation),
+          modelModel.transform.scale,
+        );
+        const supportMatrix = new THREE.Matrix4().compose(
+          supportModel.transform.position,
+          new THREE.Quaternion().setFromEuler(supportModel.transform.rotation),
+          supportModel.transform.scale,
+        );
+        const supportToModelMatrix = new THREE.Matrix4().copy(modelMatrix).invert().multiply(supportMatrix);
+
+        const modelGeom = modelModel.geometry.geometry;
+        const supportGeom = supportModel.geometry.geometry;
+
+        const modelPositions = modelGeom.getAttribute('position').array;
+        const supportPositions = supportGeom.getAttribute('position').array;
+
+        const modelCenter = modelModel.geometry.center;
+        const supportCenter = supportModel.geometry.center;
+
+        const tempV = new THREE.Vector3();
+        const mappedSupportPositions = new Float32Array(supportPositions.length);
+        for (let i = 0; i < supportPositions.length; i += 3) {
+          tempV.set(
+            supportPositions[i] - supportCenter.x,
+            supportPositions[i + 1] - supportCenter.y,
+            supportPositions[i + 2] - supportCenter.z,
+          );
+          tempV.applyMatrix4(supportToModelMatrix);
+          mappedSupportPositions[i] = tempV.x + modelCenter.x;
+          mappedSupportPositions[i + 1] = tempV.y + modelCenter.y;
+          mappedSupportPositions[i + 2] = tempV.z + modelCenter.z;
+        }
+
+        const combinedPositions = new Float32Array(modelPositions.length + mappedSupportPositions.length);
+        combinedPositions.set(modelPositions, 0);
+        combinedPositions.set(mappedSupportPositions, modelPositions.length);
+
+        const modelTriangleCount = modelPositions.length / 9;
+        const supportTriangleCount = mappedSupportPositions.length / 9;
+
+        const mergedGeometryObj = new THREE.BufferGeometry();
+        mergedGeometryObj.setAttribute('position', new THREE.BufferAttribute(combinedPositions, 3));
+        mergedGeometryObj.computeVertexNormals();
+        mergedGeometryObj.computeBoundingBox();
+
+        const bbox = mergedGeometryObj.boundingBox?.clone() ?? new THREE.Box3();
+        const center = bbox.getCenter(new THREE.Vector3());
+        const size = bbox.getSize(new THREE.Vector3());
+
+        const mergedGeometry: GeometryWithBounds = {
+          geometry: mergedGeometryObj,
+          bbox,
+          center,
+          size,
+          flatteningPlanes: modelModel.geometry.flatteningPlanes || [],
+          edgeGeometry: modelModel.geometry.edgeGeometry,
+        };
+
+        const supportGeo = new THREE.BufferGeometry();
+        supportGeo.setAttribute('position', new THREE.BufferAttribute(mappedSupportPositions, 3));
+        supportGeo.computeVertexNormals();
+
+        const modelGeo = new THREE.BufferGeometry();
+        modelGeo.setAttribute('position', new THREE.BufferAttribute(modelPositions, 3));
+
+        // Set the nativeRepairReport properties to preserve support triangle designation
+        mergedGeometry.meshDefects = {
+          hasDefects: false,
+          repairedFloats: 0,
+          totalVertices: combinedPositions.length / 3,
+          supportSectionGeometry: supportGeo,
+          modelSectionGeometry: modelGeo,
+          nativeRepairReport: {
+            version: 1,
+            source_path: null,
+            pre: {
+              triangle_count: modelTriangleCount + supportTriangleCount,
+              vertex_count: (modelTriangleCount + supportTriangleCount) * 3,
+              non_manifold_edges: 0,
+              non_manifold_vertices: 0,
+              boundary_edges: 0,
+              boundary_loops: 0,
+              inconsistent_edges: 0,
+              degenerate_triangles: 0,
+              duplicate_triangles: 0,
+              component_count: 0,
+              self_intersections: 0,
+              signed_volume: 0,
+              is_watertight: false,
+              timings_ms: { topology_ms: 0, self_intersections_ms: 0, components_ms: 0, total_ms: 0 },
+            },
+            post: {
+              triangle_count: modelTriangleCount + supportTriangleCount,
+              vertex_count: (modelTriangleCount + supportTriangleCount) * 3,
+              non_manifold_edges: 0,
+              non_manifold_vertices: 0,
+              boundary_edges: 0,
+              boundary_loops: 0,
+              inconsistent_edges: 0,
+              degenerate_triangles: 0,
+              duplicate_triangles: 0,
+              component_count: 0,
+              self_intersections: 0,
+              signed_volume: 0,
+              is_watertight: false,
+              timings_ms: { topology_ms: 0, self_intersections_ms: 0, components_ms: 0, total_ms: 0 },
+            },
+            steps: [],
+            likely_support_geometry: false,
+            model_triangle_count: modelTriangleCount,
+            residual_issues: [],
+            fully_repaired: true,
+            rebuilt: false,
+            cancelled: false,
+            total_ms: 0,
+          },
+        };
+
+        const before = captureSceneSnapshot(
+          modelsRef.current,
+          activeModelIdRef.current,
+          selectedModelIdsRef.current,
+          { includeSupportState: true },
+        );
+
+        const baseName = modelModel.name.replace(/ \(Model\)$/i, '');
+        const mergedModel: LoadedModel = {
+          id: uuidv4(),
+          name: baseName,
+          fileUrl: modelModel.fileUrl,
+          fileSizeBytes: (modelModel.fileSizeBytes || 0) + (supportModel.fileSizeBytes || 0),
+          sourcePath: null,
+          geometry: mergedGeometry,
+          transform: {
+            position: (() => {
+              const rotation = new THREE.Quaternion().setFromEuler(modelModel.transform.rotation);
+              const positionOffset = center.clone().sub(modelCenter);
+              positionOffset.multiply(modelModel.transform.scale).applyQuaternion(rotation);
+              return modelModel.transform.position.clone().add(positionOffset);
+            })(),
+            rotation: modelModel.transform.rotation.clone(),
+            scale: modelModel.transform.scale.clone(),
+          },
+          visible: modelModel.visible,
+          color: modelModel.color,
+          polygonCount: modelTriangleCount + supportTriangleCount,
+          autoLift: modelModel.autoLift,
+          liftRestoreMm: modelModel.liftRestoreMm,
+          isSupportGeometry: undefined,
+        };
+
+        const nextModels = [
+          ...modelsRef.current.filter((m) => m.id !== modelModel.id && m.id !== supportModel.id),
+          mergedModel,
+        ];
+
+        setModels(nextModels);
+        setActiveModelId(mergedModel.id);
+        setSelectedModelIds([mergedModel.id]);
+
+        const after = captureSceneSnapshot(
+          nextModels,
+          mergedModel.id,
+          [mergedModel.id],
+          { includeSupportState: true },
+        );
+        pushSceneSnapshotHistory(before, after, mergeSupportsLabel(mergedModel.name));
+      });
+      if (outcome.ok) return outcome.value;
+      const e = outcome.error;
       console.error(e);
       emitSceneImportReport(reportMergeSupportsFailed(_), 'error');
-    } finally {
+    }, () => {
       setImportProgress({ active: false, type: null, label: '', detail: '', progress: null });
-    }
+    });
   }, [_, pushSceneSnapshotHistory, setImportProgress, waitForUiYield, emitSceneImportReport]);
 
   const scanModelForSupportsInPlace = useCallback(async (modelId: string): Promise<boolean> => {
@@ -4670,47 +5529,50 @@ export function useSceneCollectionManager(options?: {
     });
     await waitForUiYield();
 
-    try {
-      const processed = await processGeometry(model.geometry.geometry, {
-        center: false,
-        nativeProcessingMode: 'classify-only',
-        assumeSupportGeometry: undefined,
-        _nativeModelTriangleCount: model.geometry.meshDefects?.nativeRepairReport?.model_triangle_count ?? undefined,
+    return withCleanupAsync(async () => {
+      const outcome = await attemptAsync(async () => {
+        const processed = await processGeometry(model.geometry.geometry, {
+          center: false,
+          nativeProcessingMode: 'classify-only',
+          assumeSupportGeometry: undefined,
+          _nativeModelTriangleCount: model.geometry.meshDefects?.nativeRepairReport?.model_triangle_count ?? undefined,
+        });
+        const polygonCount = processed.geometry.getAttribute('position')
+          ? countTriangles(processed.geometry)
+          : model.polygonCount;
+        const repairReport = processed.meshDefects?.nativeRepairReport ?? null;
+
+        setModels(prev => prev.map(m =>
+          m.id === modelId ? { ...m, geometry: processed, polygonCount, isSupportGeometry: undefined } : m
+        ));
+
+        if (repairReport) {
+          const reportEntry: MeshRepairReportEntry = {
+            id: modelId,
+            modelName: model.name,
+            report: repairReport,
+          };
+          setPendingMeshRepairReports([]);
+          clearSceneImportReport();
+          setMeshRepairReportPresentation('optimistic');
+          setMeshRepairReports([reportEntry]);
+        } else {
+          setPendingMeshRepairReports([]);
+          emitSceneImportReport(reportScanned(model.name, _), 'success');
+        }
+
+        return true;
       });
-      const polygonCount = processed.geometry.getAttribute('position')
-        ? countTriangles(processed.geometry)
-        : model.polygonCount;
-      const repairReport = processed.meshDefects?.nativeRepairReport ?? null;
-
-      setModels(prev => prev.map(m =>
-        m.id === modelId ? { ...m, geometry: processed, polygonCount, isSupportGeometry: undefined } : m
-      ));
-
-      if (repairReport) {
-        const reportEntry: MeshRepairReportEntry = {
-          id: modelId,
-          modelName: model.name,
-          report: repairReport,
-        };
-        setPendingMeshRepairReports([]);
-        clearSceneImportReport();
-        setMeshRepairReportPresentation('optimistic');
-        setMeshRepairReports([reportEntry]);
-      } else {
-        setPendingMeshRepairReports([]);
-        emitSceneImportReport(reportScanned(model.name, _), 'success');
-      }
-
-      return true;
-    } catch (err) {
+      if (outcome.ok) return outcome.value;
+      const err = outcome.error;
       console.error('[scanModelForSupportsInPlace] Scan failed:', err);
       setPendingMeshRepairReports([]);
       const message = err instanceof Error ? err.message : String(err);
       emitSceneImportReport(reportScanFailed(message, _), 'error', { durationMs: 6_000 });
       return false;
-    } finally {
+    }, () => {
       setImportProgress({ active: false, type: null, label: '', detail: '', progress: null });
-    }
+    });
   }, [_, clearSceneImportReport, emitSceneImportReport, setImportProgress, waitForUiYield]);
 
   const renameGroup = useCallback((groupId: string, nextName: string) => {
@@ -4818,24 +5680,10 @@ export function useSceneCollectionManager(options?: {
       tryRevokeObjectUrl(model.fileUrl);
     });
 
-    const nextModelsWithoutDeleted = currentModels.filter((m) => !ids.has(m.id));
-
-    // Dissolve link groups if remaining peer count < 2
-    const deletedLinkGroupIds = new Set(existing.map((m) => m.linkGroupId).filter(Boolean) as string[]);
-    let nextModels = nextModelsWithoutDeleted;
-    if (deletedLinkGroupIds.size > 0) {
-      deletedLinkGroupIds.forEach((gId) => {
-        const remaining = nextModels.filter((m) => m.linkGroupId === gId);
-        if (remaining.length < 2) {
-          nextModels = nextModels.map((m) => {
-            if (m.linkGroupId === gId) {
-              return { ...m, linkGroupId: undefined };
-            }
-            return m;
-          });
-        }
-      });
-    }
+    const nextModels = dissolveLoneLinkGroups({
+      models: currentModels.filter((m) => !ids.has(m.id)),
+      removed: existing,
+    });
 
     const nextActiveModelId = currentActiveModelId && ids.has(currentActiveModelId) ? null : currentActiveModelId;
     const nextSelectedModelIds = currentSelectedModelIds.filter((sid) => !ids.has(sid));
@@ -4863,24 +5711,17 @@ export function useSceneCollectionManager(options?: {
     ids.forEach((id) => deleteStoredMeshModifiers(id));
 
     // Clean up associated supports before capturing the "after" snapshot so undo/redo remains atomic.
-    const supportState = getSnapshot();
     let totalRemovedSupports = 0;
     if (includeSupportHistory) {
-      ids.forEach((id) => {
-        totalRemovedSupports += deleteSupportsForModel(supportState, id);
-      });
-
-      // Defensive pass: guarantee no orphaned supports survive model deletion.
-      for (const modelId of ids) {
-        const remaining = getSupportsForModel(getSnapshot(), modelId);
-        const hasRemainingSupports = MODEL_ID_COLLECTION_KEYS
-          .some((key) => remaining[key].length > 0);
-
-        if (hasRemainingSupports) {
-          totalRemovedSupports += deleteSupportsForModel(getSnapshot(), modelId);
-        }
-      }
+      // One cascade and one store write for the whole selection: seeding every
+      // model at once reaches a dependent of another model hanging off any of
+      // them, and a per-model call rebuilt the support store once per model.
+      totalRemovedSupports += removeSupportEntitiesForModels(ids);
     }
+    // Prepare's merged support geometry is per model and outlives the view that
+    // built it; the delete has to hand it back or a cleared plate keeps every
+    // deleted model's merged supports in RAM.
+    releasePrepareMergedSupportsFor(ids);
 
     if (shouldPushHistory && before) {
       const after = captureSceneSnapshot(nextModels, nextActiveModelId, nextSelectedModelIds, {
@@ -4891,7 +5732,12 @@ export function useSceneCollectionManager(options?: {
       const deletedLabel = existing.length === 1
         ? deleteModelLabel(existing[0].name)
         : deleteModelsLabel(existing.length);
-      pushSceneSnapshotHistory(before, after, deletedLabel);
+      const deleteHistoryKey = pushSceneSnapshotHistory(before, after, deletedLabel);
+      // A delete must actually give the mesh memory back. The undo pair is the
+      // only thing still holding the deleted geometry, so move that geometry to
+      // the scratch store now instead of letting it sit in RAM until the history
+      // budget evicts the pair. Undo re-reads it; shared meshes are skipped.
+      void spillSceneSnapshotKey(deleteHistoryKey, nextModels);
     }
 
     console.log(`[SceneCollection] Deleted ${ids.size} model(s) and ${totalRemovedSupports} associated supports.`);
@@ -4926,9 +5772,7 @@ export function useSceneCollectionManager(options?: {
 
     let totalRemovedSupports = 0;
     const supportState = getSnapshot();
-    targetIds.forEach((modelId) => {
-      totalRemovedSupports += deleteSupportsForModel(supportState, modelId);
-    });
+    totalRemovedSupports += removeSupportEntitiesForModels(targetIds);
 
     const after = captureSceneSnapshot(currentModels, currentActiveModelId, currentSelectedModelIds, { includeSupportState: true });
     const defaultDescription = targetIds.length === 1
@@ -4962,6 +5806,10 @@ export function useSceneCollectionManager(options?: {
         supportClipboard,
         isSupportGeometry: source.isSupportGeometry,
         linkGroupId: source.linkGroupId,
+        materialProfileId: source.materialProfileId,
+        materialBaseColor: source.materialBaseColor,
+        bodyMaterialProfileIds: source.bodyMaterialProfileIds,
+        bodyColors: source.bodyColors,
       },
     ]);
 
@@ -4993,6 +5841,10 @@ export function useSceneCollectionManager(options?: {
         supportClipboard,
         isSupportGeometry: source.isSupportGeometry,
         linkGroupId: source.linkGroupId,
+        materialProfileId: source.materialProfileId,
+        materialBaseColor: source.materialBaseColor,
+        bodyMaterialProfileIds: source.bodyMaterialProfileIds,
+        bodyColors: source.bodyColors,
       };
     }));
 
@@ -5036,6 +5888,10 @@ export function useSceneCollectionManager(options?: {
       meshModifiers: undefined,
       isSupportGeometry: first.isSupportGeometry,
       linkGroupId: first.linkGroupId,
+      materialProfileId: first.materialProfileId,
+      materialBaseColor: first.materialBaseColor,
+      bodyMaterialProfileIds: first.bodyMaterialProfileIds,
+      bodyColors: first.bodyColors,
     };
 
     const nextModels = [...models, pastedModel];
@@ -5046,7 +5902,7 @@ export function useSceneCollectionManager(options?: {
     schedulePostPaint(() => {
       beginSupportStateBatch();
       beginSupportStateBatch();
-      try {
+      withCleanup(() => {
         pasteModelSupportsFromClipboard(
           first.supportClipboard,
           id,
@@ -5054,10 +5910,10 @@ export function useSceneCollectionManager(options?: {
           pastedModel.transform,
           { recordHistory: false },
         );
-      } finally {
+      }, () => {
         endSupportStateBatch();
         endSupportStateBatch();
-      }
+      });
 
       const before = captureSceneSnapshot(beforeModels, beforeActiveModelId, beforeSelectedModelIds, {
         includeSupportState: true,
@@ -5090,18 +5946,6 @@ export function useSceneCollectionManager(options?: {
 
     const intersectsRect = (a: Rect2D, b: Rect2D) => {
       return !(a.maxX < b.minX || a.minX > b.maxX || a.maxY < b.minY || a.minY > b.maxY);
-    };
-
-    const footprintFor = (size: THREE.Vector3, transform: ModelTransform) => {
-      const baseW = Math.max(2, Math.abs(size.x * transform.scale.x));
-      const baseD = Math.max(2, Math.abs(size.y * transform.scale.y));
-      const rz = transform.rotation.z;
-      const c = Math.abs(Math.cos(rz));
-      const s = Math.abs(Math.sin(rz));
-      return {
-        width: (baseW * c) + (baseD * s),
-        depth: (baseW * s) + (baseD * c),
-      };
     };
 
     const supportRectForPayload = (payload: SupportClipboardPayload | null | undefined): Rect2D | null => {
@@ -5164,7 +6008,7 @@ export function useSceneCollectionManager(options?: {
       payload.knots.forEach((knot) => expand(knot.pos, Math.max(0.001, (knot.diameter ?? 1.2) / 2)));
       payload.kickstandKnots.forEach((knot) => expand(knot.pos, Math.max(0.001, (knot.diameter ?? 1.2) / 2)));
 
-      const expandSegments = (segments: Array<any>) => {
+      const expandSegments = (segments: FootprintSegment[]) => {
         segments.forEach((segment) => {
           expand(segment.topJoint?.pos, Math.max(0.001, (segment.topJoint?.diameter ?? segment.diameter) / 2));
           expand(segment.bottomJoint?.pos, Math.max(0.001, (segment.bottomJoint?.diameter ?? segment.diameter) / 2));
@@ -5176,12 +6020,12 @@ export function useSceneCollectionManager(options?: {
       // differs by contact kind -- a cone's is in its profile, a disk's is on
       // the contact.
       for (const descriptor of SUPPORT_TYPES) {
-        const entities = payload[descriptor.location.key] as unknown as Array<Record<string, any>> | undefined;
+        const entities = payload[descriptor.location.key] as unknown as Array<Record<string, unknown>> | undefined;
         if (!entities) continue;
         for (const entity of entities) {
-          if (descriptor.hasSegments) expandSegments(entity.segments as any[]);
+          if (descriptor.hasSegments) expandSegments(entity.segments as FootprintSegment[]);
           for (const { kind, field } of contactEndpointsFor(descriptor.id)) {
-            const contact = entity[field];
+            const contact = entity[field] as FootprintContact | undefined;
             if (!contact?.pos) continue;
             const diameter = kind === 'cone'
               ? contact.profile?.contactDiameterMm
@@ -5205,11 +6049,13 @@ export function useSceneCollectionManager(options?: {
 
     const buildPlacementOffsets = (
       center: { x: number; y: number },
-      meshSize: THREE.Vector3,
+      geometry: Pick<GeometryWithBounds, 'geometry' | 'center'>,
       transform: ModelTransform,
       supportPayload: SupportClipboardPayload | null | undefined,
     ): PlacementOffsets => {
-      const meshFootprint = footprintFor(meshSize, transform);
+      // The footprint every other placement uses: projected through the whole rotation,
+      // so a model tipped on X or Y is not packed by its unrotated size.
+      const meshFootprint = footprintForTransform(geometry, transform);
       const meshRect: Rect2D = {
         minX: center.x - (meshFootprint.width * 0.5),
         maxX: center.x + (meshFootprint.width * 0.5),
@@ -5239,7 +6085,7 @@ export function useSceneCollectionManager(options?: {
 
     const entryPlacementOffsets = entries.map((entry) => buildPlacementOffsets(
       { x: entry.transform.position.x, y: entry.transform.position.y },
-      entry.geometry.size,
+      entry.geometry,
       entry.transform,
       entry.supportClipboard,
     ));
@@ -5252,7 +6098,7 @@ export function useSceneCollectionManager(options?: {
       .map((model) => {
         const meshPlacement = buildPlacementOffsets(
           { x: model.transform.position.x, y: model.transform.position.y },
-          model.geometry.size,
+          model.geometry,
           model.transform,
           null,
         );
@@ -5419,17 +6265,10 @@ export function useSceneCollectionManager(options?: {
     // plate 3 alongside a bed that is still half empty. What each one holds is known — they
     // are the same shape as this plate, and what stands on them is in `blockedRects` — so a
     // copy that fits needs no new bed at all.
-    for (const plate of platesRef.current) {
+    for (const bedRect of liveFramesFor(platesRef.current)) {
       if (pendingPlacements.length === 0) break;
-      if (plate.id === activePlateIdRef.current) continue;
+      if (bedRect.id === activePlateIdRef.current) continue;
 
-      const offset = plateOffsetForRef.current(plate.id);
-      const bedRect: Rect2D = {
-        minX: localPlateRect.minX + offset.dxMm,
-        maxX: localPlateRect.maxX + offset.dxMm,
-        minY: localPlateRect.minY + offset.dyMm,
-        maxY: localPlateRect.maxY + offset.dyMm,
-      };
       const bedPlacements = placeIntoBed(
         bedRect,
         { x: (bedRect.minX + bedRect.maxX) * 0.5, y: (bedRect.minY + bedRect.maxY) * 0.5 },
@@ -5440,10 +6279,10 @@ export function useSceneCollectionManager(options?: {
         // That bed's own millimetres, so it rides with the bed the way the active plate's
         // copies do.
         placedByEntry.set(entry.entryIndex, {
-          bedId: plate.id,
+          bedId: bedRect.id,
           slot: -1,
-          x: entry.x - offset.dxMm,
-          y: entry.y - offset.dyMm,
+          x: entry.x - bedRect.dxMm,
+          y: entry.y - bedRect.dyMm,
         });
       });
       pendingPlacements = bedPlacements.unplaced;
@@ -5539,6 +6378,10 @@ export function useSceneCollectionManager(options?: {
         meshModifiers: undefined,
         isSupportGeometry: entry.isSupportGeometry,
         linkGroupId: entry.linkGroupId,
+        materialProfileId: entry.materialProfileId,
+        materialBaseColor: entry.materialBaseColor,
+        bodyMaterialProfileIds: entry.bodyMaterialProfileIds,
+        bodyColors: entry.bodyColors,
         ...(assignedPlateIds[index] ? { plateId: assignedPlateIds[index] } : {}),
       };
     });
@@ -5555,7 +6398,7 @@ export function useSceneCollectionManager(options?: {
       schedulePostPaint(() => {
         beginSupportStateBatch();
         beginSupportStateBatch();
-        try {
+        withCleanup(() => {
           pasteModelSupports(
             pastedModels.flatMap((pastedModel, index) => {
               const sourceEntry = entries[index];
@@ -5569,10 +6412,10 @@ export function useSceneCollectionManager(options?: {
             }),
             { recordHistory: false },
           );
-        } finally {
+        }, () => {
           endSupportStateBatch();
           endSupportStateBatch();
-        }
+        });
 
         // The support state is only part of this step when a copied model brought some
         // with it: cloning it for a paste that carries none is the expensive half of
@@ -5597,7 +6440,7 @@ export function useSceneCollectionManager(options?: {
     }
 
     return createdIds;
-  }, [_, activeModelId, cloneGeometryWithBounds, defaultImportCenterXY.x, defaultImportCenterXY.y, modelClipboard, models, pushSceneSnapshotHistory, selectedModelIds, view3dSettings.depthMm, view3dSettings.originMode, view3dSettings.widthMm]);
+  }, [_, activeModelId, activePlateRect, cloneGeometryWithBounds, defaultImportCenterXY.x, defaultImportCenterXY.y, footprintForTransform, liveFramesFor, modelClipboard, models, pushSceneSnapshotHistory, selectedModelIds, view3dSettings]);
 
   const duplicateModelWithTransforms = useCallback((
     sourceId: string,
@@ -5656,6 +6499,10 @@ export function useSceneCollectionManager(options?: {
         meshModifiers: undefined,
         isSupportGeometry: source.isSupportGeometry,
         linkGroupId: source.linkGroupId,
+        materialProfileId: source.materialProfileId,
+        materialBaseColor: source.materialBaseColor,
+        bodyMaterialProfileIds: source.bodyMaterialProfileIds,
+        bodyColors: source.bodyColors,
       };
     });
 
@@ -5669,7 +6516,7 @@ export function useSceneCollectionManager(options?: {
     // never visually lag behind the moved source model during duplicate apply.
     beginSupportStateBatch();
     beginSupportStateBatch();
-    try {
+    withCleanup(() => {
       if (sourceTransform && !transformsEqual(source.transform, sourceTransform)) {
         transformSupportsForModel(sourceId, source.transform, sourceTransform);
       }
@@ -5724,10 +6571,10 @@ export function useSceneCollectionManager(options?: {
         });
         pushSceneSnapshotHistory(before, after, createdIds.length === 1 ? duplicateModelLabel(source.name) : duplicateModelsLabel(createdIds.length));
       }
-    } finally {
+    }, () => {
       endSupportStateBatch();
       endSupportStateBatch();
-    }
+    });
 
     return createdIds;
   }, [_, activeModelId, cloneGeometryWithBounds, models, pushSceneSnapshotHistory, selectedModelIds]);
@@ -5784,490 +6631,480 @@ export function useSceneCollectionManager(options?: {
 
     await waitForUiYield();
 
-    try {
-      const autoRepairScenes = shouldAutoRepairSceneImports(options);
-      const importResult = await pluginImport.handler(file, pluginImport.fileType);
+    return withCleanupAsync(async () => {
+      const outcome = await attemptAsync(async () => {
+        const autoRepairScenes = shouldAutoRepairSceneImports(options);
+        const importResult = await pluginImport.handler(file, pluginImport.fileType);
 
-      if (!importResult.success) {
-        throw new Error(importResult.error || `${pluginImport.fileType.displayName} import failed.`);
-      }
-
-      // Support both single-payload and array-payload plugins (e.g. multi-model LYS import).
-      const rawPayloads = Array.isArray(importResult.payload)
-        ? (importResult.payload as unknown[])
-        : [importResult.payload];
-
-      const normalizedPayloads = rawPayloads
-        .map((p) => normalizePluginSceneImportPayload(p))
-        .filter((p): p is PluginSceneImportPayload => p !== null);
-
-      if (normalizedPayloads.length === 0) {
-        throw new Error(`Plugin "${pluginImport.pluginId}" returned an unsupported scene payload.`);
-      }
-
-      // A scene whose models were hollowed before export carries the cavity as a
-      // second mesh, so the model alone slices filled. Ask before baking it in:
-      // the answer decides the geometry every stage below works on, so it is
-      // settled here, before any of it runs.
-      const hollowedPayloads = normalizedPayloads.filter(
-        (p) => readPayloadCavity(p) !== null,
-      );
-      let bakeImportedHollowing = true;
-      if (hollowedPayloads.length > 0 && !options?.suppressPlacementPrompt) {
-        const choice = await requestSceneImportHollowingChoice({
-          source: extension.slice(1).toUpperCase(),
-          fileName: file.name,
-          modelCount: normalizedPayloads.length,
-          hollowedModelCount: hollowedPayloads.length,
-        });
-        bakeImportedHollowing = choice === 'bake';
-      }
-
-      // Process all geometries sequentially
-      const processedItems: Array<{
-        normalized: PluginSceneImportPayload;
-        processed: GeometryWithBounds;
-      }> = [];
-      // Each baked model's shell as it was before the cavity joined it, read
-      // back below when the modifiers are stored.
-      const shellSnapshotByPayload = new Map<
-        PluginSceneImportPayload,
-        { sourcePositionsBase64: string; sourcePositionCount: number }
-      >();
-      for (const normalized of normalizedPayloads) {
-        // The plugin built this geometry in the renderer, so it has not been
-        // through the native loaders that refine coarse faces. Refine it here, and
-        // keep the normals the command returns: it ships one per face, so there is
-        // nothing left for `computeVertexNormals` to derive.
-        let geometry = normalized.geometry;
-        // Bake the cavity in first, so refine, classification and the BVH all
-        // describe the hollow solid rather than the shell that encloses it.
-        if (bakeImportedHollowing) {
-          const cavity = readPayloadCavity(normalized);
-          if (cavity) {
-            const shellTris = (geometry.getAttribute('position')?.count ?? 0) / 3;
-            // The shell before the cavity joins it is what Remove Hollowing
-            // restores, and this is the last point it exists on its own.
-            try {
-              shellSnapshotByPayload.set(normalized, snapshotGeometryPositions(geometry));
-            } catch (error) {
-              console.warn('[SceneCollection] Could not snapshot the pre-hollow shell', error);
-            }
-            geometry = mergeCavityIntoShell(geometry, cavity);
-            console.log(
-              `[SceneCollection] Baked cavity into model: ${shellTris.toLocaleString()} + `
-              + `${(cavity.length / 9).toLocaleString()} = `
-              + `${((geometry.getAttribute('position')?.count ?? 0) / 3).toLocaleString()} triangles`,
-            );
-          }
+        if (!importResult.success) {
+          throw new Error(importResult.error || `${pluginImport.fileType.displayName} import failed.`);
         }
-        let skipComputeNormals = false;
-        try {
-          const refined = await refineCoarseFaces(geometry);
-          if (refined) {
-            geometry = refined;
-            skipComputeNormals = true;
-          }
-        } catch (error) {
-          console.warn('[refine] plugin geometry left unrefined', error);
+
+        // Support both single-payload and array-payload plugins (e.g. multi-model LYS import).
+        const rawPayloads = Array.isArray(importResult.payload)
+          ? (importResult.payload as unknown[])
+          : [importResult.payload];
+
+        const normalizedPayloads = rawPayloads
+          .map((p) => normalizePluginSceneImportPayload(p))
+          .filter((p): p is PluginSceneImportPayload => p !== null);
+
+        if (normalizedPayloads.length === 0) {
+          throw new Error(`Plugin "${pluginImport.pluginId}" returned an unsupported scene payload.`);
         }
-        const processed = await processGeometry(geometry, {
-          center: false,
-          ...(skipComputeNormals ? { _skipComputeNormals: true } : {}),
-          nativeProcessingMode: autoRepairScenes ? 'auto' : 'none',
-          onNativeProcessingStage: (stage) => {
-            if (options?.suppressProgress) return;
 
-            if (stage === 'repairing') {
-              setImportProgress({
-                active: true,
-                type: 'scene',
-                label: importLabelFileType(pluginImport.fileType.displayName, _),
-                detail: normalizedPayloads.length > 1
-                  ? importDetailAutoRepairingMesh(processedItems.length + 1, normalizedPayloads.length, _)
-                  : importDetailAutoRepairingFile(file.name, _),
-                progress: null,
-              });
-              return;
+        // A scene whose models were hollowed before export carries the cavity as a
+        // second mesh, so the model alone slices filled. Ask before baking it in:
+        // the answer decides the geometry every stage below works on, so it is
+        // settled here, before any of it runs.
+        const hollowedPayloads = normalizedPayloads.filter(
+          (p) => readPayloadCavity(p) !== null,
+        );
+        let bakeImportedHollowing = true;
+        if (hollowedPayloads.length > 0 && !options?.suppressPlacementPrompt) {
+          const choice = await requestSceneImportHollowingChoice({
+            source: extension.slice(1).toUpperCase(),
+            fileName: file.name,
+            modelCount: normalizedPayloads.length,
+            hollowedModelCount: hollowedPayloads.length,
+          });
+          bakeImportedHollowing = choice === 'bake';
+        }
+
+        // Process all geometries sequentially
+        const processedItems: Array<{
+          normalized: PluginSceneImportPayload;
+          processed: GeometryWithBounds;
+        }> = [];
+        // Each baked model's shell as it was before the cavity joined it, read
+        // back below when the modifiers are stored.
+        const shellSnapshotByPayload = new Map<
+          PluginSceneImportPayload,
+          { sourcePositionsBase64: string; sourcePositionCount: number }
+        >();
+        for (const normalized of normalizedPayloads) {
+          let geometry = normalized.geometry;
+          // Bake the cavity in first, so classification and the BVH describe the
+          // hollow solid rather than the shell that encloses it.
+          if (bakeImportedHollowing) {
+            const cavity = readPayloadCavity(normalized);
+            if (cavity) {
+              const shellTris = (geometry.getAttribute('position')?.count ?? 0) / 3;
+              // The shell before the cavity joins it is what Remove Hollowing
+              // restores, and this is the last point it exists on its own.
+              try {
+                shellSnapshotByPayload.set(normalized, snapshotGeometryPositions(geometry));
+              } catch (error) {
+                console.warn('[SceneCollection] Could not snapshot the pre-hollow shell', error);
+              }
+              geometry = mergeCavityIntoShell(geometry, cavity);
+              console.log(
+                `[SceneCollection] Baked cavity into model: ${shellTris.toLocaleString()} + `
+                + `${(cavity.length / 9).toLocaleString()} = `
+                + `${((geometry.getAttribute('position')?.count ?? 0) / 3).toLocaleString()} triangles`,
+              );
             }
+          }
+          const processed = await processGeometry(geometry, {
+            center: false,
+            nativeProcessingMode: autoRepairScenes ? 'auto' : 'none',
+            skipClassification: skipsNativePassForModelOnly(
+              normalized.skipClassification === true,
+              autoRepairScenes,
+            ),
+            onNativeProcessingStage: (stage) => {
+              if (options?.suppressProgress) return;
 
-            if (stage === 'analyzing') {
-              setImportProgress({
-                active: true,
-                type: 'scene',
-                label: importLabelFileType(pluginImport.fileType.displayName, _),
-                detail: normalizedPayloads.length > 1
-                  ? importDetailInspectingMesh(processedItems.length + 1, normalizedPayloads.length, _)
-                  : importDetailInspectingFile(file.name, _),
-                progress: null,
-              });
-              return;
-            }
+              if (stage === 'repairing') {
+                setImportProgress({
+                  active: true,
+                  type: 'scene',
+                  label: importLabelFileType(pluginImport.fileType.displayName, _),
+                  detail: normalizedPayloads.length > 1
+                    ? importDetailAutoRepairingMesh(processedItems.length + 1, normalizedPayloads.length, _)
+                    : importDetailAutoRepairingFile(file.name, _),
+                  progress: null,
+                });
+                return;
+              }
 
-            if (stage === 'classifying') {
-              setImportProgress({
-                active: true,
-                type: 'scene',
-                label: importLabelFileType(pluginImport.fileType.displayName, _),
-                detail: normalizedPayloads.length > 1
-                  ? importDetailClassifyingMesh(processedItems.length + 1, normalizedPayloads.length, _)
-                  : importDetailClassifyingFile(file.name, _),
-                progress: null,
-              });
-            }
-          },
-        });
-        processedItems.push({ normalized, processed });
-      }
+              if (stage === 'analyzing') {
+                setImportProgress({
+                  active: true,
+                  type: 'scene',
+                  label: importLabelFileType(pluginImport.fileType.displayName, _),
+                  detail: normalizedPayloads.length > 1
+                    ? importDetailInspectingMesh(processedItems.length + 1, normalizedPayloads.length, _)
+                    : importDetailInspectingFile(file.name, _),
+                  progress: null,
+                });
+                return;
+              }
 
-      // Determine if any model is off-plate (check all)
-      const sourceCandidates = processedItems.map(({ normalized, processed }) => ({
-        geometry: processed,
-        transform: {
-          position: normalized.transform.position.clone(),
-          rotation: normalized.transform.rotation.clone(),
-          scale: normalized.transform.scale.clone(),
-        },
-      }));
-      const offPlateCount = sourceCandidates.filter(
-        (c) => !isModelFootprintInsidePlate({ geometry: c.geometry, transform: c.transform }),
-      ).length;
+              if (stage === 'classifying') {
+                setImportProgress({
+                  active: true,
+                  type: 'scene',
+                  label: importLabelFileType(pluginImport.fileType.displayName, _),
+                  detail: normalizedPayloads.length > 1
+                    ? importDetailClassifyingMesh(processedItems.length + 1, normalizedPayloads.length, _)
+                    : importDetailClassifyingFile(file.name, _),
+                  progress: null,
+                });
+              }
+            },
+          });
+          processedItems.push({ normalized, processed });
+        }
 
-      // Preserve authored placement by default. Only auto-arrange if models are off-plate
-      // and the user explicitly chooses auto-arrange in the prompt.
-      let shouldAutoArrangeOnImport = false;
-      if (offPlateCount > 0 && !options?.suppressPlacementPrompt) {
-        const choice = await requestSceneImportPlacementChoice({
-          source: extension.slice(1).toUpperCase(),
-          fileName: file.name,
-          modelCount: normalizedPayloads.length,
-          offPlateModelCount: offPlateCount,
-        });
-        shouldAutoArrangeOnImport = choice === 'auto_arrange';
-      }
-
-      // Arranging waits for the supports: the raft is what stands on the plate, and
-      // only the store can measure it. Models land where the file put them first.
-
-      const newModels: LoadedModel[] = [];
-      const supportEntries: Array<{
-        model: LoadedModel;
-        sourceTransform: ModelTransform;
-        supportData: PluginSceneImportPayload['supportData'];
-      }> = [];
-
-      for (let i = 0; i < processedItems.length; i++) {
-        const { normalized, processed } = processedItems[i];
-        const { transform: importedTransform, modelId: importedModelId, supportData, meshModifiers } = normalized;
-
-        const originalPosition = importedTransform.position.clone();
-        const sourceTransform: ModelTransform = {
-          position: originalPosition.clone(),
-          rotation: importedTransform.rotation.clone(),
-          scale: importedTransform.scale.clone(),
-        };
-
-        // The file's own place, which the arrange pass revises once supports exist.
-        const finalPosition = originalPosition.clone();
-        const finalRotation = importedTransform.rotation;
-
-        // Prefer the source file's own object name; fall back to the imported
-        // filename (with an index when the container held several models).
-        const modelName = normalized.objName
-          ? sanitizeImportedModelDisplayName(normalized.objName)
-          : processedItems.length === 1
-            ? sanitizeImportedModelDisplayName(file.name)
-            : `${sanitizeImportedModelDisplayName(file.name)} (${i + 1})`;
-
-        const model: LoadedModel = {
-          id: importedModelId || uuidv4(),
-          name: modelName,
-          fileUrl: '',
-          fileSizeBytes: file.size,
+        // Determine if any model is off-plate (check all)
+        const sourceCandidates = processedItems.map(({ normalized, processed }) => ({
           geometry: processed,
           transform: {
-            position: finalPosition,
-            rotation: finalRotation,
-            scale: importedTransform.scale,
+            position: normalized.transform.position.clone(),
+            rotation: normalized.transform.rotation.clone(),
+            scale: normalized.transform.scale.clone(),
           },
-          visible: true,
-          color: '#a3a3a3',
-          polygonCount: countTriangles(processed.geometry),
-          ignoreAutoLift: true,
-          meshModifiers: undefined,
-          manualZMoveOverride: true,
-        };
+        }));
+        const offPlateCount = sourceCandidates.filter(
+          (c) => !isModelFootprintInsidePlate({ geometry: c.geometry, transform: c.transform }),
+        ).length;
 
-        // Store meshModifiers externally so model objects stay lightweight
-        if (meshModifiers) {
-          const stored = cloneMeshModifiersShallow(meshModifiers);
-          const hollowing = (stored as ModelMeshModifiers).hollowing;
-          if (hollowing?.enabled && hollowing.cavityPositionsBase64) {
-            // `bakedIntoGeometry` is what the hollowing panel trusts when it
-            // decides whether the cavity is already in the mesh, so it has to
-            // follow the choice rather than the file's own claim. Declining
-            // keeps the cavity for Interior View and leaves the panel able to
-            // bake it later.
-            // The shell snapshot rides along when the cavity was baked, so
-            // Remove Hollowing has a solid to put back.
-            const shellSnapshot = shellSnapshotByPayload.get(normalized);
-            (stored as ModelMeshModifiers).hollowing = {
-              ...hollowing,
-              bakedIntoGeometry: bakeImportedHollowing,
-              ...(shellSnapshot ?? {}),
-            };
-          }
-          storeModelMeshModifiers(model.id, stored);
+        // Preserve authored placement by default. Only auto-arrange if models are off-plate
+        // and the user explicitly chooses auto-arrange in the prompt.
+        let shouldAutoArrangeOnImport = false;
+        if (offPlateCount > 0 && !options?.suppressPlacementPrompt) {
+          const choice = await requestSceneImportPlacementChoice({
+            source: extension.slice(1).toUpperCase(),
+            fileName: file.name,
+            modelCount: normalizedPayloads.length,
+            offPlateModelCount: offPlateCount,
+          });
+          shouldAutoArrangeOnImport = choice === 'auto_arrange';
         }
 
-        newModels.push(model);
-        supportEntries.push({ model, sourceTransform, supportData });
-      }
+        // Arranging waits for the supports: the raft is what stands on the plate, and
+        // only the store can measure it. Models land where the file put them first.
 
-      if (newModels.length === 0) {
-        throw new Error(`Plugin "${pluginImport.pluginId}" returned no importable models.`);
-      }
+        const newModels: LoadedModel[] = [];
+        const supportEntries: Array<{
+          model: LoadedModel;
+          sourceTransform: ModelTransform;
+          supportData: PluginSceneImportPayload['supportData'];
+        }> = [];
 
-      setModels((prev) => [...prev, ...newModels]);
-      setActiveModelId(newModels[newModels.length - 1].id);
-      setSelectedModelIds(newModels.map((m) => m.id));
+        for (let i = 0; i < processedItems.length; i++) {
+          const { normalized, processed } = processedItems[i];
+          const { transform: importedTransform, modelId: importedModelId, supportData, meshModifiers } = normalized;
 
-      // A rough arrangement on the raft each model stands on, now that the supports
-      // are in the store. The Arrange tool is where a careful nesting is asked for.
-      const arrangeImportedModels = () => {
-        if (!shouldAutoArrangeOnImport || newModels.length === 0) return;
-
-        const bedWidth = view3dSettings.widthMm;
-        const bedDepth = view3dSettings.depthMm;
-        const { minX: localMinX, minY: localMinY } = plateLocalRect(view3dSettings);
-
-        /** A model's footprint at a given Z, grown to the raft standing beside it. */
-        const footprintAt = (model: LoadedModel, rotationZ: number, reach: { x: number; y: number }) => {
-          const mesh = computeProjectedFootprintSize(
-            model.geometry,
-            new THREE.Euler(
-              model.transform.rotation.x,
-              model.transform.rotation.y,
-              rotationZ,
-              model.transform.rotation.order,
-            ),
-            model.transform.scale,
-          );
-          return { width: mesh.width + reach.x, depth: mesh.depth + reach.y };
-        };
-
-        const byId = new Map(newModels.map((model) => [model.id, model]));
-        const turnOf = new Map<string, number>();
-        const items: ShelfItem[] = newModels.map((model) => {
-          const currentZ = model.transform.rotation.z;
-          const turnedZ = currentZ + (Math.PI / 2);
-          turnOf.set(model.id, turnedZ);
-          const bare = computeProjectedFootprintSize(
-            model.geometry, model.transform.rotation, model.transform.scale,
-          );
-          // Only what stands on the plate: the raft around the model's roots.
-          const raft = estimateRaftBoundsForModel(model.id);
-          const reach = raft
-            ? {
-              x: Math.max(0, (raft.maxX - raft.minX) - bare.width),
-              y: Math.max(0, (raft.maxY - raft.minY) - bare.depth),
-            }
-            : { x: 0, y: 0 };
-          const asIs = footprintAt(model, currentZ, reach);
-          // The raft turns with the model, so its reach swaps axes with it.
-          const turned = footprintAt(model, turnedZ, { x: reach.y, y: reach.x });
-          return {
-            id: model.id,
-            width: asIs.width,
-            depth: asIs.depth,
-            turnedWidth: turned.width,
-            turnedDepth: turned.depth,
+          const originalPosition = importedTransform.position.clone();
+          const sourceTransform: ModelTransform = {
+            position: originalPosition.clone(),
+            rotation: importedTransform.rotation.clone(),
+            scale: importedTransform.scale.clone(),
           };
-        });
 
-        // Planned in each bed's own millimetres, then resolved: dynamic ordering
-        // re-lays the grid as beds are added, so an offset read early goes stale.
-        type PlannedSeat = { id: string; x: number; y: number; rotationZ: number };
-        const plateLocalSeats: PlannedSeat[][] = [];
+          // The file's own place, which the arrange pass revises once supports exist.
+          const finalPosition = originalPosition.clone();
+          const finalRotation = importedTransform.rotation;
 
-        const planSeats = (placements: ReturnType<typeof shelfPack>['placed']): PlannedSeat[] => (
-          placements.flatMap((placement) => {
-            const model = byId.get(placement.id);
-            if (!model) return [];
-            return [{
-              id: placement.id,
-              x: placement.x,
-              y: placement.y,
-              rotationZ: placement.turned
-                ? turnOf.get(placement.id) ?? model.transform.rotation.z
-                : model.transform.rotation.z,
-            }];
-          })
-        );
+          // Prefer the source file's own object name; fall back to the imported
+          // filename (with an index when the container held several models).
+          const modelName = normalized.objName
+            ? sanitizeImportedModelDisplayName(normalized.objName)
+            : processedItems.length === 1
+              ? sanitizeImportedModelDisplayName(file.name)
+              : `${sanitizeImportedModelDisplayName(file.name)} (${i + 1})`;
 
-        const packBed = (pending: ShelfItem[]) => shelfPack(pending, {
-          widthMm: bedWidth,
-          depthMm: bedDepth,
-          spacingMm: IMPORT_ARRANGE_SPACING_MM,
-        });
+          const model: LoadedModel = {
+            id: importedModelId || uuidv4(),
+            name: modelName,
+            fileUrl: '',
+            fileSizeBytes: file.size,
+            geometry: processed,
+            transform: {
+              position: finalPosition,
+              rotation: finalRotation,
+              scale: importedTransform.scale,
+            },
+            visible: true,
+            color: '#a3a3a3',
+            polygonCount: countTriangles(processed.geometry),
+            meshModifiers: undefined,
+          };
 
-        let pending = items;
-        const existingPlateIds = platesRef.current.map((plate) => plate.id);
-
-        // The beds the scene already has, in order.
-        for (let i = 0; i < existingPlateIds.length; i += 1) {
-          if (pending.length === 0) break;
-          const result = packBed(pending);
-          plateLocalSeats[i] = planSeats(result.placed);
-          const spilled = new Set(result.spilled);
-          pending = pending.filter((entry) => spilled.has(entry.id));
-        }
-
-        // Then a bed for each spill, still only planned.
-        const newBedSeats: PlannedSeat[][] = [];
-        let guard = 0;
-        while (pending.length > 0 && guard < MAX_IMPORT_PLATES) {
-          guard += 1;
-          const result = packBed(pending);
-
-          if (result.placed.length === 0) {
-            // Too large for an empty bed in either pose: it takes one on its own,
-            // overhanging, rather than being left adrift off every plate.
-            const stranded = pending[0];
-            const model = byId.get(stranded.id);
-            newBedSeats.push([{
-              id: stranded.id,
-              x: bedWidth * 0.5,
-              y: bedDepth * 0.5,
-              rotationZ: model?.transform.rotation.z ?? 0,
-            }]);
-            pending = pending.slice(1);
-            continue;
-          }
-
-          newBedSeats.push(planSeats(result.placed));
-          const spilled = new Set(result.spilled);
-          pending = pending.filter((entry) => spilled.has(entry.id));
-        }
-
-        // Every bed at once, so the grid settles before any offset is read.
-        const reserved = newBedSeats.length > 0
-          ? addPlatesRef.current(newBedSeats.length)
-          : null;
-
-        const seats = new Map<string, { x: number; y: number; rotationZ: number }>();
-        const placeOnBed = (plateId: string, planned: PlannedSeat[] | undefined) => {
-          if (!planned || planned.length === 0) return;
-          const { dxMm, dyMm } = reserved
-            ? reserved.offsets.get(plateId) ?? plateOffsetForRef.current(plateId)
-            : plateOffsetForRef.current(plateId);
-          for (const seat of planned) {
-            seats.set(seat.id, {
-              x: localMinX + dxMm + seat.x,
-              y: localMinY + dyMm + seat.y,
-              rotationZ: seat.rotationZ,
-            });
-          }
-        };
-
-        existingPlateIds.forEach((plateId, index) => placeOnBed(plateId, plateLocalSeats[index]));
-        newBedSeats.forEach((planned, index) => {
-          const plate = reserved?.added[index];
-          if (plate) placeOnBed(plate.id, planned);
-        });
-
-        const moved = newModels.filter((model) => {
-          const seat = seats.get(model.id);
-          if (!seat) return false;
-          return Math.abs(seat.x - model.transform.position.x) > 1e-6
-            || Math.abs(seat.y - model.transform.position.y) > 1e-6
-            || Math.abs(seat.rotationZ - model.transform.rotation.z) > 1e-6;
-        });
-        if (moved.length === 0) return;
-
-        const afterById = new Map(moved.map((model) => {
-          const seat = seats.get(model.id)!;
-          return [model.id, {
-            position: new THREE.Vector3(seat.x, seat.y, model.transform.position.z),
-            rotation: new THREE.Euler(
-              model.transform.rotation.x,
-              model.transform.rotation.y,
-              seat.rotationZ,
-              model.transform.rotation.order,
-            ),
-            scale: model.transform.scale.clone(),
-          }];
-        }));
-
-        setModels((prev) => prev.map((model) => {
-          const after = afterById.get(model.id);
-          return after ? { ...model, transform: after } : model;
-        }));
-
-        // The supports follow their model, in one notify for the whole run.
-        beginSupportStateBatch();
-        try {
-          for (const model of moved) {
-            const after = afterById.get(model.id);
-            if (!after) continue;
-            const before = {
-              position: model.transform.position.clone(),
-              rotation: model.transform.rotation.clone(),
-              scale: model.transform.scale.clone(),
-            };
-            // The model object is the one `newModels` holds, so later reads see the move.
-            model.transform = after;
-            transformSupportsForModel(model.id, before, after);
-          }
-        } finally {
-          endSupportStateBatch();
-        }
-      };
-
-      // Load supports for all models in a single animation frame batch
-      const pendingSupports = supportEntries.filter((e) => !!e.supportData);
-      if (pendingSupports.length > 0) {
-        const applySupports = () => {
-          beginSupportStateBatch();
-          try {
-            for (const { model, sourceTransform, supportData } of pendingSupports) {
-              applyImportDefaultsToRaftState();
-              // Bind these supports to THIS model. The plugin already stamps a
-              // modelId, but nothing verified it matched the id the host assigned
-              // the model -- so pass the host id and let the store reconcile.
-              mergeFromImportFormat(supportData!, model.id);
-              if (!transformsEqual(sourceTransform, model.transform)) {
-                transformSupportsForModel(model.id, sourceTransform, model.transform);
-              }
+          // Store meshModifiers externally so model objects stay lightweight
+          if (meshModifiers) {
+            const stored = cloneMeshModifiersShallow(meshModifiers);
+            const hollowing = (stored as ModelMeshModifiers).hollowing;
+            if (hollowing?.enabled && hollowing.cavityPositionsBase64) {
+              // `bakedIntoGeometry` is what the hollowing panel trusts when it
+              // decides whether the cavity is already in the mesh, so it has to
+              // follow the choice rather than the file's own claim. Declining
+              // keeps the cavity for Interior View and leaves the panel able to
+              // bake it later.
+              // The shell snapshot rides along when the cavity was baked, so
+              // Remove Hollowing has a solid to put back.
+              const shellSnapshot = shellSnapshotByPayload.get(normalized);
+              (stored as ModelMeshModifiers).hollowing = {
+                ...hollowing,
+                bakedIntoGeometry: bakeImportedHollowing,
+                ...(shellSnapshot ?? {}),
+              };
             }
-          } finally {
-            endSupportStateBatch();
+            storeModelMeshModifiers(model.id, stored);
           }
-          arrangeImportedModels();
-        };
-        if (typeof window !== 'undefined') {
-          requestAnimationFrame(applySupports);
-        } else {
-          applySupports();
+
+          newModels.push(model);
+          supportEntries.push({ model, sourceTransform, supportData });
         }
-      } else {
-        arrangeImportedModels();
-      }
 
-      const totalSupportCount = supportEntries.reduce(
-        (sum, e) => sum + countSupportEntries(e.supportData ?? null),
-        0,
-      );
-      if (!options?.suppressReport) {
-        emitSceneImportReport(
-          reportImportedScene(extension.slice(1).toUpperCase(), newModels.length, totalSupportCount, 0, _),
-          'success',
+        if (newModels.length === 0) {
+          throw new Error(`Plugin "${pluginImport.pluginId}" returned no importable models.`);
+        }
+
+        setModels((prev) => [...prev, ...newModels]);
+        setActiveModelId(newModels[newModels.length - 1].id);
+        setSelectedModelIds(newModels.map((m) => m.id));
+
+        // A rough arrangement on the raft each model stands on, now that the supports
+        // are in the store. The Arrange tool is where a careful nesting is asked for.
+        const arrangeImportedModels = () => {
+          if (!shouldAutoArrangeOnImport || newModels.length === 0) return;
+
+          const bedWidth = view3dSettings.widthMm;
+          const bedDepth = view3dSettings.depthMm;
+          const { minX: localMinX, minY: localMinY } = plateLocalRect(view3dSettings);
+
+          /** A model's footprint at a given Z, grown to the raft standing beside it. */
+          const footprintAt = (model: LoadedModel, rotationZ: number, reach: { x: number; y: number }) => {
+            const mesh = computeProjectedFootprintSize(
+              model.geometry,
+              new THREE.Euler(
+                model.transform.rotation.x,
+                model.transform.rotation.y,
+                rotationZ,
+                model.transform.rotation.order,
+              ),
+              model.transform.scale,
+            );
+            return { width: mesh.width + reach.x, depth: mesh.depth + reach.y };
+          };
+
+          const byId = new Map(newModels.map((model) => [model.id, model]));
+          const turnOf = new Map<string, number>();
+          const items: ShelfItem[] = newModels.map((model) => {
+            const currentZ = model.transform.rotation.z;
+            const turnedZ = currentZ + (Math.PI / 2);
+            turnOf.set(model.id, turnedZ);
+            const bare = computeProjectedFootprintSize(
+              model.geometry, model.transform.rotation, model.transform.scale,
+            );
+            // Only what stands on the plate: the raft around the model's roots.
+            const raft = estimateRaftBoundsForModel(model.id);
+            const reach = raft
+              ? {
+                x: Math.max(0, (raft.maxX - raft.minX) - bare.width),
+                y: Math.max(0, (raft.maxY - raft.minY) - bare.depth),
+              }
+              : { x: 0, y: 0 };
+            const asIs = footprintAt(model, currentZ, reach);
+            // The raft turns with the model, so its reach swaps axes with it.
+            const turned = footprintAt(model, turnedZ, { x: reach.y, y: reach.x });
+            return {
+              id: model.id,
+              width: asIs.width,
+              depth: asIs.depth,
+              turnedWidth: turned.width,
+              turnedDepth: turned.depth,
+            };
+          });
+
+          // Planned in each bed's own millimetres, then resolved: dynamic ordering
+          // re-lays the grid as beds are added, so an offset read early goes stale.
+          type PlannedSeat = { id: string; x: number; y: number; rotationZ: number };
+          const plateLocalSeats: PlannedSeat[][] = [];
+
+          const planSeats = (placements: ReturnType<typeof shelfPack>['placed']): PlannedSeat[] => (
+            placements.flatMap((placement) => {
+              const model = byId.get(placement.id);
+              if (!model) return [];
+              return [{
+                id: placement.id,
+                x: placement.x,
+                y: placement.y,
+                rotationZ: placement.turned
+                  ? turnOf.get(placement.id) ?? model.transform.rotation.z
+                  : model.transform.rotation.z,
+              }];
+            })
+          );
+
+          const packBed = (pending: ShelfItem[]) => shelfPack(pending, {
+            widthMm: bedWidth,
+            depthMm: bedDepth,
+            spacingMm: IMPORT_ARRANGE_SPACING_MM,
+          });
+
+          let pending = items;
+          const existingPlateIds = platesRef.current.map((plate) => plate.id);
+
+          // The beds the scene already has, in order.
+          for (let i = 0; i < existingPlateIds.length; i += 1) {
+            if (pending.length === 0) break;
+            const result = packBed(pending);
+            plateLocalSeats[i] = planSeats(result.placed);
+            const spilled = new Set(result.spilled);
+            pending = pending.filter((entry) => spilled.has(entry.id));
+          }
+
+          // Then a bed for each spill, still only planned.
+          const newBedSeats: PlannedSeat[][] = [];
+          let guard = 0;
+          while (pending.length > 0 && guard < MAX_IMPORT_PLATES) {
+            guard += 1;
+            const result = packBed(pending);
+
+            if (result.placed.length === 0) {
+              // Too large for an empty bed in either pose: it takes one on its own,
+              // overhanging, rather than being left adrift off every plate.
+              const stranded = pending[0];
+              const model = byId.get(stranded.id);
+              newBedSeats.push([{
+                id: stranded.id,
+                x: bedWidth * 0.5,
+                y: bedDepth * 0.5,
+                rotationZ: model?.transform.rotation.z ?? 0,
+              }]);
+              pending = pending.slice(1);
+              continue;
+            }
+
+            newBedSeats.push(planSeats(result.placed));
+            const spilled = new Set(result.spilled);
+            pending = pending.filter((entry) => spilled.has(entry.id));
+          }
+
+          // Every bed at once, so the grid settles before any offset is read.
+          const reserved = newBedSeats.length > 0
+            ? addPlatesRef.current(newBedSeats.length)
+            : null;
+
+          const seats = new Map<string, { x: number; y: number; rotationZ: number }>();
+          const placeOnBed = (plateId: string, planned: PlannedSeat[] | undefined) => {
+            if (!planned || planned.length === 0) return;
+            const { dxMm, dyMm } = reserved
+              ? reserved.offsets.get(plateId) ?? plateOffsetForRef.current(plateId)
+              : plateOffsetForRef.current(plateId);
+            for (const seat of planned) {
+              seats.set(seat.id, {
+                x: localMinX + dxMm + seat.x,
+                y: localMinY + dyMm + seat.y,
+                rotationZ: seat.rotationZ,
+              });
+            }
+          };
+
+          existingPlateIds.forEach((plateId, index) => placeOnBed(plateId, plateLocalSeats[index]));
+          newBedSeats.forEach((planned, index) => {
+            const plate = reserved?.added[index];
+            if (plate) placeOnBed(plate.id, planned);
+          });
+
+          const moved = newModels.filter((model) => {
+            const seat = seats.get(model.id);
+            if (!seat) return false;
+            return Math.abs(seat.x - model.transform.position.x) > 1e-6
+              || Math.abs(seat.y - model.transform.position.y) > 1e-6
+              || Math.abs(seat.rotationZ - model.transform.rotation.z) > 1e-6;
+          });
+          if (moved.length === 0) return;
+
+          const afterById = new Map(moved.map((model) => {
+            const seat = seats.get(model.id)!;
+            return [model.id, {
+              position: new THREE.Vector3(seat.x, seat.y, model.transform.position.z),
+              rotation: new THREE.Euler(
+                model.transform.rotation.x,
+                model.transform.rotation.y,
+                seat.rotationZ,
+                model.transform.rotation.order,
+              ),
+              scale: model.transform.scale.clone(),
+            }];
+          }));
+
+          setModels((prev) => prev.map((model) => {
+            const after = afterById.get(model.id);
+            return after ? { ...model, transform: after } : model;
+          }));
+
+          // The supports follow their model, in one notify for the whole run.
+          beginSupportStateBatch();
+          return withCleanup(() => {
+            for (const model of moved) {
+              const after = afterById.get(model.id);
+              if (!after) continue;
+              const before = {
+                position: model.transform.position.clone(),
+                rotation: model.transform.rotation.clone(),
+                scale: model.transform.scale.clone(),
+              };
+              // The model object is the one `newModels` holds, so later reads see the move.
+              model.transform = after;
+              transformSupportsForModel(model.id, before, after);
+            }
+          }, () => {
+            endSupportStateBatch();
+          });
+        };
+
+        // Load supports for all models in a single animation frame batch
+        const pendingSupports = supportEntries.filter((e) => !!e.supportData);
+        if (pendingSupports.length > 0) {
+          const applySupports = () => {
+            beginSupportStateBatch();
+            withCleanup(() => {
+              for (const { model, sourceTransform, supportData } of pendingSupports) {
+                applyImportDefaultsToRaftState();
+                // Bind these supports to THIS model. The plugin already stamps a
+                // modelId, but nothing verified it matched the id the host assigned
+                // the model -- so pass the host id and let the store reconcile.
+                mergeFromImportFormat(supportData!, model.id);
+                if (!transformsEqual(sourceTransform, model.transform)) {
+                  transformSupportsForModel(model.id, sourceTransform, model.transform);
+                }
+              }
+            }, () => {
+              endSupportStateBatch();
+            });
+            arrangeImportedModels();
+          };
+          if (typeof window !== 'undefined') {
+            requestAnimationFrame(applySupports);
+          } else {
+            applySupports();
+          }
+        } else {
+          arrangeImportedModels();
+        }
+
+        const totalSupportCount = supportEntries.reduce(
+          (sum, e) => sum + countSupportEntries(e.supportData ?? null),
+          0,
         );
-      }
+        if (!options?.suppressReport) {
+          emitSceneImportReport(
+            reportImportedScene(extension.slice(1).toUpperCase(), newModels.length, totalSupportCount, 0, _),
+            'success',
+          );
+        }
 
-      console.log(`[SceneCollection] ${extension} import successful: ${newModels.map((m) => m.name).join(', ')}`);
-      return true;
-    } catch (err) {
+        console.log(`[SceneCollection] ${extension} import successful: ${newModels.map((m) => m.name).join(', ')}`);
+        return true;
+      });
+      if (outcome.ok) return outcome.value;
+      const err = outcome.error;
       console.error('[SceneCollection] Failed to process plugin scene geometry:', err);
       const msg = err instanceof Error ? err.message : String(err);
       if (!options?.suppressReport) {
@@ -6277,7 +7114,7 @@ export function useSceneCollectionManager(options?: {
         window.alert(alertSceneImportFailed(msg, _));
       }
       return false;
-    } finally {
+    }, () => {
       if (!options?.suppressProgress) {
         setImportProgress({
           active: false,
@@ -6287,8 +7124,8 @@ export function useSceneCollectionManager(options?: {
           progress: null,
         });
       }
-    }
-  }, [_, emitSceneImportReport, findFreeSpotCentersForModels, getSceneExtension, isModelFootprintInsidePlate, processGeometry, requestSceneImportHollowingChoice, requestSceneImportPlacementChoice, scenePluginImportHandlersByExtension, setActiveModelId, setModels, setSelectedModelIds, shouldAutoRepairSceneImports, trackRecentOpenedFiles, waitForUiYield]);
+    });
+  }, [_, emitSceneImportReport, findFreeSpotCentersForModels, getSceneExtension, isModelFootprintInsidePlate, processGeometry, requestMissingPrinterPluginChoice, requestSceneImportHollowingChoice, requestSceneImportPlacementChoice, scenePluginImportHandlersByExtension, setActiveModelId, setModels, setSelectedModelIds, shouldAutoRepairSceneImports, trackRecentOpenedFiles, view3dSettings, waitForUiYield]);
 
   const handleImportVoxlFile = useCallback(async (file: File, options?: SceneImportRunOptions): Promise<boolean> => {
     if (!options?.suppressRecentTracking) {
@@ -6307,539 +7144,658 @@ export function useSceneCollectionManager(options?: {
 
     await waitForUiYield();
 
-    try {
-      const autoRepairScenes = shouldAutoRepairSceneImports(options);
-      // Peek at the first 6 bytes to detect the container. The binary container
-      // starts with "VOXL" magic (0x56 0x4F 0x58 0x4C) + uint16 version >= 2;
-      // anything else is either an obsolete V1 scene or not a VOXL file at all.
-      const headerBytes = new Uint8Array(await file.slice(0, 6).arrayBuffer());
-      const isV2 = isVoxlBinaryV2(headerBytes);
+    return withCleanupAsync(async () => {
+      const outcome = await attemptAsync(async () => {
+        const autoRepairScenes = shouldAutoRepairSceneImports(options);
+        // Peek at the first 6 bytes to detect the container. The binary container
+        // starts with "VOXL" magic (0x56 0x4F 0x58 0x4C) + uint16 version >= 2;
+        // anything else is either an obsolete V1 scene or not a VOXL file at all.
+        const headerBytes = new Uint8Array(await file.slice(0, 6).arrayBuffer());
+        const isV2 = isVoxlBinaryV2(headerBytes);
 
-      if (!isV2) {
-        const obsolete = detectObsoleteVoxlVersion(headerBytes);
-        if (obsolete) {
-          throw new VoxlObsoleteVersionError(obsolete);
-        }
-        throw new Error('Not a VOXL file: the VOXL binary header is missing.');
-      }
-
-      const importStarted = performance.now();
-      let committedAt = 0;
-      // The file's own path, when it has one: that is what lets the native loader
-      // read a mesh chunk by range instead of receiving its bytes. Same expression
-      // the sidecar resolution below uses.
-      const voxlPath = (file as File & { path?: string; filePath?: string }).path
-        || (file as File & { filePath?: string }).filePath
-        || options?.sourcePath
-        || undefined;
-      // With a path, the 13 mesh chunks (677 MB, ~2 s of inflate before any model
-      // work starts) stay where they are and the loader inflates each one itself.
-      // Without one — a zip entry, a synthesized file — nothing changes.
-      const parsed = await parseVoxlBinaryV2(new Uint8Array(await file.arrayBuffer()), {
-        deferMeshChunks: Boolean(voxlPath),
-      });
-      const parsedAt = performance.now();
-      const document: VoxlDocumentV1 = parsed.document;
-      const resolvedMeshBytes: Map<string, Uint8Array> = parsed.meshBytes;
-      const resolvedOriginalMeshBytes = parsed.originalMeshBytes;
-      const originalMeshChunks = parsed.originalMeshChunks;
-      // sourceVersion is 3.1 only when the file actually carries modifier
-      // chunks; anything lower is treated as inline for format preservation.
-      lastLoadedVoxlFormatChunkedRef.current = parsed.sourceVersion >= 3.1;
-
-      // The file's plates, read once: the models below are stamped with the
-      // plate they stand on, and the scene adopts the list after they land.
-      const scenePlates = readScenePlates(document.scene);
-      const importedPlateIds = new Set(scenePlates.plates.map((plate) => plate.id));
-      const importedDefaultPlateId = scenePlates.plates[0]?.id;
-      /** A model's plate, when the file names one of its own; otherwise its first. */
-      const plateIdForImport = (raw?: string): string | undefined =>
-        raw && importedPlateIds.has(raw) ? raw : importedDefaultPlateId;
-
-      const existingIds = new Set(modelsRef.current.map((model) => model.id));
-      const idMap = new Map<string, string>();
-      const importedModels: LoadedModel[] = [];
-      let skippedModels = 0;
-
-      // Identical-geometry dedup: a scene with N copies of one mesh (e.g. a
-      // Fill-Plate bed) stores N identical payloads, and decode + SHA-256 +
-      // native repair per copy dominates load time. Build each UNIQUE mesh
-      // once (keyed by its content SHA) and share the result for duplicates
-      // via the existing cloneGeometryWithBounds({ shared: true }) — the same
-      // path duplicate/paste already use.
-      const builtGeometryByHash = new Map<string, GeometryWithBounds>();
-      let dedupHits = 0;
-
-      // Build every unique mesh, a couple at a time, before the placement loop.
-      // Placement stays in order below because it depends on what is already on the
-      // plate; building does not. Each build is a native round trip with serial
-      // phases (parse, refine, classify) around a parallel one, so two in flight let
-      // one model's serial phase run during another's. The hash is computed here once
-      // per model and reused by the loop, so neither the content hash nor the
-      // integrity check is paid twice.
-      //
-      // The `classification` a `MODL` entry carries is **not** used. It is a boundary
-      // into the soup the file stores, and a file written before the mesh chunk's
-      // signature could see a reordered soup pairs it with a different order: the
-      // boundary then cuts a slab out of the model and paints it as support. A count
-      // check cannot tell those apart, so the loader classifies the payload it just
-      // built and the sections come from that answer. Cost: one classify per model on
-      // load — the same pass a fresh STL import pays, done natively inside the loader
-      // rather than as a second round trip.
-      const buildOptionsFor = (model: (typeof document.models)[number]): ProcessGeometryOptions => ({
-        nativeProcessingMode: autoRepairScenes ? 'auto' : 'none',
-        assumeSupportGeometry: model.isSupportGeometry,
-        skipClassification: model.isSupportGeometry,
-        // The payload is the scene's own mesh: refining it again changes the count and
-        // order every boundary indexes, and grows it on each round trip.
-        _refine: false,
-      });
-      const hashByModelId = new Map<string, string>();
-      const uniqueBuilds = new Map<
-        string,
-        {
-          bytes?: Uint8Array;
-          range?: VoxlMeshRange;
-          name: string;
-          model: (typeof document.models)[number];
-        }
-      >();
-      const meshRanges = parsed.meshRanges;
-      for (const [index, model] of document.models.entries()) {
-        const meshRef = model.mesh;
-        const bytes = resolvedMeshBytes.get(model.id);
-        const range = meshRanges?.get(model.id);
-        if (!meshRef || meshRef.mode !== 'embedded-chunk' || (!bytes && !range)) continue;
-        const declaredSha = typeof meshRef.sha256 === 'string' && meshRef.sha256.trim().length > 0
-          ? meshRef.sha256.trim().toLowerCase()
-          : undefined;
-        // A deferred chunk has no bytes to hash. Its identity inside the file is its
-        // chunk anyway — a V3 duplicate points at the owner's chunk — so the chunk
-        // index is the dedup key, and it is stable for the whole parse.
-        const contentHash = declaredSha
-          ?? (range
-            ? `chunk:${typeof meshRef.chunkIndex === 'number' ? meshRef.chunkIndex : index}`
-            : await sha256Hex(bytes!));
-        hashByModelId.set(model.id, contentHash);
-        if (builtGeometryByHash.has(contentHash) || uniqueBuilds.has(contentHash)) continue;
-        uniqueBuilds.set(contentHash, {
-          ...(bytes ? { bytes } : { range: range! }),
-          name: meshRef.fileName?.trim() || `${model.name || 'model'}.stl`,
-          model,
-        });
-      }
-      if (uniqueBuilds.size > 0) {
-        let finished = 0;
-        const buildCount = uniqueBuilds.size;
-        // Every mesh's occlusion bake is left in flight rather than awaited per
-        // model: it is the GPU's work (0.4-1.2 s a model on the scene this was
-        // measured against) while the remaining meshes are still being parsed,
-        // refined and classified, and running them one model at a time left the
-        // GPU idle for most of the load. They are all awaited below, before any
-        // model is placed, so each one's first frame still carries its occlusion
-        // — the pop-in that baking after the fact produced.
-        const pendingOcclusionBakes: Array<Promise<boolean>> = [];
-        await runWithConcurrency([...uniqueBuilds], VOXL_BUILD_CONCURRENCY, async ([hash, spec]) => {
-          try {
-            const options = {
-              ...buildOptionsFor(spec.model),
-              _deferOcclusionBake: (bake: Promise<boolean>) => pendingOcclusionBakes.push(bake),
-            };
-            const built = spec.range && voxlPath
-              ? await loadMeshGeometryFromRange(voxlPath, spec.range, spec.name, options)
-              : await loadMeshGeometry(spec.bytes!, spec.name, options);
-            builtGeometryByHash.set(hash, built);
-          } catch (error) {
-            // The loop below reports the model as skipped; one mesh that will not
-            // build is not worth failing the whole scene over.
-            console.error(`[SceneCollection] Failed building VOXL mesh "${spec.model.name}"`, error);
+        if (!isV2) {
+          const obsolete = detectObsoleteVoxlVersion(headerBytes);
+          if (obsolete) {
+            throw new VoxlObsoleteVersionError(obsolete);
           }
-          finished += 1;
+          throw new Error('Not a VOXL file: the VOXL binary header is missing.');
+        }
+
+        const importStarted = performance.now();
+        let committedAt = 0;
+        // The file's own path, when it has one: that is what lets the native loader
+        // read a mesh chunk by range instead of receiving its bytes. Same expression
+        // the sidecar resolution below uses.
+        const voxlPath = (file as File & { path?: string; filePath?: string }).path
+          || (file as File & { filePath?: string }).filePath
+          || options?.sourcePath
+          || undefined;
+        // With a path, the 13 mesh chunks (677 MB, ~2 s of inflate before any model
+        // work starts) stay where they are and the loader inflates each one itself.
+        // Without one — a zip entry, a synthesized file — nothing changes.
+        const parsed = await parseVoxlBinaryV2(new Uint8Array(await file.arrayBuffer()), {
+          deferMeshChunks: Boolean(voxlPath),
+        });
+        const parsedAt = performance.now();
+        const document: VoxlDocumentV1 = parsed.document;
+        const sceneMaterials: unknown[] = Array.isArray(document.materials) ? document.materials : [];
+
+        // Check the printer's plugin before inflating a single mesh: a scene owned by
+        // an uninstalled plugin can only keep geometry, and the answer decides whether
+        // this load is worth starting at all.
+        let skipPrinterMetadata = false;
+        const recordedPrinterEarly = document.meta?.printer;
+        if (recordedPrinterEarly) {
+          const installedEarly = findPrinterProfileForBundle(recordedPrinterEarly, getProfileStoreSnapshot());
+          const missing = installedEarly?.missingPlugin;
+          if (missing) {
+            const recordedName = typeof recordedPrinterEarly.printer.name === 'string'
+              ? recordedPrinterEarly.printer.name
+              : undefined;
+            const choice = await requestMissingPrinterPluginChoice({
+              pluginName: missing.name,
+              ...(recordedName ? { printerName: recordedName } : {}),
+            });
+            if (choice === 'manage') return false;
+            skipPrinterMetadata = true;
+          }
+        }
+        const bodyChunks = parsed.bodyChunks;
+        const resolvedMeshBytes: Map<string, Uint8Array> = parsed.meshBytes;
+        const resolvedOriginalMeshBytes = parsed.originalMeshBytes;
+        const originalMeshChunks = parsed.originalMeshChunks;
+        // sourceVersion is 3.1 only when the file actually carries modifier
+        // chunks; anything lower is treated as inline for format preservation.
+        lastLoadedVoxlFormatChunkedRef.current = parsed.sourceVersion >= 3.1;
+
+        // The file's plates, read once: the models below are stamped with the
+        // plate they stand on, and the scene adopts the list after they land.
+        const scenePlates = readScenePlates(document.scene);
+        const importedPlateIds = new Set(scenePlates.plates.map((plate) => plate.id));
+        const importedDefaultPlateId = scenePlates.plates[0]?.id;
+        /** A model's plate, when the file names one of its own; otherwise its first. */
+        const plateIdForImport = (raw?: string): string | undefined =>
+          raw && importedPlateIds.has(raw) ? raw : importedDefaultPlateId;
+
+        const existingIds = new Set(modelsRef.current.map((model) => model.id));
+        const idMap = new Map<string, string>();
+        const importedModels: LoadedModel[] = [];
+        let skippedModels = 0;
+
+        // Identical-geometry dedup: a scene with N copies of one mesh (e.g. a
+        // Fill-Plate bed) stores N identical payloads, and decode + SHA-256 +
+        // native repair per copy dominates load time. Build each UNIQUE mesh
+        // once (keyed by its content SHA) and share the result for duplicates
+        // via the existing cloneGeometryWithBounds({ shared: true }) — the same
+        // path duplicate/paste already use.
+        const builtGeometryByHash = new Map<string, GeometryWithBounds>();
+        let dedupHits = 0;
+
+        // Build every unique mesh, a couple at a time, before the placement loop.
+        // Placement stays in order below because it depends on what is already on the
+        // plate; building does not. Each build is a native round trip with serial
+        // phases (parse, classify) around a parallel one, so two in flight let
+        // one model's serial phase run during another's. The hash is computed here once
+        // per model and reused by the loop, so neither the content hash nor the
+        // integrity check is paid twice.
+        //
+        // The `classification` a `MODL` entry carries is **not** used. It is a boundary
+        // into the soup the file stores, and a file written before the mesh chunk's
+        // signature could see a reordered soup pairs it with a different order: the
+        // boundary then cuts a slab out of the model and paints it as support. A count
+        // check cannot tell those apart, so the loader classifies the payload it just
+        // built and the sections come from that answer. Cost: one classify per model on
+        // load — the same pass a fresh STL import pays, done natively inside the loader
+        // rather than as a second round trip.
+        const buildOptionsFor = (model: (typeof document.models)[number]): ProcessGeometryOptions => ({
+          nativeProcessingMode: autoRepairScenes ? 'auto' : 'none',
+          assumeSupportGeometry: model.isSupportGeometry,
+          skipClassification: model.isSupportGeometry,
+        });
+        const hashByModelId = new Map<string, string>();
+        const uniqueBuilds = new Map<
+          string,
+          {
+            bytes?: Uint8Array;
+            range?: VoxlMeshRange;
+            name: string;
+            model: (typeof document.models)[number];
+          }
+        >();
+        const meshRanges = parsed.meshRanges;
+        for (const [index, model] of document.models.entries()) {
+          const meshRef = model.mesh;
+          const bytes = resolvedMeshBytes.get(model.id);
+          const range = meshRanges?.get(model.id);
+          if (!meshRef || meshRef.mode !== 'embedded-chunk' || (!bytes && !range)) continue;
+          const declaredSha = typeof meshRef.sha256 === 'string' && meshRef.sha256.trim().length > 0
+            ? meshRef.sha256.trim().toLowerCase()
+            : undefined;
+          // A deferred chunk has no bytes to hash. Its identity inside the file is its
+          // chunk anyway — a V3 duplicate points at the owner's chunk — so the chunk
+          // index is the dedup key, and it is stable for the whole parse.
+          const contentHash = declaredSha
+            ?? (range
+              ? `chunk:${typeof meshRef.chunkIndex === 'number' ? meshRef.chunkIndex : index}`
+              : await sha256Hex(bytes!));
+          hashByModelId.set(model.id, contentHash);
+          if (builtGeometryByHash.has(contentHash) || uniqueBuilds.has(contentHash)) continue;
+          uniqueBuilds.set(contentHash, {
+            ...(bytes ? { bytes } : { range: range! }),
+            name: meshRef.fileName?.trim() || `${model.name || 'model'}.stl`,
+            model,
+          });
+        }
+        if (uniqueBuilds.size > 0) {
+          let finished = 0;
+          const buildCount = uniqueBuilds.size;
+          // Every mesh's occlusion bake is left in flight rather than awaited per
+          // model: it is the GPU's work (0.4-1.2 s a model on the scene this was
+          // measured against) while the remaining meshes are still being parsed
+          // and classified, and running them one model at a time left the
+          // GPU idle for most of the load. They are all awaited below, before any
+          // model is placed, so each one's first frame still carries its occlusion
+          // — the pop-in that baking after the fact produced.
+          const pendingOcclusionBakes: Array<Promise<boolean>> = [];
+          await runWithConcurrency([...uniqueBuilds], VOXL_BUILD_CONCURRENCY, async ([hash, spec]) => {
+            const outcome = await attemptAsync(async () => {
+              const options = {
+                ...buildOptionsFor(spec.model),
+                _deferOcclusionBake: (bake: Promise<boolean>) => pendingOcclusionBakes.push(bake),
+              };
+              const built = spec.range && voxlPath
+                ? await loadMeshGeometryFromRange(voxlPath, spec.range, spec.name, options)
+                : await loadMeshGeometry(spec.bytes!, spec.name, options);
+              builtGeometryByHash.set(hash, built);
+            });
+            if (!outcome.ok) {
+              const error = outcome.error;
+              // The loop below reports the model as skipped; one mesh that will not
+              // build is not worth failing the whole scene over.
+              console.error(`[SceneCollection] Failed building VOXL mesh "${spec.model.name}"`, error);
+            }
+            finished += 1;
+            setImportProgress({
+              active: true,
+              type: 'scene',
+              label: importLabelVoxlScene(_),
+              detail: importDetailVoxlModel(finished, buildCount, spec.model.name, _),
+              progress: null,
+            });
+          });
+          await Promise.all(pendingOcclusionBakes);
+        }
+        const builtAt = performance.now();
+
+        for (let i = 0; i < document.models.length; i += 1) {
+          const model = document.models[i];
+          const meshRef = model.mesh;
+
+          if (!meshRef) {
+            console.warn(`[SceneCollection] Skipping VOXL model "${model.name}": missing mesh descriptor.`);
+            skippedModels += 1;
+            continue;
+          }
+
           setImportProgress({
             active: true,
             type: 'scene',
             label: importLabelVoxlScene(_),
-            detail: importDetailVoxlModel(finished, buildCount, spec.model.name, _),
+            detail: importDetailVoxlModel(i + 1, document.models.length, model.name, _),
             progress: null,
           });
-        });
-        await Promise.all(pendingOcclusionBakes);
-      }
-      const builtAt = performance.now();
 
-      for (let i = 0; i < document.models.length; i += 1) {
-        const model = document.models[i];
-        const meshRef = model.mesh;
-
-        if (!meshRef) {
-          console.warn(`[SceneCollection] Skipping VOXL model "${model.name}": missing mesh descriptor.`);
-          skippedModels += 1;
-          continue;
-        }
-
-        setImportProgress({
-          active: true,
-          type: 'scene',
-          label: importLabelVoxlScene(_),
-          detail: importDetailVoxlModel(i + 1, document.models.length, model.name, _),
-          progress: null,
-        });
-
-        if (meshRef.mode !== 'embedded-chunk') {
-          console.warn(`[SceneCollection] Skipping VOXL model "${model.name}": mesh mode \"${meshRef.mode}\" is not importable without embedded mesh data.`);
-          skippedModels += 1;
-          continue;
-        }
-
-        // Mesh bytes arrive pre-decoded from the container's MESH chunks — unless
-        // the parse deferred them, in which case the location is what arrives and
-        // the native loader reads it.
-        const meshDataBytes = resolvedMeshBytes.get(model.id);
-        const meshRange = meshRanges?.get(model.id);
-        if (!meshDataBytes && !(meshRange && voxlPath)) {
-          console.warn(`[SceneCollection] Skipping VOXL model "${model.name}": missing embedded mesh payload.`);
-          skippedModels += 1;
-          continue;
-        }
-
-        try {
-          const bytes = meshDataBytes;
-
-          // Dedup key: the file's own SHA when present, else the content hash
-          // (also the integrity value). Compute once; reused as the cache key.
-          const declaredSha =
-            typeof meshRef.sha256 === 'string' && meshRef.sha256.trim().length > 0
-              ? meshRef.sha256.trim().toLowerCase()
-              : undefined;
-          // Computed by the build pass above; the fallback covers a model it skipped.
-          const contentHash = hashByModelId.get(model.id)
-            ?? declaredSha
-            ?? (bytes ? await sha256Hex(bytes) : `chunk:${typeof meshRef.chunkIndex === 'number' ? meshRef.chunkIndex : i}`);
-
-          const cached = builtGeometryByHash.get(contentHash);
-          let geometry: GeometryWithBounds;
-          if (cached) {
-            // Identical mesh already built — clone, skipping decode + native
-            // repair entirely (the expensive part). Integrity was verified on
-            // the first occurrence.
-            dedupHits += 1;
-            console.log(
-              `[SceneCollection] Geometry with hash ${contentHash} already processed — cloning it.`,
-            );
-            geometry = cloneGeometryWithBounds(cached, { shared: true });
-          } else {
-            // A deferred chunk has no bytes here to hash: its integrity is the
-            // container's own (the directory ranges are bounds-checked as the file
-            // is parsed) and the loader refuses a short read. The byte-source path
-            // below verifies the declared SHA as before.
-            if (declaredSha && bytes) {
-              const actual = await sha256Hex(bytes);
-              if (actual !== declaredSha) {
-                throw new Error('VOXL integrity check failed (SHA-256 mismatch).');
-              }
-            }
-            // The build pass above builds every unique mesh; reaching here means that
-            // build failed, and it already logged why.
-            throw new Error(`VOXL mesh for "${model.name}" did not build.`);
+          if (meshRef.mode !== 'embedded-chunk') {
+            console.warn(`[SceneCollection] Skipping VOXL model "${model.name}": mesh mode \"${meshRef.mode}\" is not importable without embedded mesh data.`);
+            skippedModels += 1;
+            continue;
           }
 
-          let resolvedId = model.id;
-          if (!resolvedId || existingIds.has(resolvedId)) {
-            resolvedId = uuidv4();
+          // Mesh bytes arrive pre-decoded from the container's MESH chunks — unless
+          // the parse deferred them, in which case the location is what arrives and
+          // the native loader reads it.
+          const meshDataBytes = resolvedMeshBytes.get(model.id);
+          const meshRange = meshRanges?.get(model.id);
+          if (!meshDataBytes && !(meshRange && voxlPath)) {
+            console.warn(`[SceneCollection] Skipping VOXL model "${model.name}": missing embedded mesh payload.`);
+            skippedModels += 1;
+            continue;
           }
-          existingIds.add(resolvedId);
-          idMap.set(model.id, resolvedId);
 
-          const origMeshBytes = resolvedOriginalMeshBytes?.get(model.id);
-          const origMeshChunk = originalMeshChunks?.get(model.id);
+          const outcome = await attemptAsync(async () => {
+            const bytes = meshDataBytes;
 
-          if (origMeshChunk) {
-            void meshChunkStore.bake({
-              modelId: resolvedId,
-              slot: 'original',
-              signature: `original:${resolvedId}`,
-              precompressed: origMeshChunk,
-              encode: () => origMeshBytes || new Uint8Array(0),
-            });
-          } else if (origMeshBytes) {
-            void meshChunkStore.bake({
-              modelId: resolvedId,
-              slot: 'original',
-              signature: `original:${resolvedId}`,
-              encode: () => origMeshBytes,
-            });
-          } else {
-            const voxlFilePath = (file as File & { path?: string; filePath?: string }).path
-              || (file as File & { filePath?: string }).filePath
-              || options?.sourcePath;
-            const origRefToResolve = model.originalRef ?? (
-              typeof model.sourcePath === 'string' && model.sourcePath.trim().length > 0
-                ? { mode: 'external-file' as const, fileName: model.sourcePath }
-                : undefined
-            );
-            const sidecarPath = resolveOriginalRefSidecar(origRefToResolve, voxlFilePath || undefined);
+            // Dedup key: the file's own SHA when present, else the content hash
+            // (also the integrity value). Compute once; reused as the cache key.
+            const declaredSha =
+              typeof meshRef.sha256 === 'string' && meshRef.sha256.trim().length > 0
+                ? meshRef.sha256.trim().toLowerCase()
+                : undefined;
+            // Computed by the build pass above; the fallback covers a model it skipped.
+            const contentHash = hashByModelId.get(model.id)
+              ?? declaredSha
+              ?? (bytes ? await sha256Hex(bytes) : `chunk:${typeof meshRef.chunkIndex === 'number' ? meshRef.chunkIndex : i}`);
 
-            if (sidecarPath) {
-              try {
-                const sidecarBytes = await readSidecarFileBytes(sidecarPath);
-                if (sidecarBytes) {
-                  void meshChunkStore.bake({
-                    modelId: resolvedId,
-                    slot: 'original',
-                    signature: `original:${resolvedId}`,
-                    encode: () => sidecarBytes,
-                  });
+            const cached = builtGeometryByHash.get(contentHash);
+            let geometry: GeometryWithBounds;
+            if (cached) {
+              // Identical mesh already built — clone, skipping decode + native
+              // repair entirely (the expensive part). Integrity was verified on
+              // the first occurrence.
+              dedupHits += 1;
+              console.log(
+                `[SceneCollection] Geometry with hash ${contentHash} already processed — cloning it.`,
+              );
+              geometry = cloneGeometryWithBounds(cached, { shared: true });
+            } else {
+              // A deferred chunk has no bytes here to hash: its integrity is the
+              // container's own (the directory ranges are bounds-checked as the file
+              // is parsed) and the loader refuses a short read. The byte-source path
+              // below verifies the declared SHA as before.
+              if (declaredSha && bytes) {
+                const actual = await sha256Hex(bytes);
+                if (actual !== declaredSha) {
+                  throw new Error('VOXL integrity check failed (SHA-256 mismatch).');
                 }
-              } catch (err) {
-                console.warn(`[SceneCollection] Unreadable sidecar file at "${sidecarPath}", falling back to preview:`, err);
+              }
+              // The build pass above builds every unique mesh; reaching here means that
+              // build failed, and it already logged why.
+              throw new Error(`VOXL mesh for "${model.name}" did not build.`);
+            }
+
+            let resolvedId = model.id;
+            if (!resolvedId || existingIds.has(resolvedId)) {
+              resolvedId = uuidv4();
+            }
+            existingIds.add(resolvedId);
+            idMap.set(model.id, resolvedId);
+
+            const origMeshBytes = resolvedOriginalMeshBytes?.get(model.id);
+            const origMeshChunk = originalMeshChunks?.get(model.id);
+
+            if (origMeshChunk) {
+              void meshChunkStore.bake({
+                modelId: resolvedId,
+                slot: 'original',
+                signature: `original:${resolvedId}`,
+                precompressed: origMeshChunk,
+                encode: () => origMeshBytes || new Uint8Array(0),
+              });
+            } else if (origMeshBytes) {
+              void meshChunkStore.bake({
+                modelId: resolvedId,
+                slot: 'original',
+                signature: `original:${resolvedId}`,
+                encode: () => origMeshBytes,
+              });
+            } else {
+              const voxlFilePath = (file as File & { path?: string; filePath?: string }).path
+                || (file as File & { filePath?: string }).filePath
+                || options?.sourcePath;
+              const origRefToResolve = model.originalRef ?? (
+                typeof model.sourcePath === 'string' && model.sourcePath.trim().length > 0
+                  ? { mode: 'external-file' as const, fileName: model.sourcePath }
+                  : undefined
+              );
+              const sidecarPath = resolveOriginalRefSidecar(origRefToResolve, voxlFilePath || undefined);
+
+              if (sidecarPath) {
+                try {
+                  const sidecarBytes = await readSidecarFileBytes(sidecarPath);
+                  if (sidecarBytes) {
+                    void meshChunkStore.bake({
+                      modelId: resolvedId,
+                      slot: 'original',
+                      signature: `original:${resolvedId}`,
+                      encode: () => sidecarBytes,
+                    });
+                  }
+                } catch (err) {
+                  console.warn(`[SceneCollection] Unreadable sidecar file at "${sidecarPath}", falling back to preview:`, err);
+                }
               }
             }
-          }
 
-          const polygonCount = countTriangles(geometry.geometry);
-          const color = clampHexColor(model.color, DEFAULT_MESH_COLOR);
-          const importedPlateId = plateIdForImport(model.plateId);
-
-          importedModels.push({
-            id: resolvedId,
-            name: sanitizeImportedModelDisplayName(model.name),
-            fileUrl: '',
-            ...(importedPlateId ? { plateId: importedPlateId } : {}),
-            sourcePath: model.sourcePath ?? undefined,
-            originalRef: model.originalRef,
-            fileSizeBytes: model.fileSizeBytes,
-            geometry,
-            transform: {
-              position: new THREE.Vector3(model.transform.position.x, model.transform.position.y, model.transform.position.z),
-              rotation: eulerFromGlobalEuler(model.transform.rotation),
-              scale: new THREE.Vector3(model.transform.scale.x, model.transform.scale.y, model.transform.scale.z),
-            },
-            visible: model.visible,
-            color,
-            polygonCount,
-            meshModifiers: undefined,
-            ignoreAutoLift: true,
-            manualZMoveOverride: true,
-            isSupportGeometry: model.isSupportGeometry,
-            linkGroupId: model.linkGroupId,
-          });
-
-          // Store meshModifiers externally so model objects stay lightweight
-          if (model.meshModifiers) {
-            storeModelMeshModifiers(resolvedId, cloneMeshModifiersShallow(model.meshModifiers));
-          }
-        } catch (error) {
-          console.error(`[SceneCollection] Failed importing embedded VOXL mesh for model "${model.name}"`, error);
-          skippedModels += 1;
-        }
-      }
-
-      if (dedupHits > 0) {
-        console.log(
-          `[SceneCollection] VOXL load: ${builtGeometryByHash.size} unique mesh(es) built, ` +
-          `${dedupHits} duplicate(s) reused (skipped decode + native repair).`,
-        );
-      }
-
-      const placedAt = performance.now();
-
-      const sourceTransformsByModelId = new Map<string, ModelTransform>();
-      for (const imported of importedModels) {
-        sourceTransformsByModelId.set(imported.id, cloneTransform(imported.transform));
-      }
-
-      // The file's models stand where its own printer's beds were laid out, and the cascade
-      // spaces beds by the build volume: on any other printer every bed but the first is
-      // somewhere else, so the models have to make the same move. A model centred on plate 2
-      // stays centred on plate 2. The file's supports follow their models, because the shift
-      // is the delta against the transforms captured above.
-      const recordedLayoutMm = document.meta?.printer?.printer.buildVolumeMm;
-      if (recordedLayoutMm && scenePlates.plates.length > 1) {
-        const filePlates = scenePlates.plates.map((plate) => ({ id: plate.id, name: plate.name ?? '' }));
-        const shifted = modelsShiftedForRelaidPlates(filePlates, filePlates, importedModels, {
-          laidOut: {
-            widthMm: recordedLayoutMm.width,
-            depthMm: recordedLayoutMm.depth,
-            originMode: view3dSettings.originMode,
-          },
-          // The grid the file's beds were laid out on, which is what its model positions
-          // are measured against. A file that does not say was written under the dynamic
-          // grid, the only one there was. Without this, opening a scene in the other
-          // ordering would leave every model standing where its bed no longer is.
-          wasOrdering: readPlateOrdering(document.extensions?.[VOXL_PLATE_ORDERING_EXTENSION])
-            ?? DYNAMIC_PLATE_ORDERING,
-        });
-        if (shifted !== importedModels) importedModels.splice(0, importedModels.length, ...shifted);
-      }
-
-      // "Off-plate" means standing on none of the file's beds, not off the bed being worked
-      // on: reading the active one alone called every model on any other bed out of bounds,
-      // which in a multi-plate scene is the whole point of the file. A file that names no
-      // plates of its own leaves the beds already here in place, so those are the ones.
-      const { minX: localBedMinX, minY: localBedMinY } = plateLocalRect(view3dSettings);
-      const bedRectAt = (index: number, count: number): Rect2D => {
-        const { dxMm, dyMm } = plateCascadeOffsetMm(index, {
-          widthMm: view3dSettings.widthMm,
-          depthMm: view3dSettings.depthMm,
-        }, count, plateOrderingRef.current);
-        return {
-          minX: localBedMinX + dxMm,
-          maxX: localBedMinX + dxMm + view3dSettings.widthMm,
-          minY: localBedMinY + dyMm,
-          maxY: localBedMinY + dyMm + view3dSettings.depthMm,
-        };
-      };
-      const importedBedRects: Rect2D[] = scenePlates.plates.map((plate, index) => (
-        bedRectAt(index, scenePlates.plates.length)
-      ));
-      const bedRectsForImport = importedBedRects.length > 0
-        ? importedBedRects
-        : platesRef.current.map((plate, index, all) => bedRectAt(index, all.length));
-      const offPlateImportedModels = importedModels.filter(
-        (model) => !rectStandsOnAnyBed(modelFootprintRect(model), bedRectsForImport),
-      );
-      const shouldPromptForPlacement = offPlateImportedModels.length > 0 && !options?.suppressPlacementPrompt;
-
-      // Preserve authored placement by default. Only auto-arrange if models are off-plate
-      // and the user explicitly chooses auto-arrange in the prompt.
-      let shouldAutoArrangeOnImport = false;
-      if (shouldPromptForPlacement) {
-        const choice = await requestSceneImportPlacementChoice({
-          source: 'VOXL',
-          fileName: file.name,
-          modelCount: importedModels.length,
-          offPlateModelCount: offPlateImportedModels.length,
-        });
-        shouldAutoArrangeOnImport = choice === 'auto_arrange';
-      }
-
-      if (importedModels.length > 0) {
-        if (shouldAutoArrangeOnImport) {
-          const assignedCenters = findFreeSpotCentersForModels(importedModels, 5);
-          importedModels.forEach((model, index) => {
-            const center = assignedCenters[index];
-            if (!center) return;
-            model.transform.position.set(center.x, center.y, model.transform.position.z);
-          });
-        }
-
-        // A cached or older scene can carry a model whose size was never recorded —
-        // the writer used to store 0 for unknown, which reads back as "0 B". The
-        // document keeps the model's original path when it has one, so the size is
-        // one metadata call away. Desktop only: `readNativeFileSize` answers null
-        // elsewhere, which leaves the size unknown rather than wrong.
-        await Promise.all(importedModels.map(async (model) => {
-          if (typeof model.fileSizeBytes === 'number' && model.fileSizeBytes > 0) return;
-          const sourcePath = typeof model.sourcePath === 'string' ? model.sourcePath.trim() : '';
-          if (!sourcePath) return;
-          const size = await readNativeFileSize(sourcePath);
-          if (size != null && size > 0) model.fileSizeBytes = size;
-        }));
-
-        setModels((prev) => [...prev, ...importedModels]);
-        committedAt = performance.now();
-
-        // Everything this file brought in is selected, so a freshly opened scene acts
-        // on all of it at once. The file's own selection is deliberately not restored:
-        // a saved scene carries one model's worth in most files, and honouring it left
-        // an import acting on a single model and looking like the rest were not there.
-        // The active model still follows the file, because that is the one the panels
-        // read, and falls back to the first imported model when the file names none.
-        const mappedActiveId = (document.scene.activeModelId && idMap.get(document.scene.activeModelId))
-          || importedModels[0]?.id
-          || null;
-
-        setActiveModelId(mappedActiveId);
-        setSelectedModelIds(importedModels.map((model) => model.id));
-
-        // The scene's plates: `plates` is canonical, the older `plateName` is the
-        // single-plate shorthand a file written before plates carries. A file with
-        // no plate list at all leaves this scene's plates as they were, since this
-        // path merges into the scene rather than replacing it.
-        if (scenePlates.plates.length > 0) {
-          setPlates(scenePlates.plates.map((plate) => ({ id: plate.id, name: plate.name ?? '' })));
-          setActivePlateId(scenePlates.activePlateId ?? scenePlates.plates[0].id);
-        } else if (scenePlates.legacyName) {
-          const legacyName = scenePlates.legacyName;
-          setPlates((prev) => prev.map((plate, index) => (index === 0 ? { ...plate, name: legacyName } : plate)));
-        }
-
-        // A scene built for another printer should not be dropped into this one without
-        // a word: its beds were spaced for the machine it names, and when that machine is
-        // the bigger the plates do not fit here at all. Read the store fresh rather than
-        // the memo, because this callback can run long after it was created.
-        const recordedPrinter = document.meta?.printer;
-        const recordedVolume = recordedPrinter?.printer.buildVolumeMm;
-        const currentPrinter = getActivePrinterProfile(getProfileStoreSnapshot());
-        if (recordedPrinter && recordedVolume && currentPrinter) {
-          const installed = findPrinterProfileForBundle(recordedPrinter, getProfileStoreSnapshot());
-          // Resolving to the profile selected now means the scene is already on its printer.
-          if (installed?.id !== currentPrinter.id) {
-            const recordedName = typeof recordedPrinter.printer.name === 'string' && recordedPrinter.printer.name.trim().length > 0
-              ? recordedPrinter.printer.name
+            const decodedSplitBodies = bodyChunks?.has(model.id)
+              ? await decodeBodyChunk(bodyChunks.get(model.id) as Uint8Array, geometry.center)
               : undefined;
-            setPrinterMismatch({
-              bundle: recordedPrinter,
-              ...(recordedName ? { recordedName } : {}),
-              recordedBuildVolumeMm: { ...recordedVolume },
-              currentName: currentPrinter.name,
-              currentBuildVolumeMm: { ...currentPrinter.buildVolumeMm },
-              installedProfileId: installed?.id ?? null,
-              currentIsSmaller: buildVolumeIsSmaller(currentPrinter, recordedPrinter),
+            const polygonCount = countTriangles(geometry.geometry);
+            const color = clampHexColor(model.color, DEFAULT_MESH_COLOR);
+            const importedPlateId = plateIdForImport(model.plateId);
+
+            importedModels.push({
+              id: resolvedId,
+              name: sanitizeImportedModelDisplayName(model.name),
+              fileUrl: '',
+              ...(importedPlateId ? { plateId: importedPlateId } : {}),
+              sourcePath: model.sourcePath ?? undefined,
+              originalRef: model.originalRef,
+              fileSizeBytes: model.fileSizeBytes,
+              geometry,
+              transform: {
+                position: new THREE.Vector3(model.transform.position.x, model.transform.position.y, model.transform.position.z),
+                rotation: eulerFromGlobalEuler(model.transform.rotation),
+                scale: new THREE.Vector3(model.transform.scale.x, model.transform.scale.y, model.transform.scale.z),
+              },
+              visible: model.visible,
+              color,
+              polygonCount,
+              meshModifiers: undefined,
+              autoLift: model.autoLift === true,
+              liftRestoreMm: typeof model.liftRestoreMm === 'number' ? model.liftRestoreMm : undefined,
+              isSupportGeometry: model.isSupportGeometry,
+              linkGroupId: model.linkGroupId,
+              // A project saved before models carried a material still has to name one
+              // on a multi-tank printer.
+              materialProfileId: model.materialProfileId ?? resolveMultiTankImportDefault()?.materialProfileId,
+              materialBaseColor: model.materialBaseColor,
+              ...(decodedSplitBodies ? { splitBodies: decodedSplitBodies } : {}),
+              ...(model.bodyMaterialProfileIds
+                ? { bodyMaterialProfileIds: model.bodyMaterialProfileIds.map((id) => id ?? undefined) }
+                : {}),
+              ...(model.bodyColors
+                ? { bodyColors: model.bodyColors.map((color) => color ?? undefined) }
+                : {}),
             });
+
+            // Store meshModifiers externally so model objects stay lightweight
+            if (model.meshModifiers) {
+              storeModelMeshModifiers(resolvedId, cloneMeshModifiersShallow(model.meshModifiers));
+            }
+          });
+          if (!outcome.ok) {
+            const error = outcome.error;
+            console.error(`[SceneCollection] Failed importing embedded VOXL mesh for model "${model.name}"`, error);
+            skippedModels += 1;
           }
         }
-      }
 
-      if (voxlSupportsContainData(document)) {
-        const remappedSupports = remapModelIdsInPayload(document.supports, idMap);
-        applyImportDefaultsToRaftState();
-        mergeFromImportFormat(remappedSupports);
-
-        for (const imported of importedModels) {
-          const sourceTransform = sourceTransformsByModelId.get(imported.id);
-          if (!sourceTransform) continue;
-          if (transformsEqual(sourceTransform, imported.transform)) continue;
-          transformSupportsForModel(imported.id, sourceTransform, imported.transform);
-        }
-      }
-
-      const importedSupportCount = countSupportEntries(document.supports);
-      const importedModelCount = importedModels.length;
-
-      // Where a scene load went, in the app's own log next to the native timings:
-      // parse, the per-model build pass (native load + prep, with the bakes in
-      // flight), in-order placement, and the commit that hands the models to
-      // React. The frame that follows the commit — every geometry's upload and
-      // BVH reaching the GPU — is *after* this line, which is why the total here
-      // is not the user's wait.
-      const phaseTiming =
-        `[voxl] load: parse ${(parsedAt - importStarted).toFixed(0)}ms, ` +
-        `build ${(builtAt - parsedAt).toFixed(0)}ms, ` +
-        `place ${(placedAt - builtAt).toFixed(0)}ms, ` +
-        `commit ${(committedAt - placedAt).toFixed(0)}ms, ` +
-        `total ${(committedAt - importStarted).toFixed(0)}ms`;
-      console.log(phaseTiming);
-      void logToNativeFile('info', phaseTiming);
-
-      if (importedModelCount > 0) {
-        if (!options?.suppressReport) {
-          emitSceneImportReport(
-            reportImportedScene('VOXL', importedModelCount, importedSupportCount, skippedModels, _),
-            skippedModels > 0 ? 'warning' : 'success',
+        if (dedupHits > 0) {
+          console.log(
+            `[SceneCollection] VOXL load: ${builtGeometryByHash.size} unique mesh(es) built, ` +
+            `${dedupHits} duplicate(s) reused (skipped decode + native repair).`,
           );
         }
-      }
 
-      if (importedModels.length === 0) {
-        console.warn('[SceneCollection] VOXL import completed without importable meshes (expected embedded-chunk meshes).');
-        if (!options?.suppressReport) {
-          emitSceneImportReport(reportVoxlNoMeshes(_), 'warning');
+        const placedAt = performance.now();
+
+        const sourceTransformsByModelId = new Map<string, ModelTransform>();
+        for (const imported of importedModels) {
+          sourceTransformsByModelId.set(imported.id, cloneTransform(imported.transform));
         }
-        return false;
-      }
-      return true;
-    } catch (error) {
+
+        // The file's models stand where its own printer's beds were laid out, and the cascade
+        // spaces beds by the build volume: on any other printer every bed but the first is
+        // somewhere else, so the models have to make the same move. A model centred on plate 2
+        // stays centred on plate 2. The file's supports follow their models, because the shift
+        // is the delta against the transforms captured above.
+        const recordedLayoutMm = document.meta?.printer?.printer.buildVolumeMm;
+        // The origin the file's positions are measured from. A file that does not say is read
+        // in the viewer's own, as it always was.
+        const fileOriginMode = readPlateOriginMode(document.extensions?.[VOXL_PLATE_ORIGIN_EXTENSION])
+          ?? view3dSettings.originMode;
+        if (recordedLayoutMm && scenePlates.plates.length > 1) {
+          const filePlates = scenePlates.plates.map((plate) => ({ id: plate.id, name: plate.name ?? '' }));
+          const shifted = modelsShiftedForRelaidPlates(filePlates, filePlates, importedModels, {
+            laidOut: {
+              widthMm: recordedLayoutMm.width,
+              depthMm: recordedLayoutMm.depth,
+              originMode: fileOriginMode,
+            },
+            // The grid the file's beds were laid out on, which is what its model positions
+            // are measured against. A file that does not say was written under the dynamic
+            // grid, the only one there was. Without this, opening a scene in the other
+            // ordering would leave every model standing where its bed no longer is.
+            wasOrdering: readPlateOrdering(document.extensions?.[VOXL_PLATE_ORDERING_EXTENSION])
+              ?? DYNAMIC_PLATE_ORDERING,
+          });
+          if (shifted !== importedModels) importedModels.splice(0, importedModels.length, ...shifted);
+        }
+
+        // Saved under the other origin, every position is measured from another point of the
+        // bed: every model moves by how far the middle of a bed moves between the two frames,
+        // on one plate or many, and its supports follow it through the same delta.
+        const originShift = originModeShift({
+          was: {
+            widthMm: recordedLayoutMm?.width ?? view3dSettings.widthMm,
+            depthMm: recordedLayoutMm?.depth ?? view3dSettings.depthMm,
+            originMode: fileOriginMode,
+          },
+          now: {
+            widthMm: view3dSettings.widthMm,
+            depthMm: view3dSettings.depthMm,
+            originMode: view3dSettings.originMode,
+          },
+        });
+        if (originShift.dxMm !== 0 || originShift.dyMm !== 0) {
+          const offset = new THREE.Vector3(originShift.dxMm, originShift.dyMm, 0);
+          importedModels.splice(0, importedModels.length, ...importedModels.map((model) => ({
+            ...model,
+            transform: { ...model.transform, position: model.transform.position.clone().add(offset) },
+          })));
+        }
+
+        // "Off-plate" means standing on none of the file's beds, not off the bed being worked
+        // on: reading the active one alone called every model on any other bed out of bounds,
+        // which in a multi-plate scene is the whole point of the file. A file that names no
+        // plates of its own leaves the beds already here in place, so those are the ones.
+        const bedRectsFor = (bedPlates: readonly { id: string }[]): Rect2D[] => computePlateFrames({
+          plates: bedPlates,
+          footprint: {
+            widthMm: view3dSettings.widthMm,
+            depthMm: view3dSettings.depthMm,
+            originMode: view3dSettings.originMode,
+          },
+          ordering: plateOrderingRef.current,
+        });
+        const bedRectsForImport = scenePlates.plates.length > 0
+          ? bedRectsFor(scenePlates.plates)
+          : bedRectsFor(platesRef.current);
+        const offPlateImportedModels = importedModels.filter(
+          (model) => !rectStandsOnAnyBed(modelFootprintRect(model), bedRectsForImport),
+        );
+        const shouldPromptForPlacement = offPlateImportedModels.length > 0 && !options?.suppressPlacementPrompt;
+
+        // Preserve authored placement by default. Only auto-arrange if models are off-plate
+        // and the user explicitly chooses auto-arrange in the prompt.
+        let shouldAutoArrangeOnImport = false;
+        if (shouldPromptForPlacement) {
+          const choice = await requestSceneImportPlacementChoice({
+            source: 'VOXL',
+            fileName: file.name,
+            modelCount: importedModels.length,
+            offPlateModelCount: offPlateImportedModels.length,
+          });
+          shouldAutoArrangeOnImport = choice === 'auto_arrange';
+        }
+
+        if (importedModels.length > 0) {
+          if (shouldAutoArrangeOnImport) {
+            const assignedCenters = findFreeSpotCentersForModels(importedModels, 5);
+            importedModels.forEach((model, index) => {
+              const center = assignedCenters[index];
+              if (!center) return;
+              model.transform.position.set(center.x, center.y, model.transform.position.z);
+            });
+          }
+
+          // A cached or older scene can carry a model whose size was never recorded —
+          // the writer used to store 0 for unknown, which reads back as "0 B". The
+          // document keeps the model's original path when it has one, so the size is
+          // one metadata call away. Desktop only: `readNativeFileSize` answers null
+          // elsewhere, which leaves the size unknown rather than wrong.
+          await Promise.all(importedModels.map(async (model) => {
+            if (typeof model.fileSizeBytes === 'number' && model.fileSizeBytes > 0) return;
+            const sourcePath = typeof model.sourcePath === 'string' ? model.sourcePath.trim() : '';
+            if (!sourcePath) return;
+            const size = await readNativeFileSize(sourcePath);
+            if (size != null && size > 0) model.fileSizeBytes = size;
+          }));
+
+          if (skipPrinterMetadata) {
+            for (const model of importedModels) {
+              const assigned = Boolean(
+                model.materialProfileId
+                || model.bodyMaterialProfileIds?.some(Boolean)
+                || model.bodyColors?.some(Boolean),
+              );
+              model.color = model.materialBaseColor ?? (assigned ? DEFAULT_MESH_COLOR : model.color);
+              model.materialProfileId = undefined;
+              model.materialBaseColor = undefined;
+              model.bodyMaterialProfileIds = undefined;
+              model.bodyColors = undefined;
+            }
+          }
+
+          setModels((prev) => [...prev, ...importedModels]);
+          committedAt = performance.now();
+
+          // Everything this file brought in is selected, so a freshly opened scene acts
+          // on all of it at once. The file's own selection is deliberately not restored:
+          // a saved scene carries one model's worth in most files, and honouring it left
+          // an import acting on a single model and looking like the rest were not there.
+          // The active model still follows the file, because that is the one the panels
+          // read, and falls back to the first imported model when the file names none.
+          const mappedActiveId = (document.scene.activeModelId && idMap.get(document.scene.activeModelId))
+            || importedModels[0]?.id
+            || null;
+
+          setActiveModelId(mappedActiveId);
+          setSelectedModelIds(importedModels.map((model) => model.id));
+
+          // The scene's plates: `plates` is canonical, the older `plateName` is the
+          // single-plate shorthand a file written before plates carries. A file with
+          // no plate list at all leaves this scene's plates as they were, since this
+          // path merges into the scene rather than replacing it.
+          if (scenePlates.plates.length > 0) {
+            setPlates(scenePlates.plates.map((plate) => ({ id: plate.id, name: plate.name ?? '' })));
+            setActivePlateId(scenePlates.activePlateId ?? scenePlates.plates[0].id);
+          } else if (scenePlates.legacyName) {
+            const legacyName = scenePlates.legacyName;
+            setPlates((prev) => prev.map((plate, index) => (index === 0 ? { ...plate, name: legacyName } : plate)));
+          }
+
+          // A scene built for another printer should not be dropped into this one without
+          // a word: its beds were spaced for the machine it names, and when that machine is
+          // the bigger the plates do not fit here at all. Read the store fresh rather than
+          // the memo, because this callback can run long after it was created.
+          const recordedPrinter = document.meta?.printer;
+          const recordedVolume = recordedPrinter?.printer.buildVolumeMm;
+          const currentPrinter = getActivePrinterProfile(getProfileStoreSnapshot());
+          if (recordedPrinter && recordedVolume && currentPrinter && !skipPrinterMetadata) {
+            const installed = findPrinterProfileForBundle(recordedPrinter, getProfileStoreSnapshot());
+            // Resolving to the profile selected now means the scene is already on its printer.
+            if (installed?.id !== currentPrinter.id) {
+              const recordedName = typeof recordedPrinter.printer.name === 'string' && recordedPrinter.printer.name.trim().length > 0
+                ? recordedPrinter.printer.name
+                : undefined;
+              const sceneUsesMultiTankMaterials = document.models.some((entry) => (
+                !!entry.materialProfileId || (entry.bodyMaterialProfileIds?.some((id) => !!id) ?? false)
+              ));
+              const requiredMaterialIds = new Set<string>();
+              for (const entry of document.models) {
+                if (entry.materialProfileId) requiredMaterialIds.add(entry.materialProfileId);
+                for (const id of entry.bodyMaterialProfileIds ?? []) {
+                  if (id) requiredMaterialIds.add(id);
+                }
+              }
+              const recordedTankMaterials = recordedPrinter.printer.tankMaterials;
+              if (Array.isArray(recordedTankMaterials)) {
+                for (const id of recordedTankMaterials) {
+                  if (typeof id === 'string' && id.length > 0) requiredMaterialIds.add(id);
+                }
+              }
+              const currentMaterialIds = new Set(
+                getMaterialProfilesForPrinter(currentPrinter.id, getProfileStoreSnapshot())
+                  .map((material) => material.id),
+              );
+              const currentHasRequiredMaterials = [...requiredMaterialIds]
+                .every((id) => currentMaterialIds.has(id));
+              setPrinterMismatch({
+                bundle: recordedPrinter,
+                ...(sceneMaterials.length > 0 ? { materials: sceneMaterials } : {}),
+                sceneUsesMultiTankMaterials,
+                currentMaterialMode: currentPrinter.materialMode,
+                ...(recordedName ? { recordedName } : {}),
+                recordedBuildVolumeMm: { ...recordedVolume },
+                currentName: currentPrinter.name,
+                currentBuildVolumeMm: { ...currentPrinter.buildVolumeMm },
+                installedProfileId: installed?.id ?? null,
+                currentIsSmaller: buildVolumeIsSmaller(currentPrinter, recordedPrinter),
+                currentHasRequiredMaterials,
+                ...(installed?.missingPlugin ? { missingPlugin: installed.missingPlugin } : {}),
+                importedModelIds: importedModels.map((model) => model.id),
+              });
+            } else {
+              // The scene is already on its printer: adopt the materials and tank
+              // assignments it carries so its references resolve here.
+              const resolvedId = installed?.id ?? currentPrinter.id;
+              const remap = sceneMaterials.length > 0
+                ? importSceneMaterials(resolvedId, sceneMaterials)
+                : new Map<string, string>();
+              remapImportedMaterialReferences(importedModels.map((model) => model.id), remap);
+              applyBundleTankAssignments(resolvedId, recordedPrinter, remap);
+            }
+          } else if (currentPrinter && (sceneMaterials.length > 0 || recordedPrinter?.printer.tankMaterials)) {
+            const remap = sceneMaterials.length > 0
+              ? importSceneMaterials(currentPrinter.id, sceneMaterials)
+              : new Map<string, string>();
+            remapImportedMaterialReferences(importedModels.map((model) => model.id), remap);
+            if (recordedPrinter) applyBundleTankAssignments(currentPrinter.id, recordedPrinter, remap);
+          }
+        }
+
+        if (voxlSupportsContainData(document)) {
+          const remappedSupports = remapModelIdsInPayload(document.supports, idMap);
+          applyImportDefaultsToRaftState();
+          mergeFromImportFormat(remappedSupports);
+
+          for (const imported of importedModels) {
+            const sourceTransform = sourceTransformsByModelId.get(imported.id);
+            if (!sourceTransform) continue;
+            if (transformsEqual(sourceTransform, imported.transform)) continue;
+            transformSupportsForModel(imported.id, sourceTransform, imported.transform);
+          }
+        }
+
+        const importedSupportCount = countSupportEntries(document.supports);
+        const importedModelCount = importedModels.length;
+
+        // Where a scene load went, in the app's own log next to the native timings:
+        // parse, the per-model build pass (native load + prep, with the bakes in
+        // flight), in-order placement, and the commit that hands the models to
+        // React. The frame that follows the commit — every geometry's upload and
+        // BVH reaching the GPU — is *after* this line, which is why the total here
+        // is not the user's wait.
+        const phaseTiming =
+          `[voxl] load: parse ${(parsedAt - importStarted).toFixed(0)}ms, ` +
+          `build ${(builtAt - parsedAt).toFixed(0)}ms, ` +
+          `place ${(placedAt - builtAt).toFixed(0)}ms, ` +
+          `commit ${(committedAt - placedAt).toFixed(0)}ms, ` +
+          `total ${(committedAt - importStarted).toFixed(0)}ms`;
+        console.log(phaseTiming);
+        void logToNativeFile('info', phaseTiming);
+
+        if (importedModelCount > 0) {
+          if (!options?.suppressReport) {
+            emitSceneImportReport(
+              reportImportedScene('VOXL', importedModelCount, importedSupportCount, skippedModels, _),
+              skippedModels > 0 ? 'warning' : 'success',
+            );
+          }
+        }
+
+        if (importedModels.length === 0) {
+          console.warn('[SceneCollection] VOXL import completed without importable meshes (expected embedded-chunk meshes).');
+          if (!options?.suppressReport) {
+            emitSceneImportReport(reportVoxlNoMeshes(_), 'warning');
+          }
+          return false;
+        }
+        return true;
+      });
+      if (outcome.ok) return outcome.value;
+      const error = outcome.error;
       console.error('[SceneCollection] VOXL import failed:', error);
       if (error instanceof VoxlObsoleteVersionError) {
         // A V1 scene is refused outright: no shipped DragonFruit ever wrote one
@@ -6859,7 +7815,7 @@ export function useSceneCollectionManager(options?: {
         window.alert(alertSceneImportFailed(message, _));
       }
       return false;
-    } finally {
+    }, () => {
       if (!options?.suppressProgress) {
         setImportProgress({
           active: false,
@@ -6869,8 +7825,8 @@ export function useSceneCollectionManager(options?: {
           progress: null,
         });
       }
-    }
-  }, [_, cloneGeometryWithBounds, emitSceneImportReport, findFreeSpotCentersForModels, isModelFootprintInsidePlate, requestSceneImportPlacementChoice, shouldAutoRepairSceneImports, trackRecentOpenedFiles, waitForUiYield]);
+    });
+  }, [_, applyBundleTankAssignments, cloneGeometryWithBounds, emitSceneImportReport, findFreeSpotCentersForModels, isModelFootprintInsidePlate, modelFootprintRect, remapImportedMaterialReferences, requestMissingPrinterPluginChoice, requestSceneImportPlacementChoice, shouldAutoRepairSceneImports, trackRecentOpenedFiles, view3dSettings.depthMm, view3dSettings.originMode, view3dSettings.widthMm, waitForUiYield, modelsShiftedForRelaidPlates]);
 
   const importSceneFile = useCallback(async (file: File, options?: SceneImportRunOptions): Promise<boolean> => {
     const extension = getSceneExtension(file.name);
@@ -7063,7 +8019,7 @@ export function useSceneCollectionManager(options?: {
       console.error('[SceneCollection] Failed to import support JSON:', err);
       emitSceneImportReport(reportSupportJsonFailed(_), 'error');
     }
-  }, [emitSceneImportReport]);
+  }, [emitSceneImportReport, _]);
 
   const pluginImportPhase: 'idle' | 'awaiting_stl' | 'processing' = 'idle';
   const pluginImportError: string | null = null;
@@ -7137,6 +8093,157 @@ export function useSceneCollectionManager(options?: {
       after,
       isSupport ? MARK_AS_SUPPORT_LABEL : MARK_AS_MODEL_LABEL,
     );
+  }, [activeModelId, models, pushSceneSnapshotHistory, selectedModelIds]);
+
+  const setModelBodyMaterial = useCallback((
+    modelId: string,
+    bodyIndices: number[],
+    materialProfileId: string | null,
+    materialColor?: string,
+  ) => {
+    const target = models.find((model) => model.id === modelId);
+    const bodyCount = target?.splitBodies?.length ?? 0;
+    if (!target || bodyCount <= 1 || bodyIndices.length === 0) return;
+
+    const nextIds = Array.from({ length: bodyCount }, (_, index) => target.bodyMaterialProfileIds?.[index]);
+    const nextColors = Array.from({ length: bodyCount }, (_, index) => target.bodyColors?.[index]);
+    let changed = false;
+    for (const index of bodyIndices) {
+      if (index < 0 || index >= bodyCount) continue;
+      const nextId = materialProfileId || undefined;
+      const nextColor = nextId ? materialColor : undefined;
+      if (nextIds[index] !== nextId || nextColors[index] !== nextColor) {
+        nextIds[index] = nextId;
+        nextColors[index] = nextColor;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+
+    const nextModels = models.map((model) => (
+      model.id === modelId
+        ? { ...model, bodyMaterialProfileIds: nextIds, bodyColors: nextColors }
+        : model
+    ));
+
+    const before = captureSceneSnapshot(models, activeModelId, selectedModelIds);
+    setModels(nextModels);
+    const after = captureSceneSnapshot(nextModels, activeModelId, selectedModelIds);
+    pushSceneSnapshotHistory(before, after, ASSIGN_MATERIAL_LABEL);
+  }, [activeModelId, models, pushSceneSnapshotHistory, selectedModelIds]);
+
+  const setModelMaterialProfile = useCallback((
+    modelIds: string[],
+    materialProfileId: string | null,
+    materialColor?: string,
+  ) => {
+    if (modelIds.length === 0) return;
+    const targetIds = new Set(modelIds);
+    if (!models.some((m) => targetIds.has(m.id))) return;
+
+    const nextMaterialProfileId = materialProfileId || undefined;
+    // An assigned material paints its resin colour on the mesh, remembering the
+    // colour it replaced; clearing the assignment hands that colour back.
+    const nextModels = models.map((model) => {
+      if (!targetIds.has(model.id)) return model;
+      if (!nextMaterialProfileId) {
+        if (!model.materialProfileId && !model.materialBaseColor) return model;
+        return {
+          ...model,
+          materialProfileId: undefined,
+          materialBaseColor: undefined,
+          color: model.materialBaseColor ?? model.color,
+        };
+      }
+      if (!materialColor) {
+        return model.materialProfileId === nextMaterialProfileId
+          ? model
+          : { ...model, materialProfileId: nextMaterialProfileId };
+      }
+      return {
+        ...model,
+        materialProfileId: nextMaterialProfileId,
+        materialBaseColor: model.materialBaseColor ?? model.color,
+        color: materialColor,
+      };
+    });
+
+    if (nextModels.every((model, index) => model === models[index])) return;
+
+    nextModels.forEach((next, index) => {
+      const previous = models[index];
+      if (previous.color !== next.color) paintModelBaseColor(next, next.color);
+    });
+
+    const before = captureSceneSnapshot(models, activeModelId, selectedModelIds);
+    setModels(nextModels);
+    const after = captureSceneSnapshot(nextModels, activeModelId, selectedModelIds);
+    pushSceneSnapshotHistory(before, after, ASSIGN_MATERIAL_LABEL);
+  }, [activeModelId, models, pushSceneSnapshotHistory, selectedModelIds]);
+
+  /**
+   * Replace every scene material reference through one old-to-new map. Missing
+   * entries unassign, which is what a printer with no matching tank materials
+   * offers. One history entry, because the whole scene moved together.
+   */
+  const reassignSceneMaterials = useCallback((
+    assignments: Map<string, { id: string; color?: string }>,
+    unassignMissing = false,
+  ) => {
+    const nextModels = models.map((model) => {
+      const nextModelMaterial = model.materialProfileId ? assignments.get(model.materialProfileId) : undefined;
+      const clearModel = Boolean(model.materialProfileId) && !nextModelMaterial && unassignMissing;
+      const bodyMaterialProfileIds = model.bodyMaterialProfileIds?.map((id) => {
+        if (!id) return undefined;
+        const next = assignments.get(id);
+        if (next) return next.id;
+        return unassignMissing ? undefined : id;
+      });
+      const bodyColors = model.bodyMaterialProfileIds
+        ? model.bodyColors?.map((color, index) => {
+          const id = model.bodyMaterialProfileIds?.[index];
+          if (!id) return color;
+          const next = assignments.get(id);
+          if (next) return next.color;
+          return unassignMissing ? undefined : color;
+        })
+        : model.bodyColors;
+
+      const materialProfileId = nextModelMaterial?.id ?? (clearModel ? undefined : model.materialProfileId);
+      let materialBaseColor = model.materialBaseColor;
+      let color = model.color;
+      if (clearModel) {
+        materialBaseColor = undefined;
+        color = model.materialBaseColor ?? model.color;
+      } else if (nextModelMaterial?.color) {
+        materialBaseColor = model.materialBaseColor ?? model.color;
+        color = nextModelMaterial.color;
+      }
+
+      const changed = materialProfileId !== model.materialProfileId
+        || materialBaseColor !== model.materialBaseColor
+        || color !== model.color
+        || (bodyMaterialProfileIds && bodyMaterialProfileIds.some((id, index) => id !== model.bodyMaterialProfileIds?.[index]))
+        || (bodyColors && bodyColors.some((entry, index) => entry !== model.bodyColors?.[index]));
+      if (!changed) return model;
+      return {
+        ...model,
+        materialProfileId,
+        materialBaseColor,
+        color,
+        ...(bodyMaterialProfileIds ? { bodyMaterialProfileIds } : {}),
+        ...(bodyColors ? { bodyColors } : {}),
+      };
+    });
+
+    if (nextModels.every((model, index) => model === models[index])) return;
+    nextModels.forEach((next, index) => {
+      if (models[index].color !== next.color) paintModelBaseColor(next, next.color);
+    });
+    const before = captureSceneSnapshot(models, activeModelId, selectedModelIds);
+    setModels(nextModels);
+    const after = captureSceneSnapshot(nextModels, activeModelId, selectedModelIds);
+    pushSceneSnapshotHistory(before, after, ASSIGN_MATERIAL_LABEL);
   }, [activeModelId, models, pushSceneSnapshotHistory, selectedModelIds]);
 
   const linkModels = useCallback((idsInput: string[]) => {
@@ -7217,7 +8324,7 @@ export function useSceneCollectionManager(options?: {
       emitSceneImportReport(_(msg`No source file to restore this model from.`), 'warning');
       return false;
     }
-    try {
+    const outcome = await attemptAsync(async () => {
       const positions = await loadMeshFromPath(sourcePath);
       if (!positions || positions.length === 0) {
         throw new Error('the file produced no geometry');
@@ -7239,11 +8346,12 @@ export function useSceneCollectionManager(options?: {
       setPendingMeshRepairReports([]);
       emitSceneImportReport(reportRestoredModel(model.name, _), 'success');
       return true;
-    } catch (error) {
-      console.error('[undoRepairsInPlace] Reload failed:', error);
-      emitSceneImportReport(_(msg`Could not restore the model.`), 'error');
-      return false;
-    }
+    });
+    if (outcome.ok) return outcome.value;
+    const error = outcome.error;
+    console.error('[undoRepairsInPlace] Reload failed:', error);
+    emitSceneImportReport(_(msg`Could not restore the model.`), 'error');
+    return false;
   }, [_, emitSceneImportReport, models, shouldAutoRepairSceneImports]);
 
   /**
@@ -7271,7 +8379,7 @@ export function useSceneCollectionManager(options?: {
         continue;
       }
       repairProgressSink?.onModelStart?.(modelId, index, modelIds.length);
-      try {
+      const outcome = await attemptAsync(async () => {
         const processed = await processGeometry(model.geometry.geometry, {
           center: false,
           nativeProcessingMode: 'repair',
@@ -7286,9 +8394,7 @@ export function useSceneCollectionManager(options?: {
         // is a partly repaired one. Applying it would replace the model with something
         // the caller did not ask for, so the model is left alone and the run ends here.
         if (processed.meshDefects?.nativeRepairReport?.cancelled) {
-          cancelled = true;
-          allRepaired = false;
-          break;
+          return 'cancelled' as const;
         }
 
         const polygonCount = processed.geometry.getAttribute('position')
@@ -7301,7 +8407,15 @@ export function useSceneCollectionManager(options?: {
         if (repairReport) {
           reportEntries.push({ id: modelId, modelName: model.name, report: repairReport });
         }
-      } catch (err) {
+        return 'repaired' as const;
+      });
+      if (outcome.ok && outcome.value === 'cancelled') {
+        cancelled = true;
+        allRepaired = false;
+        break;
+      }
+      if (!outcome.ok) {
+        const err = outcome.error;
         console.error('[repairModelsInPlace] Repair failed:', err);
         allRepaired = false;
         const message = err instanceof Error ? err.message : String(err);
@@ -7369,13 +8483,13 @@ export function useSceneCollectionManager(options?: {
    */
   const tetSurfaceModelInPlace = useCallback(async (
     modelId: string,
-    options: TetWrapOptions,
+    options: TetWrapOptions = TET_SURFACE_DEFAULT_OPTIONS,
     progressSink?: TetSurfaceProgressSink,
   ): Promise<boolean> => {
     const model = modelsRef.current.find((entry) => entry.id === modelId);
     if (!model) return false;
 
-    try {
+    const outcome = await attemptAsync(async () => {
       const result = await tetSurfaceFromGeometry(model.geometry.geometry, options, progressSink);
       if (!result) {
         emitSceneImportReport(_(msg`Remesh needs the desktop app.`), 'warning');
@@ -7402,12 +8516,13 @@ export function useSceneCollectionManager(options?: {
         'success',
       );
       return true;
-    } catch (error) {
-      console.error('[tetSurfaceModelInPlace] Remesh failed:', error);
-      const message = error instanceof Error ? error.message : String(error);
-      emitSceneImportReport(_(msg`Remesh failed: ${message}`), 'error', { durationMs: 6_000 });
-      return false;
-    }
+    });
+    if (outcome.ok) return outcome.value;
+    const error = outcome.error;
+    console.error('[tetSurfaceModelInPlace] Remesh failed:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    emitSceneImportReport(remeshFailedMessage(message, _), 'error', { durationMs: 6_000 });
+    return false;
   }, [_, emitSceneImportReport, fmt, replaceModelGeometry]);
 
   /**
@@ -7423,13 +8538,13 @@ export function useSceneCollectionManager(options?: {
    */
   const solidRemeshModelInPlace = useCallback(async (
     modelId: string,
-    options: SolidRemeshOptions,
+    options: SolidRemeshOptions = SOLID_REMESH_DEFAULT_OPTIONS,
     progressSink?: SolidRemeshProgressSink,
   ): Promise<boolean> => {
     const model = modelsRef.current.find((entry) => entry.id === modelId);
     if (!model) return false;
 
-    try {
+    const outcome = await attemptAsync(async () => {
       const result = await solidRemeshFromGeometry(model.geometry.geometry, options, progressSink);
       if (!result) {
         emitSceneImportReport(_(msg`Shrink-Wrap needs the desktop app.`), 'warning');
@@ -7456,30 +8571,28 @@ export function useSceneCollectionManager(options?: {
         'success',
       );
       return true;
-    } catch (error) {
-      console.error('[solidRemeshModelInPlace] Shrink-Wrap failed:', error);
-      const message = error instanceof Error ? error.message : String(error);
-      emitSceneImportReport(_(msg`Shrink-Wrap failed: ${message}`), 'error', { durationMs: 6_000 });
-      return false;
-    }
+    });
+    if (outcome.ok) return outcome.value;
+    const error = outcome.error;
+    console.error('[solidRemeshModelInPlace] Shrink-Wrap failed:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    emitSceneImportReport(shrinkWrapFailedMessage(message, _), 'error', { durationMs: 6_000 });
+    return false;
   }, [_, emitSceneImportReport, fmt, replaceModelGeometry]);
 
   // Cleanup on unmount
   useEffect(() => {
     const previous = trackedGeometriesRef.current;
-    const next = new Set<THREE.BufferGeometry>(models.map((model) => model.geometry.geometry));
+    const next = new Set<THREE.BufferGeometry>();
+    for (const model of models) modelGeometries(model).forEach((geometry) => next.add(geometry));
 
     for (const clipboardEntry of modelClipboard) {
-      next.add(clipboardEntry.geometry.geometry);
+      modelGeometries(clipboardEntry).forEach((geometry) => next.add(geometry));
     }
 
     for (const snapshot of sceneSnapshotRegistry.values()) {
-      for (const model of snapshot.before.models) {
-        next.add(model.geometry.geometry);
-      }
-      for (const model of snapshot.after.models) {
-        next.add(model.geometry.geometry);
-      }
+      for (const model of snapshot.before.models) modelGeometries(model).forEach((geometry) => next.add(geometry));
+      for (const model of snapshot.after.models) modelGeometries(model).forEach((geometry) => next.add(geometry));
     }
 
     const removed: THREE.BufferGeometry[] = [];
@@ -7517,7 +8630,8 @@ export function useSceneCollectionManager(options?: {
         sceneImportReportTimeoutRef.current = null;
       }
 
-      models.forEach(m => tryRevokeObjectUrl(m.fileUrl));
+      // The models as they stand at unmount, not the empty list of the first render.
+      modelsRef.current.forEach(m => tryRevokeObjectUrl(m.fileUrl));
 
       const tracked = trackedGeometriesRef.current;
       for (const geometry of tracked) {
@@ -7534,7 +8648,6 @@ export function useSceneCollectionManager(options?: {
       }
       tracked.clear();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Calculate global scene bounds for slicing/camera
@@ -7578,109 +8691,33 @@ export function useSceneCollectionManager(options?: {
 
   // ─── Plates ─────────────────────────────────────────────────────────────────
 
-  /**
-   * Where a plate sits in the world, from its place in the cascade. The first
-   * plate is the origin, so a single-plate scene is exactly where it always was.
-   */
-  const plateOffsetFor = useCallback((plateId: string): { dxMm: number; dyMm: number } => {
-    const index = platesRef.current.findIndex((plate) => plate.id === plateId);
-    if (index <= 0) return { dxMm: 0, dyMm: 0 };
-    return plateCascadeOffsetMm(index, {
-      widthMm: view3dSettings.widthMm,
-      depthMm: view3dSettings.depthMm,
-    }, platesRef.current.length, plateOrderingRef.current);
-  }, [view3dSettings.widthMm, view3dSettings.depthMm]);
 
   /**
-   * The batched bed insert and the offset lookup, for callers declared above them.
+   * Lay the beds out as `next` and move what stands on them: each model by how far its own
+   * bed moved, its supports by the same move, and the refs as well as the state, because a
+   * caller may place models from the same lists in this same tick. Every relayout goes
+   * through here, so none can move the models and leave their supports behind (#926).
    *
-   * A paste that overflows needs both, and it is defined earlier in this hook than they
-   * are; going through refs keeps the hook's declaration order intact instead of
-   * rearranging a thousand lines to satisfy it.
+   * Returns the models before and after, for a caller that records a history step.
    */
-  const addPlatesRef = useRef<(count: number) => {
-    plates: ScenePlate[];
-    added: ScenePlate[];
-    offsets: Map<string, { dxMm: number; dyMm: number }>;
-  }>(() => ({ plates: [], added: [], offsets: new Map() }));
-  const plateOffsetForRef = useRef(plateOffsetFor);
-  plateOffsetForRef.current = plateOffsetFor;
-
-  /**
-   * Add an empty plate after the last one. The plate being worked on does not
-   * change: adding a bed is not a reason to leave the one you are on.
-   */
-  /**
-   * The models, moved with their beds when the grid is re-laid.
-   *
-   * Plates are numbered by position, so adding or removing one can shuffle the plates
-   * already placed. A model left where its bed used to be would quietly belong to whichever
-   * plate now covers that spot, so each one is shifted by exactly how far its own
-   * plate moved. A model on no plate stays where it was put: it was dragged off a bed
-   * deliberately and is not standing on anything that moved.
-   *
-   * The beds are spaced by their own footprint, so the same shift applies when the
-   * build volume changes under them — a printer switch moves every bed but the first.
-   * `laidOut` is the footprint they were placed on then, which is what the models'
-   * positions are still measured against.
-   */
-  const modelsShiftedForRelaidPlates = useCallback((
-    before: readonly ScenePlate[],
-    after: readonly ScenePlate[],
-    models: readonly LoadedModel[],
-    options?: {
-      /** The footprint the models were laid out against, when it is not the current one. */
-      laidOut?: { widthMm: number; depthMm: number; originMode: View3DSettings['originMode'] };
-      /** The ordering those beds were laid out under, when it is not the current one. */
-      wasOrdering?: PlateOrdering;
-    },
-  ): LoadedModel[] => {
-    if (after.length <= 1) return models as LoadedModel[];
-
-    const { widthMm, depthMm, originMode } = view3dSettings;
-    const footprint = { widthMm, depthMm };
-    const was = options?.laidOut ?? { widthMm, depthMm, originMode };
-    const nowOrdering = plateOrderingRef.current;
-    const { minX: wasMinX, minY: wasMinY } = plateLocalRect(was);
-
-    const shifts = new Map<string, { dxMm: number; dyMm: number }>();
-    const frames = before.map((plate, index) => {
-      const from = plateCascadeOffsetMm(index, was, before.length, options?.wasOrdering ?? nowOrdering);
-      // By id, not by index: a bed taken out of the middle moves every one after it a slot
-      // down. A bed that is gone takes its models with it, so they have nowhere to move.
-      const afterIndex = after.findIndex((candidate) => candidate.id === plate.id);
-      const to = afterIndex < 0 ? from : plateCascadeOffsetMm(afterIndex, footprint, after.length, nowOrdering);
-      if (from.dxMm !== to.dxMm || from.dyMm !== to.dyMm) {
-        shifts.set(plate.id, { dxMm: to.dxMm - from.dxMm, dyMm: to.dyMm - from.dyMm });
-      }
-      return {
-        id: plate.id,
-        minX: wasMinX + from.dxMm,
-        minY: wasMinY + from.dyMm,
-        maxX: wasMinX + from.dxMm + was.widthMm,
-        maxY: wasMinY + from.dyMm + was.depthMm,
-      };
-    });
-
-    if (shifts.size === 0) return models as LoadedModel[];
-
-    return models.map((model) => {
-      const { x, y } = model.transform.position;
-      const frame = frames.find(
-        (candidate) => x >= candidate.minX && x <= candidate.maxX && y >= candidate.minY && y <= candidate.maxY,
-      );
-      const shift = frame ? shifts.get(frame.id) : undefined;
-      if (!shift) return model;
-
-      return {
-        ...model,
-        transform: {
-          ...model.transform,
-          position: model.transform.position.clone().add(new THREE.Vector3(shift.dxMm, shift.dyMm, 0)),
-        },
-      };
-    });
-  }, [view3dSettings]);
+  const relayPlates = useCallback((
+    next: ScenePlate[],
+    options?: PlateRelayoutOptions,
+  ): { modelsBefore: LoadedModel[]; shiftedModels: LoadedModel[] } => {
+    const current = platesRef.current;
+    const modelsBefore = modelsRef.current;
+    const shiftedModels = modelsShiftedForRelaidPlates(current, next, modelsBefore, options);
+    if (next !== current) {
+      platesRef.current = next;
+      setPlates(next);
+    }
+    if (shiftedModels !== modelsBefore) {
+      shiftSupportsWithModels(modelsBefore, shiftedModels);
+      modelsRef.current = shiftedModels;
+      setModels(shiftedModels);
+    }
+    return { modelsBefore, shiftedModels };
+  }, [modelsShiftedForRelaidPlates]);
 
   /**
    * The build volume the beds were last laid out on.
@@ -7690,12 +8727,6 @@ export function useSceneCollectionManager(options?: {
    * of the old printer sits off the side of the one it stands on, and reads as outside
    * its plate — which is what a smaller printer used to do to every bed but the first.
    */
-  const laidOutFootprintRef = useRef<{
-    printerId: string | null;
-    widthMm: number;
-    depthMm: number;
-  } | null>(null);
-
   useLayoutEffect(() => {
     const previous = laidOutFootprintRef.current;
     const current = {
@@ -7712,25 +8743,16 @@ export function useSceneCollectionManager(options?: {
     if (!printerChanged && !footprintChanged) return;
 
     const currentPlates = platesRef.current;
-    const modelsBefore = modelsRef.current;
-    const supportStateBefore = supportStateFor(modelsBefore);
-    const shiftedModels = modelsShiftedForRelaidPlates(
-      currentPlates,
-      currentPlates,
-      modelsBefore,
-      {
-        laidOut: {
-          widthMm: previous.widthMm,
-          depthMm: previous.depthMm,
-          originMode: view3dSettings.originMode,
-        },
+    const supportStateBefore = supportStateFor(modelsRef.current);
+    const { modelsBefore, shiftedModels } = relayPlates(currentPlates, {
+      laidOut: {
+        widthMm: previous.widthMm,
+        depthMm: previous.depthMm,
+        originMode: view3dSettings.originMode,
       },
-    );
+    });
 
     if (shiftedModels !== modelsBefore) {
-      shiftSupportsWithModels(modelsBefore, shiftedModels);
-      modelsRef.current = shiftedModels;
-      setModels(shiftedModels);
       // The bed being worked on moved with the others, so the view comes along the way it
       // does when you pick a bed.
       setPlateViewRunId((id) => id + 1);
@@ -7759,8 +8781,8 @@ export function useSceneCollectionManager(options?: {
     );
   }, [
     activePrinterProfile,
-    modelsShiftedForRelaidPlates,
     pushSceneSnapshotHistory,
+    relayPlates,
     view3dSettings.depthMm,
     view3dSettings.originMode,
     view3dSettings.widthMm,
@@ -7784,57 +8806,12 @@ export function useSceneCollectionManager(options?: {
     const currentPlates = platesRef.current;
     if (currentPlates.length <= 1) return;
 
-    const modelsBefore = modelsRef.current;
-    const shiftedModels = modelsShiftedForRelaidPlates(currentPlates, currentPlates, modelsBefore, {
-      wasOrdering: previous,
-    });
+    const { modelsBefore, shiftedModels } = relayPlates(currentPlates, { wasOrdering: previous });
     if (shiftedModels === modelsBefore) return;
 
-    shiftSupportsWithModels(modelsBefore, shiftedModels);
-    modelsRef.current = shiftedModels;
-    setModels(shiftedModels);
     // The bed being worked on moved with the others, so the view comes along.
     setPlateViewRunId((id) => id + 1);
-  }, [modelsShiftedForRelaidPlates, plateOrdering]);
-
-  const addPlate = useCallback((options?: { pushHistory?: boolean }): string => {
-    const plate: ScenePlate = { id: uuidv4(), name: '' };
-    const current = platesRef.current;
-    const next = [...current, plate];
-    const modelsBefore = modelsRef.current;
-    const shiftedModels = modelsShiftedForRelaidPlates(current, next, modelsBefore);
-
-    if (options?.pushHistory === false) {
-      setPlates(next);
-      if (shiftedModels !== modelsBefore) {
-        shiftSupportsWithModels(modelsBefore, shiftedModels);
-        setModels(shiftedModels);
-      }
-      return plate.id;
-    }
-
-    const supportStateBefore = supportStateFor(modelsBefore);
-    const before = captureSceneSnapshot(modelsBefore, activeModelIdRef.current, selectedModelIdsRef.current, {
-      plates: current,
-      activePlateId: activePlateIdRef.current,
-      includeSupportState: supportStateBefore !== undefined,
-      supportStateOverride: supportStateBefore,
-    });
-
-    setPlates(next);
-    if (shiftedModels !== modelsBefore) {
-      shiftSupportsWithModels(modelsBefore, shiftedModels);
-      setModels(shiftedModels);
-    }
-
-    const after = captureSceneSnapshot(shiftedModels, activeModelIdRef.current, selectedModelIdsRef.current, {
-      plates: next,
-      activePlateId: activePlateIdRef.current,
-      includeSupportState: supportStateBefore !== undefined,
-    });
-    pushSceneSnapshotHistory(before, after, addPlateLabel(next.length));
-    return plate.id;
-  }, [modelsShiftedForRelaidPlates, pushSceneSnapshotHistory]);
+  }, [plateOrdering, relayPlates]);
 
   /**
    * Drops beds from the scene without touching what stands on them.
@@ -7855,24 +8832,16 @@ export function useSceneCollectionManager(options?: {
     const remaining = current.filter((plate) => !doomed.has(plate.id));
     if (remaining.length === current.length || remaining.length === 0) return current;
 
-    const shiftedModels = modelsShiftedForRelaidPlates(current, remaining, modelsRef.current);
-    // The refs as well as the state: an arrange places its models from the same lists in the
-    // same tick, and a bed list or a model left stale would be placed against the wrong
-    // cascade.
-    platesRef.current = remaining;
-    setPlates(remaining);
-    if (shiftedModels !== modelsRef.current) {
-      shiftSupportsWithModels(modelsRef.current, shiftedModels);
-      modelsRef.current = shiftedModels;
-      setModels(shiftedModels);
-    }
+    // An arrange places its models from the same lists in the same tick, which is why
+    // `relayPlates` refreshes the refs and not only the state.
+    relayPlates(remaining);
     if (doomed.has(activePlateIdRef.current)) {
       setActivePlateId(remaining[0].id);
       setPlateViewRunId((id) => id + 1);
     }
 
     return remaining;
-  }, [modelsShiftedForRelaidPlates]);
+  }, [relayPlates]);
 
   /**
    * Add `count` empty beds after the last one, and report the scene's beds with the frame
@@ -7894,33 +8863,51 @@ export function useSceneCollectionManager(options?: {
     offsets: Map<string, { dxMm: number; dyMm: number }>;
   } => {
     const current = platesRef.current;
-    const footprint = { widthMm: view3dSettings.widthMm, depthMm: view3dSettings.depthMm };
     const addedPlates: ScenePlate[] = count > 0
       ? Array.from({ length: count }, () => ({ id: uuidv4(), name: '' }))
       : [];
     const settled = addedPlates.length > 0 ? [...current, ...addedPlates] : current;
 
-    if (addedPlates.length > 0) {
-      const shiftedModels = modelsShiftedForRelaidPlates(current, settled, modelsRef.current);
-      setPlates(settled);
-      if (shiftedModels !== modelsRef.current) {
-        // The ref as well as the state: whatever asked for the beds places its models from
-        // the same list in this same tick, and a model left on the stale list would be
-        // dropped back to where its bed used to be.
-        shiftSupportsWithModels(modelsRef.current, shiftedModels);
-        modelsRef.current = shiftedModels;
-        setModels(shiftedModels);
-      }
-    }
+    // Whatever asked for the beds places its models from the same lists in this same tick,
+    // which is why `relayPlates` refreshes the refs and not only the state.
+    if (addedPlates.length > 0) relayPlates(settled);
 
     const offsets = new Map<string, { dxMm: number; dyMm: number }>();
-    settled.forEach((plate, index) => {
-      offsets.set(plate.id, plateCascadeOffsetMm(index, footprint, settled.length, plateOrderingRef.current));
-    });
+    for (const { id, dxMm, dyMm } of liveFramesFor(settled)) offsets.set(id, { dxMm, dyMm });
 
     return { plates: settled, added: addedPlates, offsets };
-  }, [modelsShiftedForRelaidPlates, view3dSettings.depthMm, view3dSettings.widthMm]);
-  addPlatesRef.current = addPlates;
+  }, [liveFramesFor, relayPlates]);
+  useInsertionEffect(() => {
+    addPlatesRef.current = addPlates;
+  });
+
+  /**
+   * Add an empty plate after the last one, as its own history step. The plate being worked
+   * on does not change: adding a bed is not a reason to leave the one you are on.
+   */
+  const addPlate = useCallback((options?: { pushHistory?: boolean }): string => {
+    if (options?.pushHistory === false) return addPlates(1).added[0].id;
+
+    const platesBefore = platesRef.current;
+    const modelsBefore = modelsRef.current;
+    const supportStateBefore = supportStateFor(modelsBefore);
+    const before = captureSceneSnapshot(modelsBefore, activeModelIdRef.current, selectedModelIdsRef.current, {
+      plates: platesBefore,
+      activePlateId: activePlateIdRef.current,
+      includeSupportState: supportStateBefore !== undefined,
+      supportStateOverride: supportStateBefore,
+    });
+
+    const { plates: next, added } = addPlates(1);
+
+    const after = captureSceneSnapshot(modelsRef.current, activeModelIdRef.current, selectedModelIdsRef.current, {
+      plates: next,
+      activePlateId: activePlateIdRef.current,
+      includeSupportState: supportStateBefore !== undefined,
+    });
+    pushSceneSnapshotHistory(before, after, addPlateLabel(next.length));
+    return added[0].id;
+  }, [addPlates, pushSceneSnapshotHistory]);
 
   const activatePlate = useCallback((plateId: string) => {
     if (!platesRef.current.some((plate) => plate.id === plateId)) return;
@@ -7937,23 +8924,11 @@ export function useSceneCollectionManager(options?: {
     setPlateViewRunId((id) => id + 1);
   }, []);
 
-  /**
-   * Every plate's world rect: its cascade offset, and the build volume it holds
-   * in world coordinates. Computed once here because the canvas, the placement
-   * search and the out-of-bounds check all have to agree about where a plate is,
-   * and three separate derivations is how they stop agreeing.
-   */
-  const plateFrames = useMemo<PlateFrame[]>(() => {
-    const { widthMm, depthMm, originMode } = view3dSettings;
-    return computePlateFrames({ plates, footprint: { widthMm, depthMm, originMode }, ordering: plateOrdering });
-  }, [plateOrdering, plates, view3dSettings]);
-
   /** The plate a model stands on; the rule is `resolveModelPlateId` in plateLayout. */
   const resolveModelPlateId = useCallback(
-    (model: LoadedModel): string => plateIdForModel(model, plateFrames),
+    (model: LoadedModel): string => plateIdForModel({ model, frames: plateFrames }),
     [plateFrames],
   );
-  resolveModelPlateIdRef.current = resolveModelPlateId;
 
   /** The frame of the plate a model stands on. */
   const modelPlateFrame = useCallback((model: LoadedModel): PlateFrame | undefined => {
@@ -7961,25 +8936,40 @@ export function useSceneCollectionManager(options?: {
     return plateFrames.find((frame) => frame.id === plateId) ?? plateFrames[0];
   }, [plateFrames, resolveModelPlateId]);
 
+  /** Rename a plate, as its own history step; renaming it to the name it has is not one. */
   const renamePlate = useCallback((plateId: string, name: string) => {
-    setPlates((prev) => prev.map((plate) => (plate.id === plateId ? { ...plate, name } : plate)));
-  }, []);
+    const current = platesRef.current;
+    const index = current.findIndex((plate) => plate.id === plateId);
+    if (index < 0 || current[index].name === name) return;
+
+    const next = current.map((plate) => (plate.id === plateId ? { ...plate, name } : plate));
+    const snapshot = (plates: ScenePlate[]) => captureSceneSnapshot(
+      modelsRef.current,
+      activeModelIdRef.current,
+      selectedModelIdsRef.current,
+      { plates, activePlateId: activePlateIdRef.current },
+    );
+    const before = snapshot(current);
+    // The ref too, so a second rename in the same tick starts from this one.
+    platesRef.current = next;
+    setPlates(next);
+    pushSceneSnapshotHistory(before, snapshot(next), renamePlateLabel(index + 1));
+  }, [pushSceneSnapshotHistory]);
+  useInsertionEffect(() => {
+    renamePlateRef.current = renamePlate;
+  });
 
   /**
-   * Delete a plate and the models standing on it. The first plate is the scene's
-   * floor and stays, and so does the last one — a scene with no bed has nowhere
-   * to build — so both are refused rather than half-done.
+   * Delete a plate and the models standing on it. Any plate can go, the first one
+   * included, but not the last: a scene with no bed has nowhere to build, so that
+   * is refused rather than half-done (`plateCanBeRemoved`).
    */
   const removePlate = useCallback((plateId: string): boolean => {
     const current = platesRef.current;
+    if (!plateCanBeRemoved({ plates: current, plateId })) return false;
     const remaining = current.filter((plate) => plate.id !== plateId);
-    if (remaining.length === 0 || remaining.length === current.length || current[0]?.id === plateId) {
-      return false;
-    }
 
-    const doomed = modelsRef.current.filter(
-      (model) => resolveModelPlateIdRef.current(model) === plateId,
-    );
+    const doomed = modelsOnPlate({ models: modelsRef.current, plateId, frames: plateFramesRef.current });
     const nextActivePlateId = activePlateIdRef.current === plateId ? remaining[0].id : activePlateIdRef.current;
     // The supports too: the delete takes the doomed models' supports, and the shift moves the
     // others', so an undo without them would leave both where the delete put them.
@@ -7991,14 +8981,7 @@ export function useSceneCollectionManager(options?: {
 
     // The beds after it move up a slot, and their models and supports with them; the doomed
     // models stay put for the delete below to find.
-    const shiftedModels = modelsShiftedForRelaidPlates(current, remaining, modelsRef.current);
-    platesRef.current = remaining;
-    setPlates(remaining);
-    if (shiftedModels !== modelsRef.current) {
-      shiftSupportsWithModels(modelsRef.current, shiftedModels);
-      modelsRef.current = shiftedModels;
-      setModels(shiftedModels);
-    }
+    relayPlates(remaining);
     setActivePlateId(nextActivePlateId);
     // Deleting the bed being worked on moves to another one, and the view comes with
     // it — the same slide picking a bed gives, rather than leaving the camera where the
@@ -8024,7 +9007,7 @@ export function useSceneCollectionManager(options?: {
     });
 
     return true;
-  }, [deleteModels, modelsShiftedForRelaidPlates, pushSceneSnapshotHistory]);
+  }, [deleteModels, pushSceneSnapshotHistory, relayPlates]);
 
   /**
    * Delete the models *and* every bed but the first.
@@ -8048,7 +9031,7 @@ export function useSceneCollectionManager(options?: {
 
     const doomed = new Set(idsInput);
     const survivorStandsOnExtraPlate = modelsRef.current.some(
-      (model) => !doomed.has(model.id) && resolveModelPlateIdRef.current(model) !== firstPlateId,
+      (model) => !doomed.has(model.id) && modelPlateId(model) !== firstPlateId,
     );
     if (survivorStandsOnExtraPlate) {
       await deleteModels(idsInput);
@@ -8078,8 +9061,9 @@ export function useSceneCollectionManager(options?: {
       activePlateId: firstPlateId,
       includeSupportState: true,
     });
-    pushSceneSnapshotHistory(before, after, DELETE_MODELS_AND_PLATES_LABEL);
-  }, [deleteModels, pushSceneSnapshotHistory, waitForUiYield]);
+    const historyKey = pushSceneSnapshotHistory(before, after, DELETE_MODELS_AND_PLATES_LABEL);
+    void spillSceneSnapshotKey(historyKey, modelsRef.current);
+  }, [deleteModels, modelPlateId, pushSceneSnapshotHistory, waitForUiYield]);
 
   /**
    * Move models to another plate, carrying them across the cascade so they keep
@@ -8087,20 +9071,16 @@ export function useSceneCollectionManager(options?: {
    * coordinates happen to fall.
    */
   const moveModelsToPlate = useCallback((modelIds: string[], plateId: string) => {
-    const plateList = platesRef.current;
-    const targetIndex = plateList.findIndex((plate) => plate.id === plateId);
-    if (targetIndex < 0) return;
+    const frames = liveFramesFor(platesRef.current);
+    const target = frames.find((frame) => frame.id === plateId);
+    if (!target) return;
 
-    const footprint = { widthMm: view3dSettings.widthMm, depthMm: view3dSettings.depthMm };
-    const ordering = plateOrderingRef.current;
-    const target = plateCascadeOffsetMm(targetIndex, footprint, plateList.length, ordering);
     const wanted = new Set(modelIds);
 
     for (const model of modelsRef.current) {
       if (!wanted.has(model.id)) continue;
-      const sourcePlateId = resolveModelPlateIdRef.current(model);
-      const sourceIndex = Math.max(0, plateList.findIndex((plate) => plate.id === sourcePlateId));
-      const source = plateCascadeOffsetMm(sourceIndex, footprint, plateList.length, ordering);
+      const source = plateFrameFor({ frames, plateId: modelPlateId(model) });
+      if (!source) continue;
       const dx = target.dxMm - source.dxMm;
       const dy = target.dyMm - source.dyMm;
       if (dx === 0 && dy === 0) continue;
@@ -8115,7 +9095,7 @@ export function useSceneCollectionManager(options?: {
     }
 
     setModels((prev) => prev.map((model) => (wanted.has(model.id) ? { ...model, plateId } : model)));
-  }, [updateModelTransform, view3dSettings.widthMm, view3dSettings.depthMm]);
+  }, [liveFramesFor, modelPlateId, updateModelTransform]);
 
   return {
     models,
@@ -8142,6 +9122,8 @@ export function useSceneCollectionManager(options?: {
     voxlPrinterBundle,
     printerMismatch,
     resolvePrinterMismatch,
+    missingPrinterPluginPrompt,
+    resolveMissingPrinterPluginChoice,
     plateLocked,
     setPlateLocked,
     isPlateLocked,
@@ -8203,12 +9185,15 @@ export function useSceneCollectionManager(options?: {
     addModelFromGeometry,
     splitModelIntoParts,
     finalizeModelGeometryPostProcessing,
-    setModelManualZMoveOverride,
     setModelVisibility,
     toggleSupportDesignation,
+    setModelMaterialProfile,
+    setModelBodyMaterial,
+    reassignSceneMaterials,
     linkModels,
     unlinkModels,
     setModelMeshModifiers,
+    setModelsAutoLift,
     getModelMeshModifiers: useCallback((id: string) => getStoredMeshModifiers(id), []),
     renameModel,
     groupModels,

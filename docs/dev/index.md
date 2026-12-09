@@ -15,6 +15,7 @@ Internals of DragonFruit, for people changing them. Start with [Architecture Ove
 | Bind a key | [Hotkeys](hotkeys.md), [Support Placement Modifiers](../reference/support-placement-modifiers.md) |
 | Move or frame the 3D camera | [Camera Navigation](camera-navigation.md) |
 | Call native code | [Tauri IPC and Native Bridge](tauri-ipc-bridge.md) |
+| Hand a mesh to a native operation | [Native Mesh Store](native-mesh-store.md) |
 | Ship something unfinished | [Experiments Framework](experiments-framework.md) |
 | Support a new printer or format | [Plugin Framework](plugins-framework.md), [Complex Plugin Contributing](plugins-complex-contributing.md), [Formats](formats.md) |
 | Change automatic support placement | [Auto-Supports](auto-supports.md) |
@@ -29,8 +30,10 @@ Internals of DragonFruit, for people changing them. Start with [Architecture Ove
 | Persist something | [Data Storage](data-storage.md), [VOXL Format Spec](voxl-format-spec.md) |
 | Cut a release | [Release Process](releases.md), [Flatpak Packaging](flatpak.md) |
 | Change how new issues get their area labels | [Issue Guts Labels](issue-guts.md), [Retuning Issue Guts](issue-guts-tuning.md) |
+| Get a user's private file for an issue | [Upload Service](upload-service.md) |
 | Change OS file thumbnails | [OS Thumbnails](voxl-thumbnail/index.md) |
 | Add or translate a string | [Localization](localization.md) |
+| Fix a component or hook the React Compiler skips | [React Compiler](react-compiler.md) |
 | Write or change docs | [Contributing](contributing.md) |
 
 ## Ground rules

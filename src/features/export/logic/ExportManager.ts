@@ -6,11 +6,13 @@ import type { MeshHealthReport } from '@/utils/meshRepair';
 import { reportAddressesTriangleSoup } from '@/features/scene/voxl/classification';
 import { resolveModelMeshModifiers } from '@/features/mesh-modifiers/meshModifierStore';
 import { KNOWN_SOURCE_EXTENSION_STRIP_RE } from '@/features/plugins/pluginFileTypeExtensions';
+import { getProfileStoreSnapshot } from '@/features/profiles/profileStore';
 import { buildSupportExportFromStores, serializeVoxlDocumentV2, serializeVoxlDocumentV2Streaming, VoxlSizeLimitError, VoxlUnchangedError, type PrecompressedChunk, type VoxlChunkCache, type VoxlChunkReportEntry, type VoxlPrinterBundle } from '@/features/scene/voxl';
 import { type BakedChunk, meshChunkStore } from '@/features/scene/voxl/meshChunkStore';
 import { buildScopedSupportExportDocument, buildScopedSupportGeometryGroup } from '@/features/export/logic/supportExportReconstruction';
-import { VOXL_PLATE_ORDERING_EXTENSION, type PlateOrdering } from '@/features/scene/plates/plateCascade';
-import { allocateMeshStagePath, exportMeshFile, pickSavePathWithNativeDialog, writeChunkedToNativePath, writeFileAtomicToNativePath, writeFileAtomicStreamedToNativePath } from '@/features/slicing/tauri/nativeSlicerBridge';
+import { VOXL_PLATE_ORDERING_EXTENSION, VOXL_PLATE_ORIGIN_EXTENSION, type PlateOrdering } from '@/features/scene/plates/plateCascade';
+import type { PlateOriginMode } from '@/features/scene/plates/plateLayout';
+import { exportSoupToMeshFile, pickSavePathWithNativeDialog, writeChunkedToNativePath, writeFileAtomicToNativePath, writeFileAtomicStreamedToNativePath } from '@/features/slicing/tauri/nativeSlicerBridge';
 import { info as logInfo } from '@tauri-apps/plugin-log';
 import { getSnapshot } from '@/supports/state';
 import { SUPPORT_COLLECTION_KEYS } from '@/supports/supportTypeRegistry';
@@ -48,6 +50,8 @@ export interface ExportSceneContext {
   printer?: VoxlPrinterBundle;
   /** The grid the beds are laid out on, so re-opening re-lays the same beds. */
   plateOrdering?: PlateOrdering;
+  /** The origin the beds are laid out with, so re-opening reads positions in the same frame. */
+  plateOriginMode?: PlateOriginMode;
   exportThumbnailPng?: Uint8Array | null;
 }
 
@@ -277,9 +281,15 @@ export class ExportManager {
    * it, because the writer consumes the store rather than the geometry.
    */
   static async bakeModelGeometryChunk(model: LoadedModel): Promise<BakedChunk> {
+    const signature = this.computeModelGeometrySignature(model);
+    // Duplicates share the source geometry, so their local-space chunk is the
+    // same bytes. Reuse an owner that already baked this signature instead of
+    // encoding the mesh again for every copy.
+    const adopted = meshChunkStore.adoptForModel(model.id, signature);
+    if (adopted) return adopted;
     return meshChunkStore.bake({
       modelId: model.id,
-      signature: this.computeModelGeometrySignature(model),
+      signature,
       encode: () => this.exportModelAsEmbeddedBinaryStlBytes(model),
     });
   }
@@ -301,6 +311,9 @@ export class ExportManager {
 
     const cached = meshChunkStore.lookup(model.id, signature);
     if (cached) return { chunk: cached, stale: false };
+
+    const adopted = meshChunkStore.adoptForModel(model.id, signature);
+    if (adopted) return { chunk: adopted, stale: false };
 
     const inFlight = meshChunkStore.pending(model.id, signature);
     if (inFlight) {
@@ -372,21 +385,18 @@ export class ExportManager {
   }
 
   /**
-   * Extracts raw triangle vertex data from the scene and streams it to a Tauri
-   * staging file via IPC.
+   * Extracts raw triangle vertex data from the scene as a triangle soup for the native
+   * exporter.
    *
-   * Staging format: 9 × Float32 (LE) per triangle — v0xyz v1xyz v2xyz.
+   * Format: 9 × Float32 (LE) per triangle — v0xyz v1xyz v2xyz.
    * This is the most compact representation (36 bytes/tri) and is trivially
    * readable on the Rust side.
    *
-   * The staging buffer is pre-allocated at `triCount × 36` bytes.  For ~2M
+   * The buffer is pre-allocated at `triCount × 36` bytes.  For ~2M
    * triangles that's ~72 MB — well within JS heap limits (the old 3MF XML
    * pre-allocation was 4–6× larger and was the OOM source).
    */
-  private static async stageRawGeometry(
-    objects: THREE.Object3D[],
-    stagingPath: string,
-  ): Promise<number> {
+  private static rawGeometrySoup(objects: THREE.Object3D[]): Uint8Array {
     const triCount = this.countExportTriangles(objects);
     if (triCount === 0) throw new Error('Cannot export: no triangle geometry found.');
 
@@ -435,11 +445,7 @@ export class ExportManager {
       });
     }
 
-    // Stream the raw f32 data to the staging file (writeChunkedToNativePath handles 4 MB chunking)
-    const bytes = new Uint8Array(buf.buffer, 0, off * 4);
-    await writeChunkedToNativePath(stagingPath, bytes);
-
-    return off / 9; // actual triangle count
+    return new Uint8Array(buf.buffer, 0, off * 4);
   }
 
   /**
@@ -1058,13 +1064,12 @@ export class ExportManager {
     }
 
     // 5. Serialize and write
-    // ── Tauri path: stage raw geometry → Rust writes STL / compressed 3MF ──
+    // ── Tauri path: upload raw geometry → Rust writes STL / compressed 3MF ──
     if (prePickedNativePath && useNativeWrite) {
       try {
-        const stagingPath = await allocateMeshStagePath();
-        await this.stageRawGeometry(exportObjects, stagingPath);
+        const soup = this.rawGeometrySoup(exportObjects);
         const format = options.format === '3mf' ? '3mf' : 'stl';
-        await exportMeshFile(stagingPath, prePickedNativePath, format);
+        await exportSoupToMeshFile(soup, prePickedNativePath, format);
         return prePickedNativePath;
       } catch (err) {
         console.warn('[ExportManager] Rust export failed, falling back to JS serializer.', err);
@@ -1204,6 +1209,12 @@ export class ExportManager {
             meshModifiers?: ModelMeshModifiers;
             isSupportGeometry?: boolean;
             linkGroupId?: string;
+            materialProfileId?: string;
+            materialBaseColor?: string;
+            bodies?: Array<{ positions: Float32Array; index: Uint32Array | null }>;
+            bodyCenter?: { x: number; y: number; z: number };
+            bodyMaterialProfileIds?: Array<string | null>;
+            bodyColors?: Array<string | null>;
             classification?: MeshHealthReport;
             mesh: {
               mode: 'embedded-file';
@@ -1313,6 +1324,35 @@ export class ExportManager {
               ...(model.plateId ? { plateId: model.plateId } : {}),
               isSupportGeometry: model.isSupportGeometry,
               linkGroupId: model.linkGroupId,
+              ...(model.materialProfileId ? { materialProfileId: model.materialProfileId } : {}),
+              ...(model.materialBaseColor ? { materialBaseColor: model.materialBaseColor } : {}),
+              // V3.4: bodies travel whole so per-body material assignments survive
+              // a reload without the source 3MF.
+              ...(model.splitBodies && model.splitBodies.length > 0
+                ? {
+                  bodies: model.splitBodies.map((body) => {
+                    const position = body.geometry.getAttribute('position');
+                    const index = body.geometry.getIndex();
+                    return {
+                      positions: position
+                        ? Float32Array.from(position.array as ArrayLike<number>)
+                        : new Float32Array(0),
+                      index: index ? Uint32Array.from(index.array as ArrayLike<number>) : null,
+                    };
+                  }),
+                  bodyCenter: {
+                    x: model.geometry.center.x,
+                    y: model.geometry.center.y,
+                    z: model.geometry.center.z,
+                  },
+                  ...(model.bodyMaterialProfileIds
+                    ? { bodyMaterialProfileIds: model.bodyMaterialProfileIds.map((id) => id ?? null) }
+                    : {}),
+                  ...(model.bodyColors
+                    ? { bodyColors: model.bodyColors.map((color) => color ?? null) }
+                    : {}),
+                }
+                : {}),
               classification,
               mesh: {
                 mode: 'embedded-file',
@@ -1342,6 +1382,20 @@ export class ExportManager {
         }
       : undefined;
 
+    // The material profiles the scene references, ids preserved. Without them a
+    // scene opened on another machine has model/body material ids that resolve to
+    // nothing (the printer bundle's own materials are re-id'd on import).
+    const referencedMaterialIds = new Set<string>();
+    for (const model of models) {
+      if (model.materialProfileId) referencedMaterialIds.add(model.materialProfileId);
+      for (const id of model.bodyMaterialProfileIds ?? []) {
+        if (id) referencedMaterialIds.add(id);
+      }
+    }
+    const sceneMaterials = referencedMaterialIds.size > 0
+      ? getProfileStoreSnapshot().materialProfiles.filter((material) => referencedMaterialIds.has(material.id))
+      : [];
+
     const documentInput = {
       models,
       activeModelId: sceneContext?.activeModelId ?? null,
@@ -1360,10 +1414,14 @@ export class ExportManager {
         generator: 'DragonFruit',
         ...(sceneContext?.printer ? { printer: sceneContext.printer } : {}),
       },
+      ...(sceneMaterials.length > 0 ? { materials: sceneMaterials } : {}),
       extensions: {
         ...voxlExtensions,
         ...(sceneContext?.plateOrdering
           ? { [VOXL_PLATE_ORDERING_EXTENSION]: sceneContext.plateOrdering }
+          : {}),
+        ...(sceneContext?.plateOriginMode
+          ? { [VOXL_PLATE_ORIGIN_EXTENSION]: sceneContext.plateOriginMode }
           : {}),
       },
     };

@@ -7,7 +7,7 @@
 
 "use client";
 
-import React, { useState, useCallback, useRef, useMemo } from 'react';
+import React, { useState, useCallback, useRef, useMemo, useEffect } from 'react';
 import * as THREE from 'three';
 import { useThree } from '@react-three/fiber';
 import { PickingContext, EMPTY_PICK_RESULT } from './PickingContext';
@@ -23,6 +23,7 @@ import type {
   GizmoHandleType,
   PickingContextValue 
 } from './types';
+import { assignFields } from '@/utils/compilerControlFlow';
 
 interface PickingProviderProps {
   children: React.ReactNode;
@@ -80,9 +81,18 @@ export function PickingProvider({
   
   // Drag state
   const [isDragging, setIsDragging] = useState(false);
+
+  /**
+   * Whether the right mouse button is held, which is the app's orbit gesture.
+   * GPU picking is display-truth for hover/click and irrelevant mid-orbit; the
+   * first right-drag after a mode switch otherwise runs a pick pass whose shader
+   * programs are compiled lazily, which is the short stutter before orbiting
+   * becomes smooth. Left-button selection keeps picking normally.
+   */
+  const [rightButtonDown, setRightButtonDown] = useState(false);
   
   // Registration map (pickId -> registration)
-  const registrationsRef = useRef<Map<number, PickableRegistration>>(new Map());
+  const [registrations] = useState(() => new Map<number, PickableRegistration>());
   
   // Next available dynamic pick ID
   const nextPickIdRef = useRef<number>(PICK_ID.DYNAMIC_START);
@@ -92,6 +102,27 @@ export function PickingProvider({
   
   // Get the GL context for coordinate conversion
   const { gl } = useThree();
+
+  useEffect(() => {
+    const canvas = gl.domElement;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.button === 2) setRightButtonDown(true);
+    };
+    const handlePointerUp = (event: PointerEvent) => {
+      if (event.button === 2) setRightButtonDown(false);
+    };
+    const handleBlur = () => setRightButtonDown(false);
+    canvas.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('pointerup', handlePointerUp, true);
+    window.addEventListener('pointercancel', handlePointerUp, true);
+    window.addEventListener('blur', handleBlur);
+    return () => {
+      canvas.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('pointerup', handlePointerUp, true);
+      window.removeEventListener('pointercancel', handlePointerUp, true);
+      window.removeEventListener('blur', handleBlur);
+    };
+  }, [gl]);
   
   /**
    * Register a pickable object.
@@ -120,8 +151,8 @@ export function PickingProvider({
       pickId,
     };
     
-    registrationsRef.current.set(pickId, fullRegistration);
-    reportPickingRegistrations(registrationsRef.current);
+    registrations.set(pickId, fullRegistration);
+    reportPickingRegistrations(registrations);
     
     // Debug logging disabled - uncomment if needed
     // if (config.debug) {
@@ -129,21 +160,21 @@ export function PickingProvider({
     // }
     
     return pickId;
-  }, [config.debug]);
+  }, [config.debug, registrations]);
   
   /**
    * Unregister a pickable object.
    */
   const unregister = useCallback((pickId: number) => {
-    const registration = registrationsRef.current.get(pickId);
-    registrationsRef.current.delete(pickId);
-    reportPickingRegistrations(registrationsRef.current);
+    const registration = registrations.get(pickId);
+    registrations.delete(pickId);
+    reportPickingRegistrations(registrations);
     
     // Debug logging disabled - uncomment if needed
     // if (config.debug && registration) {
     //   console.log('[Picking] Unregistered:', registration);
     // }
-  }, [config.debug]);
+  }, [config.debug, registrations]);
   
   /**
    * Update configuration.
@@ -200,7 +231,7 @@ export function PickingProvider({
     }
     // Dynamic object hit - look up registration
     else {
-      const registration = registrationsRef.current.get(pickId);
+      const registration = registrations.get(pickId);
       if (registration) {
         nextHit = {
           pickId,
@@ -227,7 +258,7 @@ export function PickingProvider({
     }
 
     setHit((previous) => (isSameHitIdentity(previous, nextHit) ? previous : nextHit));
-  }, [config.debug, isSameHitIdentity]);
+  }, [config.debug, isSameHitIdentity, registrations]);
   
   /**
    * Drag state handlers.
@@ -277,8 +308,8 @@ export function PickingProvider({
   }, [config.enabled, isPaused, isDragging]);
 
   React.useEffect(() => {
-    reportPickingRegistrations(registrationsRef.current);
-  }, []);
+    reportPickingRegistrations(registrations);
+  }, [registrations]);
   
   return (
     <PickingContext.Provider value={contextValue}>
@@ -299,10 +330,10 @@ export function PickingProvider({
       
       {/* The picking renderer (invisible, runs in background) */}
       <PickingRenderer
-        registrations={registrationsRef.current}
+        registrations={registrations}
         config={config}
         isPaused={isPaused}
-        isDragging={isDragging}
+        isDragging={isDragging || rightButtonDown}
         onPick={handlePick}
         mouseNDC={mouseNDCRef}
       />
@@ -329,7 +360,7 @@ function PointerTracker({
     const canvas = gl.domElement;
 
     if (typeof (canvas as any).tabIndex !== 'number') {
-      (canvas as any).tabIndex = 0;
+      assignFields(canvas, { tabIndex: 0 });
     }
 
     const focusCanvas = () => {

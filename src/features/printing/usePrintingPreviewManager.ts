@@ -1,6 +1,13 @@
 import React from 'react';
+import { attemptAsync, withCleanupAsync } from '@/utils/compilerControlFlow';
 import type { useSceneCollectionManager } from '@/features/scene/useSceneCollectionManager';
-import type { PrinterProfile } from '@/features/profiles/profileStore';
+import {
+  getProfileStoreServerSnapshot,
+  getProfileStoreSnapshot,
+  subscribeToProfileStore,
+  type PrinterProfile,
+} from '@/features/profiles/profileStore';
+import { readPrintLayerTankPreviewPngsFromPath } from '@/features/slicing/tauri/nativeSlicerBridge';
 import type { SliceExportArtifact } from '@/features/slicing/sliceExportOrchestrator';
 
 type SceneManager = ReturnType<typeof useSceneCollectionManager>;
@@ -22,6 +29,91 @@ export type UsePrintingPreviewManagerOptions = {
   /** The slice of the plate on screen; owned by `useSlicedPlates`. */
   printingArtifact: SliceExportArtifact | null;
 };
+
+/** Fallback tints when a tank's material has no colour of its own. */
+const TANK_PREVIEW_COLOURS = ['#60a5fa', '#facc15', '#f87171', '#34d399', '#c084fc', '#fb923c'];
+
+/**
+ * A multi-tank slice stores one image per tank per layer (`layer_00001_tank_1.png`,
+ * …). The preview colours each of them with its tank's resin and stacks them, so the
+ * layer shows what each geometry prints as instead of a white mask.
+ */
+function hexToRgb(hex: string): { r: number; g: number; b: number } {
+  const normalized = hex.trim().replace('#', '');
+  const value = normalized.length === 3
+    ? normalized.split('').map((char) => char + char).join('')
+    : normalized;
+  const int = Number.parseInt(value.slice(0, 6), 16);
+  if (!Number.isFinite(int)) return { r: 255, g: 255, b: 255 };
+  return { r: (int >> 16) & 0xff, g: (int >> 8) & 0xff, b: int & 0xff };
+}
+
+async function composeMultiTankLayerPreview(
+  entries: Array<{ tankIndex: number; blob: Blob }>,
+  colours: readonly string[],
+): Promise<string> {
+  if (entries.length === 0) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('the preview canvas is unavailable');
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, 1, 1);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('the preview could not be encoded');
+    return URL.createObjectURL(blob);
+  }
+
+  const decoded = await Promise.all(entries.map(async (entry) => {
+    const url = URL.createObjectURL(entry.blob);
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    return { ...entry, image, url };
+  }));
+  return withCleanupAsync(async () => {
+    const width = Math.max(1, decoded[0]?.image.naturalWidth || 1);
+    const height = Math.max(1, decoded[0]?.image.naturalHeight || 1);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('the preview canvas is unavailable');
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, width, height);
+
+    for (const tank of decoded) {
+      const tinted = document.createElement('canvas');
+      tinted.width = width;
+      tinted.height = height;
+      const tintCtx = tinted.getContext('2d');
+      if (!tintCtx) continue;
+      // The tank PNGs are opaque grayscale masks: the intensity is the coverage, so
+      // transparency has to be derived from it. Filling over them would paint the
+      // whole rectangle.
+      tintCtx.drawImage(tank.image, 0, 0, width, height);
+      const pixels = tintCtx.getImageData(0, 0, width, height);
+      const tint = hexToRgb(colours[tank.tankIndex] ?? TANK_PREVIEW_COLOURS[tank.tankIndex % TANK_PREVIEW_COLOURS.length]);
+      const data = pixels.data;
+      for (let i = 0; i < data.length; i += 4) {
+        const coverage = data[i];
+        data[i] = tint.r;
+        data[i + 1] = tint.g;
+        data[i + 2] = tint.b;
+        data[i + 3] = coverage;
+      }
+      tintCtx.putImageData(pixels, 0, 0);
+      ctx.drawImage(tinted, 0, 0);
+    }
+
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('the preview could not be encoded');
+    return URL.createObjectURL(blob);
+  }, () => {
+    for (const tank of decoded) URL.revokeObjectURL(tank.url);
+  });
+}
 
 export function usePrintingPreviewManager({
   scene,
@@ -75,6 +167,15 @@ export function usePrintingPreviewManager({
   // ---- moved: refsC ----
   const printingPreviewViewportRef = React.useRef<HTMLDivElement | null>(null);
   const printingPreviewCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  /** Composite preview of the displayed layer for a multi-tank slice, and its URL. */
+  const [multiTankPreview, setMultiTankPreview] = React.useState<{ layer: number; url: string } | null>(null);
+  const multiTankPreviewRef = React.useRef<{ layer: number; url: string } | null>(null);
+  const multiTankCacheOwnerRef = React.useRef<{ artifact: SliceExportArtifact | null; colourKey: string }>({
+    artifact: null,
+    colourKey: '',
+  });
+  /** Composed layer URLs, so scrubbing back over a layer is instant. */
+  const multiTankPreviewCacheRef = React.useRef(new Map<number, string>());
   const printingPreviewSettleTimeoutRef = React.useRef<number | null>(null);
   const printingPreviewSettledRef = React.useRef(false);
   const printingPreviewCanvasRenderNonceRef = React.useRef(0);
@@ -192,10 +293,130 @@ export function usePrintingPreviewManager({
   }, [printingPreviewTotalLayers]);
 
   // ---- moved: selectedUrlPngLoaded ----
+  // Subscribed, not read once: a material's colour can change while the tank list stays put.
+  const materialProfiles = React.useSyncExternalStore(
+    subscribeToProfileStore,
+    () => getProfileStoreSnapshot().materialProfiles,
+    () => getProfileStoreServerSnapshot().materialProfiles,
+  );
+  const activeMaterialMode = activePrinterProfile?.materialMode;
+  const activeTankMaterials = activePrinterProfile?.tankMaterials;
+  const tankPreviewColours = React.useMemo(() => {
+    if (activeMaterialMode !== 'multiTank') return [];
+    const byId = new Map(materialProfiles.map((profile) => [profile.id, profile.color]));
+    return (activeTankMaterials ?? []).map((materialId, index) => (
+      byId.get(materialId) ?? TANK_PREVIEW_COLOURS[index % TANK_PREVIEW_COLOURS.length]
+    ));
+  }, [activeMaterialMode, activeTankMaterials, materialProfiles]);
+
+  const multiTankArtifactPath = activePrinterProfile?.materialMode === 'multiTank'
+    ? printingArtifact?.nativeTempPath ?? null
+    : null;
+
+  React.useEffect(() => {
+    const colourKey = tankPreviewColours.join(',');
+    const ownerChanged = (
+      printingArtifact !== multiTankCacheOwnerRef.current.artifact
+      || colourKey !== multiTankCacheOwnerRef.current.colourKey
+    );
+    if (!multiTankArtifactPath || !printingArtifact || ownerChanged) {
+      for (const url of multiTankPreviewCacheRef.current.values()) URL.revokeObjectURL(url);
+      multiTankPreviewCacheRef.current.clear();
+      multiTankPreviewRef.current = null;
+      multiTankCacheOwnerRef.current = { artifact: printingArtifact, colourKey };
+      setMultiTankPreview(null);
+      if (!multiTankArtifactPath || !printingArtifact) return;
+    }
+
+    const layer = printingDisplayedLayer;
+    const cached = multiTankPreviewCacheRef.current.get(layer);
+    if (cached) {
+      multiTankPreviewCacheRef.current.delete(layer);
+      multiTankPreviewCacheRef.current.set(layer, cached);
+      if (multiTankPreviewRef.current?.url !== cached) {
+        multiTankPreviewRef.current = { layer, url: cached };
+      }
+      setMultiTankPreview({ layer, url: cached });
+      return;
+    }
+    // While the pointer is moving the GPU cross-section is the preview; composing
+    // images for every intermediate layer is what made scrubbing stutter.
+    if (scene.mode !== 'printing' || isPrintingLayerScrubbing) return;
+
+    const targetArtifact = printingArtifact;
+    const targetColourKey = colourKey;
+    let cancelled = false;
+    void (async () => {
+      const outcome = await attemptAsync(async () => {
+        const tankPngs = await readPrintLayerTankPreviewPngsFromPath(
+          multiTankArtifactPath,
+          layer,
+          targetArtifact.outputFormat,
+        );
+        if (cancelled) return;
+        const blobs = tankPngs.map((entry) => {
+          const copy = new Uint8Array(entry.pngBytes);
+          return {
+            tankIndex: entry.tankIndex,
+            blob: new Blob([copy.buffer], { type: 'image/png' }),
+          };
+        });
+        const url = await composeMultiTankLayerPreview(blobs, tankPreviewColours);
+        const staleOwner = (
+          multiTankCacheOwnerRef.current.artifact !== targetArtifact
+          || multiTankCacheOwnerRef.current.colourKey !== targetColourKey
+        );
+        if (cancelled || staleOwner) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        const next = { layer, url };
+        multiTankPreviewRef.current = next;
+        const cache = multiTankPreviewCacheRef.current;
+        const existing = cache.get(layer);
+        if (existing && existing !== url) URL.revokeObjectURL(existing);
+        cache.delete(layer);
+        cache.set(layer, url);
+        if (cache.size > 12) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined && oldest !== layer) {
+            const evicted = cache.get(oldest);
+            cache.delete(oldest);
+            if (evicted && evicted !== url) URL.revokeObjectURL(evicted);
+          }
+        }
+        setMultiTankPreview(next);
+      });
+      if (outcome.ok) return outcome.value;
+      if (!cancelled) setMultiTankPreview(null);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isPrintingLayerScrubbing,
+    multiTankArtifactPath,
+    printingArtifact,
+    printingDisplayedLayer,
+    scene.mode,
+    tankPreviewColours,
+  ]);
+
+  React.useEffect(() => () => {
+    for (const url of multiTankPreviewCacheRef.current.values()) URL.revokeObjectURL(url);
+    multiTankPreviewCacheRef.current.clear();
+    multiTankPreviewRef.current = null;
+  }, []);
+
   const selectedPrintingLayerPreviewUrl = React.useMemo(() => {
     if (printingDisplayedLayer < 1) return null;
+    if (multiTankPreview?.layer === printingDisplayedLayer) return multiTankPreview.url;
+    // While a multi-tank composite is being built, the white single-image mask is
+    // not shown: it would flash an uncoloured layer first.
+    if (multiTankArtifactPath) return null;
     return layerPreviewUrlAt(printingDisplayedLayer);
-  }, [layerPreviewUrlAt, printingDisplayedLayer]);
+  }, [layerPreviewUrlAt, multiTankArtifactPath, multiTankPreview, printingDisplayedLayer]);
 
   const isPrintingPngLoaded = React.useMemo(() => {
     if (!selectedPrintingLayerPreviewUrl) return false;
@@ -224,10 +445,7 @@ export function usePrintingPreviewManager({
   }, [printingPngLoadedUrl, selectedPrintingLayerPreviewUrl]);
 
   React.useEffect(() => {
-    if (!selectedPrintingLayerPreviewUrl) {
-      setPrintingPngLoadedUrl(null);
-      return;
-    }
+    if (!selectedPrintingLayerPreviewUrl) return;
 
     const loadNonce = ++printingPreviewLoadNonceRef.current;
     let cancelled = false;
@@ -252,7 +470,8 @@ export function usePrintingPreviewManager({
     };
   }, [selectedPrintingLayerPreviewUrl]);
 
-  const handlePrintingPreviewWheel = React.useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+  /** Takes a native event: the pane listens with `passive: false`, since React's own wheel listener is passive and its `preventDefault` would be ignored. */
+  const handlePrintingPreviewWheel = React.useCallback((event: WheelEvent) => {
     if (printingPreviewTotalLayers <= 0) return;
     event.preventDefault();
 
@@ -408,33 +627,36 @@ export function usePrintingPreviewManager({
     return 'zoom-in';
   }, [isPrintingPreviewPanning, printingPreviewZoom, selectedPrintingLayerPreviewUrl]);
 
-  React.useEffect(() => {
-    if (scene.mode !== 'printing') {
-      setIsPrintingLayerScrubbing(false);
-      setIsPrintingSettledCanvasReady(false);
-      printingPreviewSettledRef.current = false;
-      setIsPrintingPreviewSettled(false);
-      setPrintingPreviewZoom(1);
-      queuePrintingPreviewPan({ x: 0, y: 0 });
-      setIsPrintingPreviewPanning(false);
-      printingPreviewDragRef.current = null;
-      setPrintingDisplayedLayer(1);
-      if (printingPreviewSettleTimeoutRef.current !== null) {
-        window.clearTimeout(printingPreviewSettleTimeoutRef.current);
-        printingPreviewSettleTimeoutRef.current = null;
-      }
-    }
-  }, [queuePrintingPreviewPan, scene.mode]);
-
-  React.useEffect(() => {
-    if (scene.mode !== 'printing') return;
-    // Reset transform state on entering printing so scrub/PNG views stay in sync.
+  // Entering or leaving printing starts the preview over, and a new layer image needs
+  // its own canvas. The state is reset while rendering, so nothing draws the old
+  // preview first; the refs and timers follow in the effects below.
+  const [previewSceneMode, setPreviewSceneMode] = React.useState(scene.mode);
+  if (previewSceneMode !== scene.mode) {
+    setPreviewSceneMode(scene.mode);
     setIsPrintingSettledCanvasReady(false);
-    printingPreviewSettledRef.current = false;
     setIsPrintingPreviewSettled(false);
     setPrintingPreviewZoom(1);
-    queuePrintingPreviewPan({ x: 0, y: 0 });
     setIsPrintingPreviewPanning(false);
+    if (scene.mode !== 'printing') {
+      setIsPrintingLayerScrubbing(false);
+      setIsSceneLayerScrubbing(false);
+      setPrintingDisplayedLayer(1);
+    }
+  }
+
+  const [previewLayerUrl, setPreviewLayerUrl] = React.useState(selectedPrintingLayerPreviewUrl);
+  if (previewLayerUrl !== selectedPrintingLayerPreviewUrl) {
+    setPreviewLayerUrl(selectedPrintingLayerPreviewUrl);
+    setIsPrintingSettledCanvasReady(false);
+    if (!selectedPrintingLayerPreviewUrl) {
+      setPrintingPngLoadedUrl(null);
+      if (scene.mode === 'printing') setIsPrintingPreviewSettled(false);
+    }
+  }
+
+  React.useEffect(() => {
+    printingPreviewSettledRef.current = false;
+    queuePrintingPreviewPan({ x: 0, y: 0 });
     printingPreviewDragRef.current = null;
     if (printingPreviewSettleTimeoutRef.current !== null) {
       window.clearTimeout(printingPreviewSettleTimeoutRef.current);
@@ -443,24 +665,13 @@ export function usePrintingPreviewManager({
   }, [queuePrintingPreviewPan, scene.mode]);
 
   React.useEffect(() => {
-    if (scene.mode === 'printing') return;
-    setIsSceneLayerScrubbing(false);
-  }, [scene.mode]);
-
-  React.useEffect(() => {
     if (scene.mode !== 'printing') return;
     if (!selectedPrintingLayerPreviewUrl) {
       printingPreviewSettledRef.current = false;
-      setIsPrintingPreviewSettled(false);
-      setIsPrintingSettledCanvasReady(false);
       return;
     }
     schedulePrintingPreviewSettle();
   }, [scene.mode, schedulePrintingPreviewSettle, selectedPrintingLayerPreviewUrl]);
-
-  React.useEffect(() => {
-    setIsPrintingSettledCanvasReady(false);
-  }, [selectedPrintingLayerPreviewUrl]);
 
   // ---- moved: layerChangeHiRes ----
   const handlePrintingLayerChange = React.useCallback((nextLayer: number) => {
