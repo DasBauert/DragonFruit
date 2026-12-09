@@ -13,7 +13,7 @@ import { useJointDragPosition } from '../../interaction/jointDragPosition';
 
 // Primitives
 import { ContactDiskRenderer } from '../ContactDisk';
-import { getTipBallRadius, getTipStandoff } from './tipGeometry';
+import { BALL_TIP_SEGMENT_FACTOR, getTipBallRadius, getTipStandoff } from './tipGeometry';
 import { isSupportEditInteractionActive } from '../../interaction/gizmoInteractionLock';
 import { useDraggedSupport, usePrimitiveDragSuppressed } from '../../instanced/dragSuppression';
 import { subscribeToProfileStore, getProfileStoreSnapshot, getProfileStoreServerSnapshot, getActiveMaterialProfile, getActivePrinterProfile } from '@/features/profiles/profileStore';
@@ -202,6 +202,7 @@ export function ContactConeRenderer({
     }, [diskLengthOverride, effectiveSurfaceNormal, liveSocketJointPos, normal, pos, profile]);
 
     const { primitiveThickness, length, normal: renderNormal, coneStartPos, center, quaternion } = renderGeometry;
+    const tipSegments = profile.type === 'sphere' ? sphereSegments * BALL_TIP_SEGMENT_FACTOR : sphereSegments;
     const displayEmissive = hoverVisible ? '#efd8c2' : emissive;
     const displayEmissiveIntensity = hoverVisible ? Math.max(emissiveIntensity, 0.16) : emissiveIntensity;
 
@@ -360,7 +361,7 @@ export function ContactConeRenderer({
             {/* Renders at coneStartPos, size = contactRadius */}
             <group position={[coneStartPos.x, coneStartPos.y, coneStartPos.z]}>
                 <mesh raycast={raycast} onClick={handleConeClick} onPointerMove={handleConePointerMove} onPointerOut={handleConePointerOut}>
-                    <sphereGeometry args={[getTipBallRadius(profile, renderNormal), sphereSegments, Math.max(6, Math.floor(sphereSegments * 0.75))]} />
+                    <sphereGeometry args={[getTipBallRadius(profile, renderNormal), tipSegments, Math.max(6, Math.floor(tipSegments * 0.75))]} />
                     <meshStandardMaterial
                         color={finalBodyColor}
                         emissive={displayEmissive}

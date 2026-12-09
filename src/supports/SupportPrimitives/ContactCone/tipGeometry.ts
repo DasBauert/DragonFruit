@@ -13,6 +13,13 @@ type BallTipProfile = SupportTipProfile & ContactSphereProfile;
 const ISLAND_FREE_RADIUS_SHARE = 0.9;
 
 /**
+ * A ball tip gets this many times the segments of the tip sphere drawn or
+ * printed in the same place: one subdivision more, so a ball much wider than
+ * the contact stays round. A disk tip keeps its tip sphere as it was.
+ */
+export const BALL_TIP_SEGMENT_FACTOR = 2;
+
+/**
  * The largest ball whose lowest point lies inside the cone body below it.
  *
  * The cone grows from the ball's centre along `coneAxis`, widening linearly from
