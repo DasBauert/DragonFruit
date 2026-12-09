@@ -14,9 +14,10 @@ import {
     DEFAULT_TIP_BALL_DIAMETER_MM,
     DEFAULT_TIP_CONTACT_DIAMETER_MM,
     DEFAULT_TIP_LENGTH_MM,
-    DEFAULT_TIP_PENETRATION_MM,
     SUPPORT_PROFILE_LIMITS,
 } from './defaults';
+import { ballTipsAllowed } from './ballTipsExperiment';
+import { subscribeToExperiments } from '@/features/experiments/experimentsRegistry';
 import {
     applyAutoBracingSettingsPatch,
     normalizeAutoBracingSettings,
@@ -58,8 +59,11 @@ function clampProfileFields(settings: SupportSettings): SupportSettings {
             ...settings.tip,
             contactDiameterMm: clampToRange(settings.tip.contactDiameterMm, DEFAULT_TIP_CONTACT_DIAMETER_MM, SUPPORT_PROFILE_LIMITS.tip.contactDiameterMm),
             lengthMm: clampToRange(settings.tip.lengthMm, DEFAULT_TIP_LENGTH_MM, SUPPORT_PROFILE_LIMITS.tip.lengthMm),
-            penetrationMm: clampToRange(settings.tip.penetrationMm, DEFAULT_TIP_PENETRATION_MM, SUPPORT_PROFILE_LIMITS.tip.penetrationMm),
-            ballDiameterMm: clampToRange(settings.tip.ballDiameterMm, DEFAULT_TIP_BALL_DIAMETER_MM, SUPPORT_PROFILE_LIMITS.tip.ballDiameterMm),
+            // Ball tips are an experiment: with it off, every tip is a disk, as before.
+            ...(settings.tip.type === 'sphere' && !ballTipsAllowed() ? { type: 'disk' as const } : {}),
+            ...(settings.tip.ballDiameterMm !== undefined
+                ? { ballDiameterMm: clampToRange(settings.tip.ballDiameterMm, DEFAULT_TIP_BALL_DIAMETER_MM, SUPPORT_PROFILE_LIMITS.tip.ballDiameterMm) }
+                : {}),
             // 30 mirrors the fallback the General tab uses when the offset is unset.
             adaptiveConeAngleOffsetDeg: clampToRange(settings.tip.adaptiveConeAngleOffsetDeg, 30, SUPPORT_PROFILE_LIMITS.tip.adaptiveConeAngleOffsetDeg),
         },
@@ -137,6 +141,13 @@ function notify() {
         }
     });
 }
+
+// Turning the ball-tips experiment off takes ball tips out of the settings in use.
+subscribeToExperiments(() => {
+    if (currentSettings.tip.type !== 'sphere' || ballTipsAllowed()) return;
+    currentSettings = clampProfileFields(currentSettings);
+    notify();
+});
 
 // --- Getters ---
 

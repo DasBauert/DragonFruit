@@ -13,6 +13,8 @@ export const DEFAULT_TIP_PENETRATION_MM = 0.1;
 export const DEFAULT_TIP_CONE_ANGLE_DEG = 100;
 export const DEFAULT_TIP_BREAKPOINT_MM = 0;
 export const DEFAULT_TIP_BALL_DIAMETER_MM = 0.5;
+/** The Ball Depth field's range: how deep a ball tip reaches into the model. */
+export const TIP_BALL_DEPTH_LIMITS_MM = { min: 0, max: 2 };
 
 // --- Shaft ---
 export const DEFAULT_SHAFT_DIAMETER_MM = 1.0;
@@ -61,7 +63,6 @@ export const SUPPORT_PROFILE_LIMITS = {
     tip: {
         contactDiameterMm: { min: 0.05, max: 5 },
         ballDiameterMm: { min: 0.05, max: 5 },
-        penetrationMm: { min: 0, max: 2 },
         lengthMm: { min: 0.1, max: 50 },
         adaptiveConeAngleOffsetDeg: { min: 0, max: 90 },
     },

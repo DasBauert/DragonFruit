@@ -723,20 +723,20 @@ msgid "Active print thumbnail"
 msgstr "Miniatura de la impresión en curso"
 
 #: src/supports/Settings/components/TipSettingsCard.tsx:62
-#: src/supports/Settings/SupportSidebar.tsx:973
-#: src/supports/Settings/SupportSidebar.tsx:1139
+#: src/supports/Settings/SupportSidebar.tsx:982
+#: src/supports/Settings/SupportSidebar.tsx:1148
 msgid "Adaptive"
 msgstr "Adaptativo"
 
-#: src/supports/Settings/SupportSidebar.tsx:978
-#: src/supports/Settings/SupportSidebar.tsx:1144
+#: src/supports/Settings/SupportSidebar.tsx:987
+#: src/supports/Settings/SupportSidebar.tsx:1153
 msgid "Adaptive mode"
 msgstr "Modo adaptativo"
 
-#: src/supports/Settings/SupportSidebar.tsx:996
-#: src/supports/Settings/SupportSidebar.tsx:997
-#: src/supports/Settings/SupportSidebar.tsx:1161
-#: src/supports/Settings/SupportSidebar.tsx:1162
+#: src/supports/Settings/SupportSidebar.tsx:1005
+#: src/supports/Settings/SupportSidebar.tsx:1006
+#: src/supports/Settings/SupportSidebar.tsx:1170
+#: src/supports/Settings/SupportSidebar.tsx:1171
 msgid "Adaptive offset"
 msgstr "Desfase adaptativo"
 
@@ -1212,7 +1212,7 @@ msgstr "Ordenar la placa automáticamente"
 msgid "Auto Brace complete: {generated, plural, one {# brace generated} other {# braces generated}}, {removed, plural, one {# legacy brace removed} other {# legacy braces removed}}."
 msgstr "Arriostrado automático completado: {generated, plural, one {# arriostre generado} other {# arriostres generados}}, {removed, plural, one {# arriostre antiguo eliminado} other {# arriostres antiguos eliminados}}."
 
-#: src/supports/Settings/SupportSidebar.tsx:171
+#: src/supports/Settings/SupportSidebar.tsx:173
 msgid "Auto Brace failed. Check console for details."
 msgstr "El arriostrado automático ha fallado. Mira la consola para más detalles."
 
@@ -1233,7 +1233,7 @@ msgstr "«Automático» deduce los ajustes de laminado de la resolución de tu i
 msgid "Auto Detect"
 msgstr "Detección automática"
 
-#: src/features/experiments/experimentMessages.ts:20
+#: src/features/experiments/experimentMessages.ts:21
 msgid "Auto Orientation"
 msgstr "Orientación automática"
 
@@ -1251,7 +1251,7 @@ msgctxt "Undo history entry"
 msgid "Auto supports"
 msgstr "Soportes automáticos"
 
-#: src/features/experiments/experimentMessages.ts:19
+#: src/features/experiments/experimentMessages.ts:20
 msgid "Auto Supports"
 msgstr "Soportes automáticos"
 
@@ -1344,7 +1344,7 @@ msgstr "Automático"
 msgid "Automatic backups"
 msgstr "Copias de seguridad automáticas"
 
-#: src/features/experiments/experimentMessages.ts:25
+#: src/features/experiments/experimentMessages.ts:27
 msgid "Automatic support generation from model analysis. Early access."
 msgstr "Generación automática de soportes a partir del análisis del modelo. Acceso anticipado."
 
@@ -1535,17 +1535,21 @@ msgstr "Soportes equilibrados: la banda de dimensionado estructural"
 msgid "Balanced supports for general use"
 msgstr "Soportes equilibrados para uso general"
 
-#: src/supports/Settings/SupportSidebar.tsx:858
+#: src/supports/Settings/SupportSidebar.tsx:867
 msgid "Ball"
 msgstr ""
 
-#: src/supports/Settings/SupportSidebar.tsx:884
+#: src/supports/Settings/SupportSidebar.tsx:893
 msgid "Ball Depth"
 msgstr ""
 
-#: src/supports/Settings/SupportSidebar.tsx:869
-#: src/supports/Settings/SupportSidebar.tsx:869
+#: src/supports/Settings/SupportSidebar.tsx:878
+#: src/supports/Settings/SupportSidebar.tsx:878
 msgid "Ball Diameter"
+msgstr ""
+
+#: src/features/experiments/experimentMessages.ts:19
+msgid "Ball Tips"
 msgstr ""
 
 #: src/supports/Settings/components/BaseFlareSettingsCard.tsx:19
@@ -2101,7 +2105,7 @@ msgstr "Transparente"
 msgid "Clear All"
 msgstr "Borrar todo"
 
-#: src/supports/Settings/SupportSidebar.tsx:624
+#: src/supports/Settings/SupportSidebar.tsx:632
 msgid "Clear All failed. Check console for details."
 msgstr "«Borrar todo» ha fallado. Mira la consola para más detalles."
 
@@ -2489,10 +2493,10 @@ msgstr "Compresión"
 msgid "Computing placements and resolving collisions."
 msgstr "Calculando posiciones y resolviendo colisiones."
 
-#: src/supports/Settings/SupportSidebar.tsx:959
-#: src/supports/Settings/SupportSidebar.tsx:959
-#: src/supports/Settings/SupportSidebar.tsx:1125
-#: src/supports/Settings/SupportSidebar.tsx:1125
+#: src/supports/Settings/SupportSidebar.tsx:968
+#: src/supports/Settings/SupportSidebar.tsx:968
+#: src/supports/Settings/SupportSidebar.tsx:1134
+#: src/supports/Settings/SupportSidebar.tsx:1134
 msgid "Cone Angle"
 msgstr "Ángulo del cono"
 
@@ -2505,9 +2509,9 @@ msgstr "Modo del ángulo del cono"
 msgid "Cone H"
 msgstr "Alt. cono"
 
-#: src/supports/Settings/SupportSidebar.tsx:1064
-#: src/supports/Settings/SupportSidebar.tsx:1224
-#: src/supports/Settings/SupportSidebar.tsx:1224
+#: src/supports/Settings/SupportSidebar.tsx:1073
+#: src/supports/Settings/SupportSidebar.tsx:1233
+#: src/supports/Settings/SupportSidebar.tsx:1233
 msgid "Cone Height"
 msgstr "Altura del cono"
 
@@ -2657,18 +2661,18 @@ msgid "Contact"
 msgstr "Contacto"
 
 #: src/supports/Settings/components/PresetCard.tsx:132
-#: src/supports/Settings/SupportSidebar.tsx:935
-#: src/supports/Settings/SupportSidebar.tsx:935
-#: src/supports/Settings/SupportSidebar.tsx:1102
-#: src/supports/Settings/SupportSidebar.tsx:1102
+#: src/supports/Settings/SupportSidebar.tsx:944
+#: src/supports/Settings/SupportSidebar.tsx:944
+#: src/supports/Settings/SupportSidebar.tsx:1111
+#: src/supports/Settings/SupportSidebar.tsx:1111
 msgid "Contact Cone Length"
 msgstr "Longitud del cono de contacto"
 
 #: src/supports/Settings/components/PresetCard.tsx:115
-#: src/supports/Settings/SupportSidebar.tsx:919
-#: src/supports/Settings/SupportSidebar.tsx:919
-#: src/supports/Settings/SupportSidebar.tsx:1087
-#: src/supports/Settings/SupportSidebar.tsx:1087
+#: src/supports/Settings/SupportSidebar.tsx:928
+#: src/supports/Settings/SupportSidebar.tsx:928
+#: src/supports/Settings/SupportSidebar.tsx:1096
+#: src/supports/Settings/SupportSidebar.tsx:1096
 msgid "Contact Diameter"
 msgstr "Diámetro de contacto"
 
@@ -2928,7 +2932,7 @@ msgstr "Nombre de la curva"
 msgid "Curve Settings"
 msgstr "Ajustes de la curva"
 
-#: src/supports/Settings/SupportSidebar.tsx:1286
+#: src/supports/Settings/SupportSidebar.tsx:1295
 msgid "Curves"
 msgstr "Curvas"
 
@@ -3426,7 +3430,7 @@ msgstr "Cuenta de GitHub desconectada."
 msgid "Discovered Printers"
 msgstr "Impresoras encontradas"
 
-#: src/supports/Settings/SupportSidebar.tsx:857
+#: src/supports/Settings/SupportSidebar.tsx:866
 msgid "Disk"
 msgstr ""
 
@@ -3750,7 +3754,7 @@ msgstr "Actívalas y úsalas bajo tu propia responsabilidad."
 msgid "Enable automatic backups"
 msgstr "Activar las copias automáticas"
 
-#: src/features/experiments/experimentMessages.ts:24
+#: src/features/experiments/experimentMessages.ts:25
 msgid "Enable importing .chitubox project files. Lacks comprehensive testing and may not work with all files."
 msgstr "Permite importar ficheros de proyecto .chitubox. No está probado a fondo y puede que no funcione con todos los ficheros."
 
@@ -4685,7 +4689,7 @@ msgstr "por encima"
 msgid "How a region's contacts scatter across it, and how far leaves fan out from a trunk"
 msgstr "Cómo se reparten los contactos por una región y cuánto se abren las hojas desde un tronco"
 
-#: src/supports/Settings/SupportSidebar.tsx:884
+#: src/supports/Settings/SupportSidebar.tsx:893
 msgid "How deep the ball reaches into the model"
 msgstr ""
 
@@ -5119,7 +5123,7 @@ msgstr "ID de las islas"
 msgid "Island Overlay"
 msgstr "Superposición de islas"
 
-#: src/supports/Settings/SupportSidebar.tsx:903
+#: src/supports/Settings/SupportSidebar.tsx:912
 msgid "Island Prevention"
 msgstr ""
 
@@ -5724,8 +5728,8 @@ msgid "Lock waypoint"
 msgstr "Fijar punto de paso"
 
 #: src/supports/Settings/components/TipSettingsCard.tsx:61
-#: src/supports/Settings/SupportSidebar.tsx:972
-#: src/supports/Settings/SupportSidebar.tsx:1138
+#: src/supports/Settings/SupportSidebar.tsx:981
+#: src/supports/Settings/SupportSidebar.tsx:1147
 msgid "Locked"
 msgstr "Fijo"
 
@@ -6656,8 +6660,8 @@ msgid "None of these materials are available on <0>{newPrinterName}</0>."
 msgstr "Ninguno de estos materiales está disponible en <0>{newPrinterName}</0>."
 
 #: src/supports/Settings/components/TipSettingsCard.tsx:60
-#: src/supports/Settings/SupportSidebar.tsx:971
-#: src/supports/Settings/SupportSidebar.tsx:1137
+#: src/supports/Settings/SupportSidebar.tsx:980
+#: src/supports/Settings/SupportSidebar.tsx:1146
 msgid "Normal"
 msgstr "Normal"
 
@@ -6761,6 +6765,10 @@ msgstr "NO"
 msgid "OFF makes imported root diameter match trunk diameter."
 msgstr "Desactivado iguala el diámetro de las raíces importadas al del tronco."
 
+#: src/features/experiments/experimentMessages.ts:26
+msgid "Offers Ball next to Disk as the tip shape of supports, with optional island prevention. Off, every support gets the disk tip as before."
+msgstr ""
+
 #: src/components/settings/PluginsSettingsTab.tsx:767
 msgid "Officially verified by ORA"
 msgstr "Verificado oficialmente por ORA"
@@ -6785,10 +6793,10 @@ msgstr "Altura de capa sin conexión"
 msgid "Offline layer height override in micrometers"
 msgstr "Altura de capa sin conexión, en micrómetros"
 
-#: src/supports/Settings/SupportSidebar.tsx:961
-#: src/supports/Settings/SupportSidebar.tsx:961
-#: src/supports/Settings/SupportSidebar.tsx:1127
-#: src/supports/Settings/SupportSidebar.tsx:1127
+#: src/supports/Settings/SupportSidebar.tsx:970
+#: src/supports/Settings/SupportSidebar.tsx:970
+#: src/supports/Settings/SupportSidebar.tsx:1136
+#: src/supports/Settings/SupportSidebar.tsx:1136
 msgid "Offset"
 msgstr "Desfase"
 
@@ -8570,7 +8578,7 @@ msgid "Restore as Current"
 msgstr "Restaurar como actual"
 
 #: src/features/mesh-smoothing/MeshSmoothingSettingsPanel.tsx:206
-#: src/supports/Settings/SupportSidebar.tsx:1272
+#: src/supports/Settings/SupportSidebar.tsx:1281
 msgid "Restore defaults"
 msgstr "Restaurar los valores por defecto"
 
@@ -8664,9 +8672,9 @@ msgstr "¿Carreteras? Donde imprimimos, no necesitamos carreteras."
 msgid "Root Disk H"
 msgstr "Alt. disco"
 
-#: src/supports/Settings/SupportSidebar.tsx:1049
-#: src/supports/Settings/SupportSidebar.tsx:1209
-#: src/supports/Settings/SupportSidebar.tsx:1209
+#: src/supports/Settings/SupportSidebar.tsx:1058
+#: src/supports/Settings/SupportSidebar.tsx:1218
+#: src/supports/Settings/SupportSidebar.tsx:1218
 msgid "Root Disk Height"
 msgstr "Altura del disco de la raíz"
 
@@ -8674,10 +8682,10 @@ msgstr "Altura del disco de la raíz"
 msgid "Roots"
 msgstr "Raíces"
 
-#: src/supports/Settings/SupportSidebar.tsx:1033
-#: src/supports/Settings/SupportSidebar.tsx:1033
-#: src/supports/Settings/SupportSidebar.tsx:1192
-#: src/supports/Settings/SupportSidebar.tsx:1192
+#: src/supports/Settings/SupportSidebar.tsx:1042
+#: src/supports/Settings/SupportSidebar.tsx:1042
+#: src/supports/Settings/SupportSidebar.tsx:1201
+#: src/supports/Settings/SupportSidebar.tsx:1201
 msgid "Roots Diameter"
 msgstr "Diámetro de las raíces"
 
@@ -8801,7 +8809,7 @@ msgstr "Guardar los ajustes actuales en este preajuste"
 msgid "Save Error"
 msgstr "Error al guardar"
 
-#: src/supports/Settings/SupportSidebar.tsx:1265
+#: src/supports/Settings/SupportSidebar.tsx:1274
 msgid "Save failed"
 msgstr "No se ha podido guardar"
 
@@ -8835,7 +8843,7 @@ msgstr "Guardar escena como…"
 msgid "Save scene options"
 msgstr "Opciones de guardado de la escena"
 
-#: src/supports/Settings/SupportSidebar.tsx:1265
+#: src/supports/Settings/SupportSidebar.tsx:1274
 msgid "Save settings"
 msgstr "Guardar los ajustes"
 
@@ -8857,7 +8865,7 @@ msgid "Save webcam snapshot"
 msgstr "Guardar una captura de la cámara web"
 
 #: src/components/controls/autoSupport/AutoSupportPresets.tsx:639
-#: src/supports/Settings/SupportSidebar.tsx:1265
+#: src/supports/Settings/SupportSidebar.tsx:1274
 msgid "Saved"
 msgstr "Guardado"
 
@@ -9620,7 +9628,7 @@ msgstr "Envolver necesita la aplicación de escritorio."
 msgid "Shrink-Wrapped {inputTriangles} → {outputTriangles} triangles in {elapsed}."
 msgstr "Envuelto {inputTriangles} → {outputTriangles} triángulos en {elapsed}."
 
-#: src/supports/Settings/SupportSidebar.tsx:901
+#: src/supports/Settings/SupportSidebar.tsx:910
 msgid "Shrinks a ball on a tilted cone so its underside does not print as an island below the cone"
 msgstr ""
 
@@ -10118,7 +10126,7 @@ msgstr "Ajustes y preajustes de soportes"
 msgid "Support Size"
 msgstr "Tamaño del soporte"
 
-#: src/supports/Settings/SupportSidebar.tsx:1257
+#: src/supports/Settings/SupportSidebar.tsx:1266
 msgid "Support Studio"
 msgstr "Estudio de soportes"
 
@@ -10828,8 +10836,8 @@ msgstr "Margen de ajuste de la punta"
 msgid "Tip Ø range"
 msgstr "Rango de Ø de la punta"
 
-#: src/supports/Settings/SupportSidebar.tsx:852
-#: src/supports/Settings/SupportSidebar.tsx:852
+#: src/supports/Settings/SupportSidebar.tsx:861
+#: src/supports/Settings/SupportSidebar.tsx:861
 msgid "Tip Shape"
 msgstr ""
 
@@ -10953,10 +10961,10 @@ msgid "Triangles:"
 msgstr "Triángulos:"
 
 #: src/supports/Settings/components/PresetCard.tsx:149
-#: src/supports/Settings/SupportSidebar.tsx:1013
-#: src/supports/Settings/SupportSidebar.tsx:1013
-#: src/supports/Settings/SupportSidebar.tsx:1177
-#: src/supports/Settings/SupportSidebar.tsx:1177
+#: src/supports/Settings/SupportSidebar.tsx:1022
+#: src/supports/Settings/SupportSidebar.tsx:1022
+#: src/supports/Settings/SupportSidebar.tsx:1186
+#: src/supports/Settings/SupportSidebar.tsx:1186
 msgid "Trunk Diameter"
 msgstr "Diámetro del tronco"
 

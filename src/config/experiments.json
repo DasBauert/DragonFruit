@@ -9,6 +9,12 @@
       "gatedPlugins": ["chitubox-import"]
     },
     {
+      "id": "ball-tips",
+      "name": "Ball Tips",
+      "description": "Offers Ball next to Disk as the tip shape of supports, with optional island prevention. Off, every support gets the disk tip as before.",
+      "defaultEnabled": false
+    },
+    {
       "id": "auto-supports",
       "name": "Auto Supports",
       "description": "Automatic support generation from model analysis. Early access.",

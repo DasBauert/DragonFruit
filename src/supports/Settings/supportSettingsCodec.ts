@@ -72,13 +72,14 @@ function mergeWithDefaults(base?: SupportSettings): SupportSettings {
 export function encodeSupportSettingsHex(settings: SupportSettings): string {
     const normalized = mergeWithDefaults(settings);
     const coneModeBits = CONE_MODE_TO_BITS[normalized.tip.coneAngleMode ?? 'normal'];
+    const ballTip = normalized.tip.type === 'sphere';
 
     const flags =
         (coneModeBits & 0b11)
         | ((normalized.shaft.isStraight ? 1 : 0) << 2)
         | ((normalized.baseFlare.enabled ? 1 : 0) << 3)
-        | ((normalized.tip.type === 'sphere' ? 1 : 0) << 4)
-        | ((normalized.tip.ballIslandPrevention === false ? 1 : 0) << 5);
+        | ((ballTip ? 1 : 0) << 4)
+        | ((ballTip && normalized.tip.ballIslandPrevention === false ? 1 : 0) << 5);
 
     const values: number[] = [
         encodeScaled(normalized.tip.contactDiameterMm, 1000),
@@ -101,9 +102,12 @@ export function encodeSupportSettingsHex(settings: SupportSettings): string {
         encodeScaled(normalized.roots.neckBlend, 10000),
         encodeScaled(normalized.baseFlare.diameterMm, 1000),
         encodeScaled(normalized.baseFlare.heightMm, 1000),
-        // Appended after the first release: a decoder reads it only when present.
-        encodeScaled(normalized.tip.ballDiameterMm ?? DEFAULT_TIP_BALL_DIAMETER_MM, 1000),
     ];
+    // A ball tip's code goes on with the ball's diameter. A disk tip's code
+    // ends here, as every code did before ball tips.
+    if (ballTip) {
+        values.push(encodeScaled(normalized.tip.ballDiameterMm ?? DEFAULT_TIP_BALL_DIAMETER_MM, 1000));
+    }
 
     const bytes: number[] = [CODEC_VERSION, flags];
     values.forEach((value) => pushU16(bytes, value));
@@ -148,7 +152,6 @@ export function decodeSupportSettingsHex(hex: string, base?: SupportSettings): S
             maxStandoffMm: decodeScaled(read(), 1000),
             standoffAngleThreshold: decodeScaled(read(), 10000),
             type: ballTip ? 'sphere' : 'disk',
-            ballIslandPrevention,
         },
         shaft: {
             ...mergedBase.shaft,
@@ -172,9 +175,9 @@ export function decodeSupportSettingsHex(hex: string, base?: SupportSettings): S
             heightMm: decodeScaled(read(), 1000),
         },
     };
-    // Codes written before ball tips end here.
-    if (bytes.length >= offset + 2) {
-        decoded.tip.ballDiameterMm = decodeScaled(read(), 1000);
+    if (ballTip) {
+        decoded.tip.ballIslandPrevention = ballIslandPrevention;
+        if (bytes.length >= offset + 2) decoded.tip.ballDiameterMm = decodeScaled(read(), 1000);
     }
 
     return decoded;
@@ -194,8 +197,11 @@ export function areSupportGeometrySettingsEqual(a: SupportSettings, b: SupportSe
         && (a.tip.maxStandoffMm ?? 1.5) === (b.tip.maxStandoffMm ?? 1.5)
         && (a.tip.standoffAngleThreshold ?? (Math.PI / 4)) === (b.tip.standoffAngleThreshold ?? (Math.PI / 4))
         && (a.tip.type === 'sphere') === (b.tip.type === 'sphere')
-        && (a.tip.ballDiameterMm ?? DEFAULT_TIP_BALL_DIAMETER_MM) === (b.tip.ballDiameterMm ?? DEFAULT_TIP_BALL_DIAMETER_MM)
-        && (a.tip.ballIslandPrevention !== false) === (b.tip.ballIslandPrevention !== false)
+        // The ball's fields shape only a ball.
+        && (a.tip.type !== 'sphere' || (
+            (a.tip.ballDiameterMm ?? DEFAULT_TIP_BALL_DIAMETER_MM) === (b.tip.ballDiameterMm ?? DEFAULT_TIP_BALL_DIAMETER_MM)
+            && (a.tip.ballIslandPrevention !== false) === (b.tip.ballIslandPrevention !== false)
+        ))
         && a.shaft.diameterMm === b.shaft.diameterMm
         && (a.shaft.secondaryDiameterMm ?? a.shaft.diameterMm) === (b.shaft.secondaryDiameterMm ?? b.shaft.diameterMm)
         && a.shaft.isStraight === b.shaft.isStraight

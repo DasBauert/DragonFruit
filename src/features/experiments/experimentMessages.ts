@@ -16,12 +16,14 @@ type Translate = (descriptor: MessageDescriptor) => string;
 
 const NAMES: Record<string, MessageDescriptor> = {
   'chitubox-import': msg`Chitubox File Import`,
+  'ball-tips': msg`Ball Tips`,
   'auto-supports': msg`Auto Supports`,
   'auto-rotation': msg`Auto Orientation`,
 };
 
 const DESCRIPTIONS: Record<string, MessageDescriptor> = {
   'chitubox-import': msg`Enable importing .chitubox project files. Lacks comprehensive testing and may not work with all files.`,
+  'ball-tips': msg`Offers Ball next to Disk as the tip shape of supports, with optional island prevention. Off, every support gets the disk tip as before.`,
   'auto-supports': msg`Automatic support generation from model analysis. Early access.`,
 };
 

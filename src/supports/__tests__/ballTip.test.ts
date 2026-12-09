@@ -217,15 +217,24 @@ test('the settings code carries the tip shape and the ball', () => {
     assert.equal(decoded.tip.ballIslandPrevention, false);
 });
 
-test('a settings code from before ball tips still decodes as a nib', () => {
+test('a disk tip keeps the settings code it had before ball tips', () => {
     const settings = createDefaultSettings();
+    // Ball fields on a disk tip are not part of its shape, so not of its code.
+    settings.tip = { ...settings.tip, type: 'disk', ballDiameterMm: 0.85, ballIslandPrevention: false };
     const hex = encodeSupportSettingsHex(settings);
-    // The old layout: no ball diameter at the end, no tip-shape bits.
-    const legacy = hex.slice(0, -4);
-    const base = { ...createDefaultSettings(), tip: { ...settings.tip, ballDiameterMm: 1.25 } };
-    const decoded = decodeSupportSettingsHex(legacy, base);
+    assert.equal(hex, encodeSupportSettingsHex(createDefaultSettings()));
+    // Version, flags and the 20 fields every code had: 42 bytes.
+    assert.equal(hex.length, 84);
+    assert.equal(parseInt(hex.slice(2, 4), 16) & 0b110000, 0);
+});
+
+test('a disk code decodes as a disk and leaves the ball settings alone', () => {
+    const hex = encodeSupportSettingsHex(createDefaultSettings());
+    const base = createDefaultSettings();
+    base.tip = { ...base.tip, type: 'sphere', ballDiameterMm: 1.25 };
+    const decoded = decodeSupportSettingsHex(hex, base);
     assert.ok(decoded);
     assert.equal(decoded.tip.type, 'disk');
     assert.equal(decoded.tip.ballDiameterMm, 1.25);
-    assert.equal(decoded.tip.ballIslandPrevention, true);
+    assert.equal(decoded.tip.ballIslandPrevention, undefined);
 });

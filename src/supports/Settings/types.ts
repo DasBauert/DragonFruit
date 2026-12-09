@@ -12,7 +12,6 @@ import {
     DEFAULT_TIP_PENETRATION_MM,
     DEFAULT_TIP_CONE_ANGLE_DEG,
     DEFAULT_TIP_BREAKPOINT_MM,
-    DEFAULT_TIP_BALL_DIAMETER_MM,
     DEFAULT_SHAFT_DIAMETER_MM,
     DEFAULT_SHAFT_MAX_ANGLE_DEG,
     DEFAULT_ROOTS_DIAMETER_MM,
@@ -61,7 +60,8 @@ export interface TipProfile {
     maxStandoffMm?: number;
     standoffAngleThreshold?: number;
 
-    // Ball Tip Props
+    // Ball Tip Props (the ball-tips experiment). Unset means
+    // DEFAULT_TIP_BALL_DIAMETER_MM and island prevention on.
     ballDiameterMm?: number;
     ballIslandPrevention?: boolean;
 }
@@ -174,9 +174,6 @@ export function createDefaultSettings(): SupportSettings {
             diskThicknessMm: 0.1,
             maxStandoffMm: 1.5,
             standoffAngleThreshold: Math.PI / 4,
-            // Ball Defaults
-            ballDiameterMm: DEFAULT_TIP_BALL_DIAMETER_MM,
-            ballIslandPrevention: true,
         },
         shaft: {
             shape: 'cylinder',

@@ -32,9 +32,11 @@ import {
 import { getSupportTypeDescriptor } from '../supportTypeRegistry';
 import { checkPresetDrift, findMatchingPresetIdForSettings, getPresetById } from './presets';
 import { createDefaultSettings, type SupportSettings } from './types';
-import { DEFAULT_TIP_BALL_DIAMETER_MM, SUPPORT_PROFILE_LIMITS } from './defaults';
+import { DEFAULT_TIP_BALL_DIAMETER_MM, SUPPORT_PROFILE_LIMITS, TIP_BALL_DEPTH_LIMITS_MM } from './defaults';
 import { applySettingsToSelectedSupports } from './applySettingsToSelectedSupports';
 import { areSupportGeometrySettingsEqual } from './supportSettingsCodec';
+import { BALL_TIPS_EXPERIMENT_ID } from './ballTipsExperiment';
+import { isExperimentEnabled, subscribeToExperiments } from '@/features/experiments/experimentsRegistry';
 import { captureSupportEditSnapshot, pushSupportEditHistory, type SupportEditHistorySnapshot } from '../history/supportEditHistory';
 import {
     PresetSelector,
@@ -196,6 +198,12 @@ export function SupportSidebar({ activeModelId = null }: { activeModelId?: strin
     const raftSettings = React.useSyncExternalStore(subscribeToRaftStore, getRaftSettings, getRaftSettings);
     const supportState = React.useSyncExternalStore(subscribeToSupportState, getSupportSnapshot, getSupportSnapshot);
     const previewState = React.useSyncExternalStore(subscribeToAnatomyPreviewState, getAnatomyPreviewState, getAnatomyPreviewState);
+    const ballTipsEnabled = React.useSyncExternalStore(
+        subscribeToExperiments,
+        () => isExperimentEnabled(BALL_TIPS_EXPERIMENT_ID),
+        // SSR: no localStorage → the manifest default (off).
+        () => false,
+    );
     const activeKey = previewState.activeSettingKey;
     const curveSelection = getCurveSettingsSelection(supportState);
     const showCurvePage = curveSelection !== null;
@@ -846,7 +854,8 @@ export function SupportSidebar({ activeModelId = null }: { activeModelId?: strin
     );
 
     const isBallTip = settings.tip.type === 'sphere';
-    const tipShapeFields = panelHas(activePanel, 'tip') ? (
+    // Tip Shape is offered only with the ball-tips experiment on.
+    const tipShapeFields = ballTipsEnabled && panelHas(activePanel, 'tip') ? (
         <>
             <div className="space-y-1 min-w-0" {...makeRowFocusHandlers('tip.type')}>
                 <div className={compactFieldLabelClass} style={{ color: 'var(--text-muted)' }} title={_(msg`Tip Shape`)}>{_(msg`Tip Shape`)}</div>
@@ -888,7 +897,7 @@ export function SupportSidebar({ activeModelId = null }: { activeModelId?: strin
                                     onChange={(val) => updateTipProfile({ penetrationMm: val })}
                                     step={0.01}
                                     showStepper={false}
-                                    {...SUPPORT_PROFILE_LIMITS.tip.penetrationMm}
+                                    {...TIP_BALL_DEPTH_LIMITS_MM}
                                     {...getInputProps('tip.penetrationMm', compactInputClass)}
                                 />
                                 {unitHint('mm')}
