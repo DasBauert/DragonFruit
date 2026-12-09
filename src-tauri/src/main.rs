@@ -644,6 +644,9 @@ struct SliceJobMetadata {
     /// Tank per triangle, aligned with the mesh. Empty means all Tank 1.
     #[serde(default)]
     triangle_tank_index: Vec<u32>,
+    /// Source files added to the model section (full-resolution imports).
+    #[serde(default)]
+    full_resolution_sources: Vec<MeshFileSource>,
     container_compression_level: u8,
     build_width_mm: f32,
     build_depth_mm: f32,
@@ -1096,13 +1099,259 @@ fn write_3mf(raw: &[u8], tri_count: usize, dest_path: &str) -> Result<(), String
 /// The frontend uploads the soup to the native mesh store (`mesh_store_begin`/`append`/
 /// `finish`, see `docs/dev/native-mesh-store.md`) and names it here. The export takes the
 /// entry, so the store lets go of it whether the write succeeds or not.
+/// A binary STL that export and slicing read from disk in place of a model's reduced
+/// preview, so the written file or print keeps the source's full resolution.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MeshFileSource {
+    path: String,
+    /// Column-major 4×4 placement matrix (three.js `Matrix4.elements`).
+    matrix: [f64; 16],
+    /// The triangle count the source had when it was imported; a file that no longer
+    /// matches is refused rather than written in the preview's place.
+    triangle_count: u32,
+    /// Reverse each triangle's winding (a mirrored model, for the slicer's fill rule).
+    #[serde(default)]
+    flip_winding: bool,
+    /// The resin tank the source prints from (slicing only).
+    #[serde(default)]
+    tank: u32,
+}
+
+/// Read `source` and hand each placed triangle (v0xyz v1xyz v2xyz) to `emit`.
+fn read_mesh_file_source(
+    source: &MeshFileSource,
+    mut emit: impl FnMut(&[f32; 9]),
+) -> Result<(), String> {
+    use std::io::{BufReader, Read};
+
+    let file = std::fs::File::open(&source.path)
+        .map_err(|e| format!("Failed opening mesh source '{}': {e}", source.path))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting mesh source '{}': {e}", source.path))?
+        .len();
+    let tri_count = source.triangle_count as usize;
+    if file_len != 84 + 50 * tri_count as u64 {
+        return Err(format!(
+            "Mesh source '{}' is no longer a binary STL with {} triangles",
+            source.path, tri_count
+        ));
+    }
+
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut header = [0u8; 84];
+    reader
+        .read_exact(&mut header)
+        .map_err(|e| format!("Failed reading mesh source '{}': {e}", source.path))?;
+    if u32::from_le_bytes([header[80], header[81], header[82], header[83]]) != source.triangle_count {
+        return Err(format!(
+            "Mesh source '{}' no longer holds {} triangles",
+            source.path, tri_count
+        ));
+    }
+
+    let m = &source.matrix;
+    let mut record = [0u8; 50];
+    let mut tri = [0f32; 9];
+    for _ in 0..tri_count {
+        reader
+            .read_exact(&mut record)
+            .map_err(|e| format!("Failed reading mesh source '{}': {e}", source.path))?;
+        // Skip the 12-byte normal; consumers derive it from the winding.
+        for corner in 0..3 {
+            let off = 12 + corner * 12;
+            let x = read_f32_le(&record, off) as f64;
+            let y = read_f32_le(&record, off + 4) as f64;
+            let z = read_f32_le(&record, off + 8) as f64;
+            let slot = if source.flip_winding && corner > 0 { 3 - corner } else { corner };
+            tri[slot * 3] = (m[0] * x + m[4] * y + m[8] * z + m[12]) as f32;
+            tri[slot * 3 + 1] = (m[1] * x + m[5] * y + m[9] * z + m[13]) as f32;
+            tri[slot * 3 + 2] = (m[2] * x + m[6] * y + m[10] * z + m[14]) as f32;
+        }
+        emit(&tri);
+    }
+    log::info!(
+        "[mesh_file_source] {} triangles at full resolution from {}",
+        tri_count,
+        source.path
+    );
+    Ok(())
+}
+
+/// Add each source's triangles to a slice mesh at the end of its model section, so
+/// they are sliced as model (not support) geometry, and keep the per-triangle tank
+/// list aligned.
+fn insert_slice_mesh_sources(
+    triangles_xyz: &mut Vec<f32>,
+    model_triangle_count: &mut u32,
+    triangle_tank_index: &mut Vec<u32>,
+    sources: &[MeshFileSource],
+) -> Result<(), String> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let added: usize = sources.iter().map(|s| s.triangle_count as usize).sum();
+    let mut extra = Vec::new();
+    extra
+        .try_reserve_exact(added * 9)
+        .map_err(|_| "Out of memory reading full-resolution mesh sources".to_string())?;
+    let mut tanks = Vec::new();
+    for source in sources {
+        read_mesh_file_source(source, |tri| extra.extend_from_slice(tri))?;
+        if !triangle_tank_index.is_empty() {
+            tanks.extend(std::iter::repeat(source.tank).take(source.triangle_count as usize));
+        }
+    }
+    let at = (*model_triangle_count as usize).min(triangles_xyz.len() / 9);
+    triangles_xyz.splice(at * 9..at * 9, extra);
+    if !triangle_tank_index.is_empty() {
+        let tank_at = at.min(triangle_tank_index.len());
+        triangle_tank_index.splice(tank_at..tank_at, tanks);
+    }
+    *model_triangle_count = (at + added) as u32;
+    Ok(())
+}
+
+/// A hole replayed on a full-resolution source: the cylinder's start in the model's
+/// geometry frame (mm), not normalised, because the full mesh's bounds differ from
+/// the preview's that the hole was placed against.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MeshSourcePunch {
+    start: [f32; 3],
+    radius_mm: f32,
+    #[serde(default)]
+    radius_y_mm: Option<f32>,
+    direction: [f32; 3],
+    length_mm: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MaterializedMeshSource {
+    path: String,
+    triangle_count: u32,
+}
+
+/// Builds the full-resolution mesh of a hole-punched preview and writes it to a temp
+/// binary STL that export and slicing read like any other source: the source file
+/// placed by `source.matrix` (into the model's geometry frame), plus the uploaded
+/// cavity, cut by `punches` with the same boolean Apply ran on the preview. Fails
+/// rather than return the mesh uncut when the boolean cannot cut it.
+#[tauri::command]
+async fn materialize_mesh_file_source(
+    source: MeshFileSource,
+    cavity_mesh_id: Option<String>,
+    punches: Vec<MeshSourcePunch>,
+    replaces_path: Option<String>,
+) -> Result<MaterializedMeshSource, String> {
+    use dragonfruit_mesh_repair::{io, punch_cylinders, HolePunchOptions, HolePunchSpec};
+
+    let cavity = match cavity_mesh_id {
+        Some(id) => Some(mesh_store::global().take_soup(&id)?),
+        None => None,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let mut raw: Vec<u8> = Vec::new();
+        raw.try_reserve_exact(
+            source.triangle_count as usize * 36 + cavity.as_ref().map_or(0, |c| c.len()),
+        )
+        .map_err(|_| format!("Out of memory reading mesh source '{}'", source.path))?;
+        read_mesh_file_source(&source, |tri| {
+            for value in tri {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        })?;
+        if let Some(cavity) = cavity {
+            raw.extend_from_slice(&cavity);
+        }
+        let mesh = io::staged::load_positions_le(&raw).map_err(|e| e.to_string())?;
+        drop(raw);
+
+        let bbox = mesh.bbox();
+        let norm = |value: f32, min: f32, max: f32| {
+            let span = max - min;
+            if span.abs() <= 1e-9 { 0.5 } else { (value - min) / span }
+        };
+        let options = HolePunchOptions {
+            punches: punches
+                .iter()
+                .map(|p| HolePunchSpec {
+                    center_norm: [
+                        norm(p.start[0], bbox.min.x, bbox.max.x),
+                        norm(p.start[1], bbox.min.y, bbox.max.y),
+                        norm(p.start[2], bbox.min.z, bbox.max.z),
+                    ],
+                    radius_mm: p.radius_mm,
+                    radius_y_mm: p.radius_y_mm,
+                    direction: Some(p.direction),
+                    length_mm: Some(p.length_mm),
+                })
+                .collect(),
+        };
+        let outcome = punch_cylinders(mesh, &options);
+        let report = &outcome.report;
+        if report.punch_count > 0 && report.output_triangle_count == report.source_triangle_count {
+            return Err(format!(
+                "The hole punch boolean could not cut the full-resolution mesh of '{}'",
+                source.path
+            ));
+        }
+
+        let soup = outcome.mesh.to_triangle_soup();
+        let tri_count = soup.len() / 9;
+        let dir = std::env::temp_dir().join("dragonfruit-full-resolution");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed creating '{}': {e}", dir.display()))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!("source-{stamp}.stl"));
+        let path_str = path.to_string_lossy().to_string();
+        write_binary_stl(bytemuck::cast_slice(&soup), tri_count, &path_str)?;
+
+        if let Some(old) = replaces_path {
+            let old = std::path::PathBuf::from(old);
+            if old.starts_with(&dir) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        log::info!(
+            "[materialize_mesh_file_source] {} punches on {} -> {} triangles in {:.1}s",
+            report.punch_count,
+            source.path,
+            tri_count,
+            started.elapsed().as_secs_f64()
+        );
+        Ok(MaterializedMeshSource {
+            path: path_str,
+            triangle_count: tri_count as u32,
+        })
+    })
+    .await
+    .map_err(|e| format!("materialize task panicked: {e}"))?
+}
+
 #[tauri::command]
 async fn export_mesh_file(
     mesh_id: String,
     dest_path: String,
     format: String,
+    sources: Option<Vec<MeshFileSource>>,
 ) -> Result<String, String> {
-    let raw = mesh_store::global().take_soup(&mesh_id)?;
+    let mut raw = mesh_store::global().take_soup(&mesh_id)?;
+    for source in sources.as_deref().unwrap_or_default() {
+        raw.try_reserve_exact(source.triangle_count as usize * 36)
+            .map_err(|_| format!("Out of memory reading mesh source '{}'", source.path))?;
+        read_mesh_file_source(source, |tri| {
+            for value in tri {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        })?;
+    }
     if raw.len() % 36 != 0 {
         return Err(format!(
             "Invalid soup: {} bytes is not a multiple of 36 (9 × f32 per triangle)",
@@ -1159,7 +1408,7 @@ async fn slice_solid_native_to_temp_path(
         let wrapper_start = std::time::Instant::now();
 
         let metadata_parse_start = std::time::Instant::now();
-        let meta: SliceJobMetadata = serde_json::from_str(&job_json)
+        let mut meta: SliceJobMetadata = serde_json::from_str(&job_json)
             .map_err(|err| format!("Invalid slice job metadata JSON: {err}"))?;
         let metadata_parse_ns = duration_ns_u64(metadata_parse_start.elapsed());
         let requested_output_path = meta
@@ -1170,7 +1419,13 @@ async fn slice_solid_native_to_temp_path(
             .map(|value| value.to_string());
 
         let mesh_decode_start = std::time::Instant::now();
-        let triangles_xyz = decode_mesh_bytes(mesh_bytes, &meta)?;
+        let mut triangles_xyz = decode_mesh_bytes(mesh_bytes, &meta)?;
+        insert_slice_mesh_sources(
+            &mut triangles_xyz,
+            &mut meta.model_triangle_count,
+            &mut meta.triangle_tank_index,
+            &meta.full_resolution_sources,
+        )?;
         let mesh_decode_ns = duration_ns_u64(mesh_decode_start.elapsed());
 
         let job = dragonfruit_slicing_engine::SliceJobV3 {
@@ -4248,6 +4503,7 @@ fn main() {
             overhang::scan_overhangs,
             overhang::scan_overhangs_staged,
             export_mesh_file,
+            materialize_mesh_file_source,
             save_print_file,
             save_print_file_from_path,
             pick_save_path,

@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import type { NativeSliceMeshSource } from './tauri/nativeSlicerBridge';
 import { asciiFileBaseName } from '@/features/slicing/plateSliceNaming';
 import * as THREE from 'three';
 import type { LoadedModel } from '@/features/scene/useSceneCollectionManager';
@@ -149,6 +150,11 @@ export type SolidSliceMeshForWasm = {
   totalLayers: number;
   tallestObjectHeightMm: number;
   trianglesXYZ: Float32Array;
+  /**
+   * Source files the native slicer adds to the model section, placed in slice space,
+   * for models that are a reduced preview of an oversized import.
+   */
+  fullResolutionSources: NativeSliceMeshSource[];
   meshBounds: {
     minX: number;
     minY: number;
@@ -407,6 +413,26 @@ class TriangleFloatCollector {
     if (triMinZ < this.minZValue) this.minZValue = triMinZ;
     if (triMaxX > this.maxXValue) this.maxXValue = triMaxX;
     if (triMaxY > this.maxYValue) this.maxYValue = triMaxY;
+  }
+
+  /** The plate shift every pushed triangle gets, for geometry added natively. */
+  get plateTranslation(): THREE.Matrix4 {
+    return new THREE.Matrix4().makeTranslation(this.offsetX, this.offsetY, 0);
+  }
+
+  /**
+   * Widens the bounds by a point the native side adds (a full-resolution source),
+   * given before the plate shift, as `pushTriangle` takes its corners.
+   */
+  includePoint(x: number, y: number, z: number): void {
+    x += this.offsetX;
+    y += this.offsetY;
+    if (x < this.minXValue) this.minXValue = x;
+    if (y < this.minYValue) this.minYValue = y;
+    if (z < this.minZValue) this.minZValue = z;
+    if (x > this.maxXValue) this.maxXValue = x;
+    if (y > this.maxYValue) this.maxYValue = y;
+    if (z > this.maxZValue) this.maxZValue = z;
   }
 
   appendWorldTriangles(triangles: WorldTriangle[], tank = 0): void {
@@ -1437,6 +1463,43 @@ function appendBodyTrianglesInModelSpace(
   }
 }
 
+/**
+ * Places a full-resolution source file where `model`'s preview sits in slice space,
+ * and widens the collector's bounds by that preview (the file the native side reads
+ * differs from it only by the decimation error).
+ */
+function placeFullResolutionSource(
+  model: LoadedModel,
+  source: NonNullable<LoadedModel['geometry']['fullResolutionSource']>,
+  collector: TriangleFloatCollector,
+  tank: number,
+): NativeSliceMeshSource {
+  const modelMatrix = composeModelMatrix(model.transform);
+  const center = model.geometry.center;
+  const toModel = new THREE.Matrix4()
+    .copy(modelMatrix)
+    .multiply(new THREE.Matrix4().makeTranslation(-center.x, -center.y, -center.z));
+
+  const position = source.previewGeometry.getAttribute('position');
+  const v = new THREE.Vector3();
+  for (let i = 0; i < (position?.count ?? 0); i += 1) {
+    v.fromBufferAttribute(position, i).applyMatrix4(toModel);
+    collector.includePoint(v.x, v.y, v.z);
+  }
+
+  const matrix = collector.plateTranslation
+    .multiply(toModel)
+    .multiply(new THREE.Matrix4().makeTranslation(source.offset[0], source.offset[1], source.offset[2]));
+  return {
+    path: source.path,
+    matrix: matrix.toArray(),
+    triangleCount: source.triangleCount,
+    // Same reason as appendModelTrianglesInRange: keep a mirrored model outward-wound.
+    flipWinding: modelMatrix.determinant() < 0,
+    tank,
+  };
+}
+
 function appendModelTrianglesInRange(
   model: LoadedModel,
   collector: TriangleFloatCollector,
@@ -2148,6 +2211,7 @@ export async function buildSolidSliceMeshForWasm(options: RasterLayerZipExportOp
     && (model.bodyMaterialProfileIds?.some((id) => !!id) ?? false)
   );
 
+  const fullResolutionSources: NativeSliceMeshSource[] = [];
   // Push model-only triangles first (across all models), then support-only.
   // This produces the same collector layout as manually splitting before slicing.
   for (const model of visibleModels) {
@@ -2161,6 +2225,12 @@ export async function buildSolidSliceMeshForWasm(options: RasterLayerZipExportOp
     const modelTriCount = effectiveModelTriangleCount(model);
     if (modelTriCount > 0) {
       appendModelTrianglesInRange(model, collector, 0, modelTriCount, tankForMaterial(model.materialProfileId));
+    }
+    const fullResolutionSource = model.geometry.fullResolutionSource;
+    if (fullResolutionSource) {
+      fullResolutionSources.push(
+        placeFullResolutionSource(model, fullResolutionSource, collector, tankForMaterial(model.materialProfileId)),
+      );
     }
   }
   // The native side splits the buffer here, before support-classified meshes
@@ -2253,6 +2323,7 @@ export async function buildSolidSliceMeshForWasm(options: RasterLayerZipExportOp
     totalLayers,
     tallestObjectHeightMm,
     trianglesXYZ,
+    fullResolutionSources,
     meshBounds: collector.meshBounds,
     models: visibleModels.map(describeSliceJobModel),
   };

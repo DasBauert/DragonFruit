@@ -19,6 +19,12 @@
       "name": "Auto Orientation",
       "description": "Orientation suggestions that minimize support contact area. Early access.",
       "defaultEnabled": true
+    },
+    {
+      "id": "full-resolution-output",
+      "name": "Full-Resolution Output for Large STLs",
+      "description": "STLs too large to display are shown as a reduced preview. With this on, export and slicing read the original file instead, and replay hollowing and hole punches on it. Slower, and needs a lot of memory.",
+      "defaultEnabled": false
     }
   ]
 }
