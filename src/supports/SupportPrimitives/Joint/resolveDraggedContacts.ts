@@ -4,6 +4,7 @@ import { calculateDiskThickness } from '../ContactDisk/contactDiskUtils';
 import { contactEndpointsFor, type SupportTypeId } from '../../supportTypeRegistry';
 import type { ContactDisk, Segment, Vec3 } from '../../types';
 import type { ContactCone } from '../ContactCone/types';
+import { getTipStandoff } from '../ContactCone/tipGeometry';
 
 /**
  * Re-solving a support's model contacts after one of its joints moved.
@@ -37,11 +38,10 @@ export function recomputeConeForSocket<T extends ContactCone>(cone: T, socketPos
     if (axis.lengthSq() < 0.000001) axis.set(0, 0, 1);
     axis.normalize();
 
-    let offset = 0;
-    if (cone.profile?.type === 'disk') {
-        offset = cone.diskLengthOverride
-            ?? calculateDiskThickness(effectiveSurfaceNormal, { x: axis.x, y: axis.y, z: axis.z }, cone.profile);
-    }
+    const standoffAlong = (coneAxis: THREE.Vector3) => (cone.profile
+        ? getTipStandoff({ ...cone, normal: { x: coneAxis.x, y: coneAxis.y, z: coneAxis.z }, surfaceNormal: effectiveSurfaceNormal })
+        : 0);
+    let offset = standoffAlong(axis);
 
     const contactPos = new THREE.Vector3(cone.pos.x, cone.pos.y, cone.pos.z);
     const sn = new THREE.Vector3(effectiveSurfaceNormal.x, effectiveSurfaceNormal.y, effectiveSurfaceNormal.z);
@@ -52,8 +52,8 @@ export function recomputeConeForSocket<T extends ContactCone>(cone: T, socketPos
         const v = socket.clone().sub(startPos);
         if (v.length() > 0.0001) axis = v.clone().normalize();
 
-        if (cone.profile?.type === 'disk' && cone.diskLengthOverride === undefined) {
-            offset = calculateDiskThickness(effectiveSurfaceNormal, { x: axis.x, y: axis.y, z: axis.z }, cone.profile);
+        if (cone.profile?.type !== undefined && cone.diskLengthOverride === undefined) {
+            offset = standoffAlong(axis);
             startPos = contactPos.clone().add(sn.clone().multiplyScalar(offset));
         }
     }

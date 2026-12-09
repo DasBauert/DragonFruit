@@ -11,7 +11,7 @@ three separate places used to compute it and only one of them agreed.
 | Part | Module | Method |
 | --- | --- | --- |
 | Model volume | `src/features/printing/modelResinVolume.ts` | Signed tetrahedron sum of the mesh (the divergence theorem), in the geometry's own coordinates, ÷ 1000 for millilitres. |
-| Support volume | `src/features/printing/supportResinVolume.ts` | Analytic primitives, each mirroring the shape the slicer emits: root disk and cone, joint spheres (deduped by joint id), shaft cylinders along their own polyline, contact cones at their authored profile, disk contacts as cylinder plus tip sphere, braces at the diameter their host knots give them, anchors at their inline root. |
+| Support volume | `src/features/printing/supportResinVolume.ts` | Analytic primitives, each mirroring the shape the slicer emits: root disk and cone, joint spheres (deduped by joint id), shaft cylinders along their own polyline, contact cones at their authored profile (a ball tip adds the half of its ball the cone does not fill), disk contacts as cylinder plus tip sphere, braces at the diameter their host knots give them, anchors at their inline root. |
 | Raft volume | same module, via `buildRaftMeshesForCircles` | Not approximated: the exporter's own meshes (chamfered base, crenelated or perimeter wall, line-mode beam network) are built and their triangles measured. |
 | Money, layer count, print time | `src/app/page.tsx` | Not volume, but shown in the same card; the volume only feeds the cost line. |
 

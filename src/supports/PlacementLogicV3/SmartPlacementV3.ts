@@ -49,7 +49,6 @@ import {
     MAX_CONE_AXIS_DEVIATION_FROM_SURFACE_NORMAL_DEG,
 } from '../PlacementLogic/ConeAxisPolicy';
 import { getSocketPosition } from '../SupportPrimitives/ContactCone';
-import { calculateDiskThickness } from '../SupportPrimitives/ContactDisk/contactDiskUtils';
 import type { SupportTipProfile } from '../SupportPrimitives/ContactCone/types';
 import {
     distance3D,
@@ -64,6 +63,7 @@ import {
     getSupportPathfindingDebugEnabled,
     setSupportPathfindingDebugSnapshot,
 } from '../PlacementLogic/Pathfinding/pathfindingDebugState';
+import { getTipStandoff } from '../SupportPrimitives/ContactCone/tipGeometry';
 
 /**
  * What one placement asks the geometry, counted. The router's cost is the
@@ -399,9 +399,7 @@ function resolveConeSocketAndAxis(args: {
 }): { socketPos: Vec3; coneAxis: Vec3; coneStartPos: Vec3 } {
     const { socketPos, joints, tipPos, tipNormal, tipProfile, coneAxisHint } = args;
 
-    const diskThickness = tipProfile.type === 'disk'
-        ? calculateDiskThickness(tipNormal, coneAxisHint, tipProfile)
-        : 0;
+    const diskThickness = getTipStandoff({ normal: coneAxisHint, surfaceNormal: tipNormal, profile: tipProfile });
     const coneStartPos: Vec3 = {
         x: tipPos.x + tipNormal.x * diskThickness,
         y: tipPos.y + tipNormal.y * diskThickness,

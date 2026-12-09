@@ -229,7 +229,8 @@ test('cone bounds respect the actual disk standoff override, fallback normal and
         normal: { x: 0, y: 0, z: 1 },
         pos: { x: 0, y: 0, z: 0.1 },
         diskLengthOverride: 10,
-        profile: { ...down.profile, type: 'sphere', sphereRadiusRatio: 1.5 },
+        profile: { ...down.profile, type: 'sphere', ballDiameterMm: 0.5 },
     });
-    close(getContactConeLowestZ(sphere), 0);
+    // The nib override does not move a ball; a ball with no depth just touches `pos`.
+    close(getContactConeLowestZ(sphere), 0.1);
 });

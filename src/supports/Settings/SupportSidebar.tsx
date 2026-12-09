@@ -32,7 +32,7 @@ import {
 import { getSupportTypeDescriptor } from '../supportTypeRegistry';
 import { checkPresetDrift, findMatchingPresetIdForSettings, getPresetById } from './presets';
 import { createDefaultSettings, type SupportSettings } from './types';
-import { SUPPORT_PROFILE_LIMITS } from './defaults';
+import { DEFAULT_TIP_BALL_DIAMETER_MM, SUPPORT_PROFILE_LIMITS } from './defaults';
 import { applySettingsToSelectedSupports } from './applySettingsToSelectedSupports';
 import { areSupportGeometrySettingsEqual } from './supportSettingsCodec';
 import { captureSupportEditSnapshot, pushSupportEditHistory, type SupportEditHistorySnapshot } from '../history/supportEditHistory';
@@ -845,6 +845,74 @@ export function SupportSidebar({ activeModelId = null }: { activeModelId?: strin
         <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>{unit}</span>
     );
 
+    const isBallTip = settings.tip.type === 'sphere';
+    const tipShapeFields = panelHas(activePanel, 'tip') ? (
+        <>
+            <div className="space-y-1 min-w-0" {...makeRowFocusHandlers('tip.type')}>
+                <div className={compactFieldLabelClass} style={{ color: 'var(--text-muted)' }} title={_(msg`Tip Shape`)}>{_(msg`Tip Shape`)}</div>
+                <SelectDropdown
+                    value={isBallTip ? 'sphere' : 'disk'}
+                    onChange={(value) => updateTipProfile({ type: value === 'sphere' ? 'sphere' : 'disk' })}
+                    options={[
+                        { value: 'disk', label: _(msg`Disk`) },
+                        { value: 'sphere', label: _(msg`Ball`) },
+                    ]}
+                    className="w-full min-w-0 space-y-0"
+                    selectClassName="w-full min-w-0 h-8 px-2.5 pr-10 text-xs sm:text-sm truncate"
+                />
+            </div>
+
+            {isBallTip && (
+                <>
+                    <div className={compactTrunkPairClass}>
+                        <div className="space-y-1 min-w-0" {...makeRowFocusHandlers('tip.ballDiameterMm')}>
+                            <div className={compactFieldLabelClass} style={{ color: 'var(--text-muted)' }} title={_(msg`Ball Diameter`)}>{_(msg`Ball Diameter`)}</div>
+                            <div className="relative">
+                                <NumberInput
+                                    value={settings.tip.ballDiameterMm ?? DEFAULT_TIP_BALL_DIAMETER_MM}
+                                    onChange={(val) => updateTipProfile({ ballDiameterMm: val })}
+                                    step={0.05}
+                                    showStepper={false}
+                                    {...SUPPORT_PROFILE_LIMITS.tip.ballDiameterMm}
+                                    {...getInputProps('tip.ballDiameterMm', compactInputClass)}
+                                />
+                                {unitHint('mm')}
+                            </div>
+                        </div>
+
+                        <div className="space-y-1 min-w-0" {...makeRowFocusHandlers('tip.penetrationMm')}>
+                            <div className={compactFieldLabelClass} style={{ color: 'var(--text-muted)' }} title={_(msg`How deep the ball reaches into the model`)}>{_(msg`Ball Depth`)}</div>
+                            <div className="relative">
+                                <NumberInput
+                                    value={settings.tip.penetrationMm}
+                                    onChange={(val) => updateTipProfile({ penetrationMm: val })}
+                                    step={0.01}
+                                    showStepper={false}
+                                    {...SUPPORT_PROFILE_LIMITS.tip.penetrationMm}
+                                    {...getInputProps('tip.penetrationMm', compactInputClass)}
+                                />
+                                {unitHint('mm')}
+                            </div>
+                        </div>
+                    </div>
+
+                    <label
+                        className="flex items-center justify-between gap-2 cursor-pointer min-w-0"
+                        title={_(msg`Shrinks a ball on a tilted cone so its underside does not print as an island below the cone`)}
+                    >
+                        <span className={compactFieldLabelClass} style={{ color: 'var(--text-muted)' }}>{_(msg`Island Prevention`)}</span>
+                        <input
+                            type="checkbox"
+                            checked={settings.tip.ballIslandPrevention !== false}
+                            onChange={(e) => updateTipProfile({ ballIslandPrevention: e.target.checked })}
+                            className="w-3 h-3 rounded"
+                        />
+                    </label>
+                </>
+            )}
+        </>
+    ) : null;
+
     const supportGeometryFieldsDefault = (
         <div className="space-y-2.5">
             <div className="space-y-1 min-w-0" {...makeRowFocusHandlers('tip.contactDiameterMm')}>
@@ -937,6 +1005,8 @@ export function SupportSidebar({ activeModelId = null }: { activeModelId?: strin
                     </div>
                 </div>
             )}
+
+            {tipShapeFields}
 
             {panelHas(activePanel, 'shaft') && (
                 <div className="space-y-1 min-w-0" {...makeRowFocusHandlers('shaft.diameterMm')}>
@@ -1099,6 +1169,8 @@ export function SupportSidebar({ activeModelId = null }: { activeModelId?: strin
                     )}
                 </div>
             </div>
+
+            {tipShapeFields}
 
             <div className={compactTrunkPairClass}>
                 <div className="space-y-1 min-w-0" {...makeRowFocusHandlers('shaft.diameterMm')}>

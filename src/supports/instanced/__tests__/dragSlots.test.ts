@@ -54,7 +54,7 @@ function sphereCone(id: string, pos: { x: number; y: number; z: number }, socket
       bodyDiameterMm: 1.2,
       lengthMm: 2,
       penetrationMm: 0,
-      sphereRadiusRatio: 1.5,
+      ballDiameterMm: 0.5,
     },
   };
 }

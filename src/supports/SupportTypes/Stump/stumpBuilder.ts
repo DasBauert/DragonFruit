@@ -11,6 +11,7 @@ import { resolveConeAxisPolicy } from '../../PlacementLogic/ConeAxisPolicy';
 import { encodeSupportSettingsHex } from '../../Settings/supportSettingsCodec';
 import { v4 as uuidv4 } from 'uuid';
 import { getRaftSettings } from '../../Rafts/Crenelated/RaftState';
+import { withTipType } from '../../SupportPrimitives/ContactCone/tipGeometry';
 
 const STUMP_ROOT_BASE_DIAMETER_MM = 2.0;
 const STUMP_ROOT_TOP_DIAMETER_MM = 1.5;
@@ -44,7 +45,7 @@ export function buildStumpData(input: StumpBuildInput): StumpBuildResult {
     });
 
     const effectiveConeAxis = coneAxis ?? tipNormal;
-    const tipProfile: SupportTipProfile = {
+    const tipProfile: SupportTipProfile = withTipType({
         type: 'disk',
         contactDiameterMm: settings.tip.contactDiameterMm,
         bodyDiameterMm: settings.tip.bodyDiameterMm,
@@ -53,7 +54,7 @@ export function buildStumpData(input: StumpBuildInput): StumpBuildResult {
         diskThicknessMm: 0.1,
         maxStandoffMm: 1.5,
         standoffAngleThreshold: Math.PI / 4,
-    };
+    }, settings.tip);
 
     // Compute raft vertical offset (must match RootsRenderer logic)
     const raft = getRaftSettings();

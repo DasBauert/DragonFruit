@@ -55,7 +55,7 @@ function sphereCone(): ContactCone {
       bodyDiameterMm: 1.2,
       lengthMm: 2,
       penetrationMm: 0.05,
-      sphereRadiusRatio: 1.5,
+      ballDiameterMm: 0.5,
     },
   };
 }
@@ -194,8 +194,12 @@ test('no drop offset is applied: the tip lands exactly on the preview point', ()
     const position = new THREE.Vector3().setFromMatrixPosition(
       new THREE.Matrix4().fromArray(matrixOf(batches.tip, 0)),
     );
-    // A sphere-profile cone has no nib offset, so the tip ball sits on `pos`.
-    assert.deepEqual([position.x, position.y, position.z], [4, 2, 28]);
+    // A ball tip sits on its centre: straight up from `pos` by the ball's
+    // radius (the contact radius, as nothing hangs under an upward cone) less
+    // its depth. Nothing else moves it.
+    const standoff = 0.2 - 0.05;
+    assert.deepEqual([position.x, position.y], [4, 2]);
+    assert.ok(Math.abs(position.z - (28 + standoff)) < 1e-5, `tip z ${position.z}`);
   } finally {
     batches.dispose();
   }

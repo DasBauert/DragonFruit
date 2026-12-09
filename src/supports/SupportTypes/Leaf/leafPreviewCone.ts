@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 
-import { calculateDiskThickness } from '../../SupportPrimitives/ContactDisk/contactDiskUtils';
 import { resolveTwigDiameterAtSegmentT } from '../Twig/twigTaper';
 import type { Knot, Leaf, Twig } from '../../types';
+import { getTipStandoff } from '../../SupportPrimitives/ContactCone/tipGeometry';
 
 /**
  * A leaf's contact cone, re-derived against a knot that has moved: the cone
@@ -33,9 +33,7 @@ export function recomputeLeafPreviewContactCone(
 
     for (let i = 0; i < 3; i++) {
         const axisVec3 = { x: axis.x, y: axis.y, z: axis.z };
-        const thickness = cone.profile.type === 'disk'
-            ? calculateDiskThickness(cone.surfaceNormal, axisVec3, cone.profile)
-            : 0;
+        const thickness = getTipStandoff({ normal: axisVec3, surfaceNormal: cone.surfaceNormal, profile: cone.profile });
 
         const start = tip.clone().add(sn.clone().multiplyScalar(thickness));
         const coneVec = knot.clone().sub(start);

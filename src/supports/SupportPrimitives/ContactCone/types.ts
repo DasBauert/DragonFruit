@@ -20,12 +20,14 @@ export interface ContactDiskProfile {
 }
 
 /**
- * ContactSphereProfile: "The Ball Joint"
- * A spherical buffer object.
+ * ContactSphereProfile: the ball tip.
+ * A ball that touches the model `penetrationMm` deep; the cone grows from its centre.
  */
 export interface ContactSphereProfile {
     type: 'sphere';
-    sphereRadiusRatio: number;     // Multiplier of contact diameter (e.g. 1.5x)
+    ballDiameterMm: number;
+    /** Shrinks the ball where its underside would start below the cone. Absent means on. */
+    islandPrevention?: boolean;
 }
 
 /**

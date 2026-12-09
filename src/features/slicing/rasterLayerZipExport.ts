@@ -30,6 +30,8 @@ import {
 } from '@/features/slicing/sliceJobAssembly';
 import { quaternionFromGlobalEuler } from '@/utils/rotation';
 import { JOINT_DIAMETER_OFFSET_MM } from '@/supports/constants';
+import { getPrintedBall } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
+import type { ContactCone, ContactSphereProfile, SupportTipProfile } from '@/supports/SupportPrimitives/ContactCone/types';
 
 const DEFAULT_MESH_CHUNK_TARGET_BYTES = 64 * 1024 * 1024;
 const MIN_MESH_CHUNK_TARGET_BYTES = 16 * 1024 * 1024;
@@ -751,6 +753,30 @@ function appendContactConePrimitive(
     cone.pos.y - effectiveNormal.y * penetrationMm,
     cone.pos.z - effectiveNormal.z * penetrationMm,
   );
+  if (cone.profile.type === 'sphere') {
+    // A ball tip: the cone grows from the ball's centre, and the ball is what
+    // reaches into the model.
+    const ball = getPrintedBall(cone as ContactCone & { profile: ContactSphereProfile & SupportTipProfile }, penetrationMm, tipScale);
+    start.set(ball.center.x, ball.center.y, ball.center.z);
+    const segments = Math.max(4, Math.floor(radialSegments));
+    const sphere = new THREE.SphereGeometry(ball.radius, segments, Math.max(3, Math.floor(segments * 0.75)));
+    sphere.translate(ball.center.x, ball.center.y, ball.center.z);
+    appendGeometryTriangles(sink, sphere);
+    sphere.dispose();
+    if (ball.neck) {
+      const neck = createFrustumGeometryBetween(
+        new THREE.Vector3(ball.neck.end.x, ball.neck.end.y, ball.neck.end.z),
+        start,
+        ball.neck.radius,
+        ball.neck.radius,
+        segments,
+      );
+      if (neck) {
+        appendGeometryTriangles(sink, neck);
+        neck.dispose();
+      }
+    }
+  }
   const end = new THREE.Vector3(socket.x, socket.y, socket.z);
   const g = createFrustumGeometryBetween(
     start,

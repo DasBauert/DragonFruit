@@ -17,10 +17,10 @@ import { DEFAULT_SIDEBAR_PANEL, getSidebarPanelSnapshot, subscribeToSidebarPanel
 import { getRaftSettings, subscribeToRaftStore } from '../../Rafts/Crenelated/RaftState';
 import { getSupportTypeDescriptor, SIDEBAR_PANEL_TYPE_IDS } from '../../supportTypeRegistry';
 import { resolveConeAxisPolicy } from '@/supports/PlacementLogic/ConeAxisPolicy';
-import { calculateDiskThickness } from '@/supports/SupportPrimitives/ContactDisk/contactDiskUtils';
 import type { SupportTipProfile } from '@/supports/SupportPrimitives/ContactCone/types';
 import { NumberInput } from '@/components/ui/NumberInput';
 import { assignFields } from '@/utils/compilerControlFlow';
+import { getTipStandoff, withTipType } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
 
 // Define the shape of our captured config
 interface CapturedConfig {
@@ -503,7 +503,7 @@ function PreviewContent({
 
                 const tipNormal = { x: -nx, y: 0, z: -nz };
 
-                const tipProfile: SupportTipProfile = {
+                const tipProfile: SupportTipProfile = withTipType({
                     type: 'disk',
                     contactDiameterMm: liveConfigRef.current.tipContactDiameterMm,
                     bodyDiameterMm: previewSettings.shaft.diameterMm,
@@ -512,7 +512,7 @@ function PreviewContent({
                     diskThicknessMm: previewSettings.tip.diskThicknessMm ?? 0.1,
                     maxStandoffMm: previewSettings.tip.maxStandoffMm ?? 1.5,
                     standoffAngleThreshold: previewSettings.tip.standoffAngleThreshold ?? (Math.PI / 4),
-                };
+                }, previewSettings.tip);
 
                 const coneAngleMode = previewSettings.tip.coneAngleMode ?? 'normal';
                 const adaptiveConeAngleOffsetDeg = previewSettings.tip.adaptiveConeAngleOffsetDeg ?? 30;
@@ -523,7 +523,7 @@ function PreviewContent({
                     adaptiveConeAngleOffsetDeg,
                 });
 
-                const diskThickness = calculateDiskThickness(tipNormal, coneAxis, tipProfile);
+                const diskThickness = getTipStandoff({ normal: coneAxis, surfaceNormal: tipNormal, profile: tipProfile });
                 const tipX = -(tipNormal.x * diskThickness + coneAxis.x * tipProfile.lengthMm);
                 const dx = tipX - targetFocus.target[0];
 

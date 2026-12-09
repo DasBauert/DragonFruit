@@ -13,6 +13,7 @@ import { supportAnswersPointer } from '@/features/scene/plates/plateInteractivit
 import { subscribeToProfileStore, getProfileStoreSnapshot, getProfileStoreServerSnapshot, getActiveMaterialProfile, getActivePrinterProfile } from '@/features/profiles/profileStore';
 import { calculateTipOffset } from '@/supports/rendering/calculateTipOffset';
 import { quantizeToScale } from '@/utils/math';
+import { getTipBallRadius, getTipStandoff } from './tipGeometry';
 
 /** Layout scratch: layouts are synchronous, so the batch kinds can share it. */
 const scratchObject = new THREE.Object3D();
@@ -152,10 +153,11 @@ export function conePrimitiveScales(
     penetration: number,
 ): { disk: [number, number, number]; body: [number, number, number]; tip: [number, number, number] } {
     const contactRadius = Math.max(0.001, cone.profile.contactDiameterMm / 2);
+    const tipRadius = Math.max(0.001, getTipBallRadius(cone.profile, cone.normal));
     return {
         disk: [contactRadius, Math.max(0.001, diskThickness + penetration), contactRadius],
         body: [contactRadius, Math.max(0.001, cone.profile.lengthMm), contactRadius],
-        tip: [contactRadius, contactRadius, contactRadius],
+        tip: [tipRadius, tipRadius, tipRadius],
     };
 }
 
@@ -189,7 +191,7 @@ export const getDiskThicknessForCone = (cone: InstancedContactCone): number => {
  */
 export function coneAxisSpan(cone: InstancedContactCone): { start: Vec3; end: Vec3 } {
     const surfaceNormal = cone.surfaceNormal ?? cone.normal;
-    const thickness = getDiskThicknessForCone(cone);
+    const thickness = getTipStandoff(cone);
     const coneStart = {
         x: cone.pos.x + surfaceNormal.x * thickness,
         y: cone.pos.y + surfaceNormal.y * thickness,
@@ -304,7 +306,9 @@ function ConeBucketMesh({
         }
 
         const effectiveSurfaceNormal = cone.surfaceNormal ?? cone.normal;
-        const primitiveThickness = bucket.profileType === 'disk' ? resolveDiskThickness(cone) : 0;
+        const primitiveThickness = bucket.profileType === 'disk'
+            ? resolveDiskThickness(cone)
+            : bucket.profileType === 'sphere' ? getTipStandoff(cone) : 0;
         const startX = cone.pos.x + effectiveSurfaceNormal.x * primitiveThickness;
         const startY = cone.pos.y + effectiveSurfaceNormal.y * primitiveThickness;
         const startZ = cone.pos.z + effectiveSurfaceNormal.z * primitiveThickness;
@@ -332,7 +336,7 @@ function ConeBucketMesh({
         write(bodyRef.current, conePosition, coneQuaternion, scales.body);
         write(overlayBodyRef.current, conePosition, coneQuaternion, scales.body);
 
-        // Tip sphere: the contact point itself, unrotated.
+        // Tip sphere: where the body starts, unrotated.
         conePosition.set(startX, startY, startZ);
         coneQuaternion.identity();
         write(tipSphereRef.current, conePosition, coneQuaternion, scales.tip);

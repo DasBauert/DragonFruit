@@ -2,9 +2,9 @@ import { toVec3 } from '@/supports/Curves/BezierUtils';
 import * as THREE from 'three';
 import type { ContactCone } from '../ContactCone/types';
 import type { ContactDisk, Vec3 } from '../../types';
-import { calculateDiskThickness } from './contactDiskUtils';
 import { getFinalSocketPosition } from '../ContactCone/contactConeUtils';
 import { calculateSafeOffset } from '../../PlacementLogic/CollisionAvoidance';
+import { getTipStandoff } from '../ContactCone/tipGeometry';
 
 // Contact cones need to respect the model, but they can sit much closer than
 // shafts/roots without causing the oversized detours that a full 0.8mm margin induces.
@@ -19,13 +19,11 @@ function resolveCollisionAwareDiskThickness(
     socketTarget: THREE.Vector3,
     collisionMesh?: THREE.Mesh,
 ): number {
-    const angleThickness = cone.profile.type === 'disk'
-        ? calculateDiskThickness(
-            { x: surfaceNormal.x, y: surfaceNormal.y, z: surfaceNormal.z },
-            { x: coneAxis.x, y: coneAxis.y, z: coneAxis.z },
-            cone.profile,
-        )
-        : 0;
+    const angleThickness = getTipStandoff({
+        normal: { x: coneAxis.x, y: coneAxis.y, z: coneAxis.z },
+        surfaceNormal: { x: surfaceNormal.x, y: surfaceNormal.y, z: surfaceNormal.z },
+        profile: cone.profile,
+    });
 
     if (!collisionMesh || cone.profile.type !== 'disk') {
         return angleThickness;

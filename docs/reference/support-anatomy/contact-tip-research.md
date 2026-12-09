@@ -4,13 +4,14 @@ This page keeps the design notes for constant-area contact tips.
 
 > [!NOTE]
 > **Both candidates below have shipped.** They are no longer open questions. The micro-disc with angle-aware standoff
-> is `ContactDiskProfile` ("the nib") and the spherical cap is
-> `ContactSphereProfile` ("the ball joint") — two variants of the
+> is `ContactDiskProfile` ("the nib") and the spherical tip is
+> `ContactSphereProfile` ("the ball tip") — two variants of the
 > `SupportTipProfile` union in
 > `src/supports/SupportPrimitives/ContactCone/types.ts`. See
-> [Contact Disk](contact-disk.md) for the standoff rule as implemented. What
-> remains open is the evaluation below: which to prefer at extreme tilt, and
-> the printed-footprint validation.
+> [Contact Disk](contact-disk.md) for the standoff rule as implemented, and
+> [Contact Cone](contact-cone.md#tip-shapes) for the ball and the island
+> prevention that clamps it at tilt. What remains open is the evaluation below:
+> which to prefer at extreme tilt, and the printed-footprint validation.
 
 ## Goal
 
