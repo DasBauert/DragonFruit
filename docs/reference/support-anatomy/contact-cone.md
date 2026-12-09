@@ -82,6 +82,11 @@ its depth (the authored one, or the material's tip offset when that is deeper,
 as for the nib), a neck of contact radius runs from the centre into the model
 (`getPrintedBall`).
 
+Wherever the ball is drawn or printed, it gets twice the segments of the tip
+sphere in the same place (`BALL_TIP_SEGMENT_FACTOR`), so a ball much wider than
+the contact stays round. The batched viewport draws ball tips from a sphere of
+their own for this, so a disk tip's sphere is unchanged.
+
 ## Constraints
 
 - The contact face touches the model only.

@@ -31,7 +31,7 @@ import {
 } from '@/features/slicing/sliceJobAssembly';
 import { quaternionFromGlobalEuler } from '@/utils/rotation';
 import { JOINT_DIAMETER_OFFSET_MM } from '@/supports/constants';
-import { getPrintedBall } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
+import { BALL_TIP_SEGMENT_FACTOR, getPrintedBall } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
 import type { ContactCone, ContactSphereProfile, SupportTipProfile } from '@/supports/SupportPrimitives/ContactCone/types';
 
 const DEFAULT_MESH_CHUNK_TARGET_BYTES = 64 * 1024 * 1024;
@@ -784,7 +784,7 @@ function appendContactConePrimitive(
     // reaches into the model.
     const ball = getPrintedBall(cone as ContactCone & { profile: ContactSphereProfile & SupportTipProfile }, penetrationMm, tipScale);
     start.set(ball.center.x, ball.center.y, ball.center.z);
-    const segments = Math.max(4, Math.floor(radialSegments));
+    const segments = Math.max(4, Math.floor(radialSegments)) * BALL_TIP_SEGMENT_FACTOR;
     const sphere = new THREE.SphereGeometry(ball.radius, segments, Math.max(3, Math.floor(segments * 0.75)));
     sphere.translate(ball.center.x, ball.center.y, ball.center.z);
     appendGeometryTriangles(sink, sphere);

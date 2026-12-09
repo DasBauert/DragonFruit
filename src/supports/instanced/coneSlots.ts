@@ -117,6 +117,7 @@ export type ConeSlotRecord = {
   /** The bucket's geometry ratio, which is also this instance's `iRatio`. */
   bodyRatio: number;
   bodyInstance: number;
+  /** Its tip ball's instance: in `tips`, or in `balls` for a ball tip. */
   tipInstance: number;
   /** Present only for a `disk` profile, which is the only kind with a nib. */
   diskInstance?: number;
@@ -149,8 +150,13 @@ export type ConeSlotIndex = {
   slots: ConeSlotRecord[];
   /** One entry per distinct quantized ratio, in first-seen order. */
   bodies: ConeBodyBucket[];
-  /** Dense tip balls: `tips[i]` is drawn at tip instance i. Every slot has one. */
+  /** Dense tip balls: `tips[i]` is drawn at tip instance i. Every slot but a ball tip has one. */
   tips: ConeSlotRecord[];
+  /**
+   * Dense ball tips: `balls[i]` is drawn at ball instance i, from a finer sphere
+   * than the tip balls (`BALL_TIP_SEGMENT_FACTOR`). Ball profiles only.
+   */
+  balls: ConeSlotRecord[];
   /** Dense nibs: `disks[i]` is drawn at disk instance i. Disk profiles only. */
   disks: ConeDiskSlotRecord[];
   /** Support id to the global ids of its slots, ascending. A stick has two. */
@@ -162,7 +168,7 @@ export type ConeSlotIndex = {
    * and which optional meshes to mount. `bodies` is one per slot; the number of
    * body *batches* is `bodies.length`.
    */
-  counts: { bodies: number; tips: number; disks: number };
+  counts: { bodies: number; tips: number; balls: number; disks: number };
 };
 
 export function buildConeSlotIndex(
@@ -172,6 +178,7 @@ export function buildConeSlotIndex(
   const bodies: ConeBodyBucket[] = [];
   const bodyByKey = new Map<string, ConeBodyBucket>();
   const tips: ConeSlotRecord[] = [];
+  const balls: ConeSlotRecord[] = [];
   const disks: ConeDiskSlotRecord[] = [];
   const bySupport = new Map<string, number[]>();
   const byPrimitive = new Map<string, number>();
@@ -239,7 +246,7 @@ export function buildConeSlotIndex(
         // for the cones that created it.
         bodyRatio: bucket.ratio,
         bodyInstance: bucket.records.length,
-        tipInstance: tips.length,
+        tipInstance: kind === 'sphere' ? balls.length : tips.length,
       };
       let record: ConeSlotRecord;
       if (kind === 'disk') {
@@ -251,7 +258,8 @@ export function buildConeSlotIndex(
       }
 
       bucket.records.push(record);
-      tips.push(record);
+      if (kind === 'sphere') balls.push(record);
+      else tips.push(record);
       slots.push(record);
 
       const supportSlots = bySupport.get(supportId);
@@ -266,9 +274,10 @@ export function buildConeSlotIndex(
     slots,
     bodies,
     tips,
+    balls,
     disks,
     bySupport,
     byPrimitive,
-    counts: { bodies: slots.length, tips: tips.length, disks: disks.length },
+    counts: { bodies: slots.length, tips: tips.length, balls: balls.length, disks: disks.length },
   };
 }

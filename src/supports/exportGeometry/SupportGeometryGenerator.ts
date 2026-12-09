@@ -8,7 +8,7 @@ import { calculateDiskThickness, getDiskCenter, getDiskRotation } from '@/suppor
 import { RaftSettings } from '@/supports/Rafts/Crenelated/RaftTypes';
 import { JOINT_DIAMETER_OFFSET_MM } from '@/supports/constants';
 import { taperWidthAlong } from '@/supports/SupportPrimitives/Shaft/shaftTaperGeometry';
-import { getPrintedBall } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
+import { BALL_TIP_SEGMENT_FACTOR, getPrintedBall } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
 
 /**
  * SupportGeometryGenerator
@@ -312,7 +312,9 @@ export class SupportGeometryGenerator {
     group.add(coneMesh);
 
     // 3. Cone-start sphere (matches the live ContactConeRenderer)
-    const sphereGeom = new THREE.SphereGeometry(ball?.radius ?? contactRadius, 16, 12);
+    const sphereGeom = ball
+        ? new THREE.SphereGeometry(ball.radius, 16 * BALL_TIP_SEGMENT_FACTOR, 12 * BALL_TIP_SEGMENT_FACTOR)
+        : new THREE.SphereGeometry(contactRadius, 16, 12);
     const sphereMesh = new THREE.Mesh(sphereGeom);
     sphereMesh.position.set(coneStartPos.x, coneStartPos.y, coneStartPos.z);
     group.add(sphereMesh);

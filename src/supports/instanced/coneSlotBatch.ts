@@ -48,6 +48,8 @@ const scratchColor = new THREE.Color();
 
 /** The batch key of the tip-ball batch, which every cone contributes to. */
 export const CONE_TIP_BATCH_KEY = 'tip';
+/** The ball tips' batch: a finer sphere than the tip balls'. */
+export const CONE_BALL_BATCH_KEY = 'ball';
 
 /** The batch key of the nib batch, which only disk profiles contribute to. */
 export const CONE_DISK_BATCH_KEY = 'disk';
@@ -258,7 +260,7 @@ function hasNib(record: ConeSlotRecord): record is ConeDiskSlotRecord {
  * Write one slot's three primitives for `state`.
  *
  * `batches` must be the mounted batch set: the record's body bucket, the tip
- * batch and — for a disk profile — the nib batch. `resolvePenetration` is the
+ * batch (the ball batch for a ball tip) and — for a disk profile — the nib batch. `resolvePenetration` is the
  * caller's material-profile subscription; see the module note in `coneSlots.ts`.
  */
 export function writeConeSlot(
@@ -270,7 +272,11 @@ export function writeConeSlot(
 ): void {
   const record = coneRecordAt(index, id);
   writeBodyInstance(requireBatch(batches, record.bodyBucket), record, state);
-  writeTipInstance(requireBatch(batches, CONE_TIP_BATCH_KEY), record, state);
+  writeTipInstance(
+    requireBatch(batches, record.kind === 'sphere' ? CONE_BALL_BATCH_KEY : CONE_TIP_BATCH_KEY),
+    record,
+    state,
+  );
   if (hasNib(record)) {
     writeDiskInstance(
       requireBatch(batches, CONE_DISK_BATCH_KEY),
@@ -285,7 +291,7 @@ export function writeConeSlot(
  * Rewrite every batch from the slot list, in base state.
  *
  * The caller owns the batch set: one body batch per `index.bodies` bucket, plus
- * the tip and nib batches. After the call every batch in the map draws exactly
+ * the tip, ball and nib batches. After the call every batch in the map draws exactly
  * what the index names — a bucket the index no longer has is emptied rather than
  * left drawing the previous layout's instances.
  *
@@ -314,6 +320,13 @@ export function writeAllConeSlots(
     used.add(CONE_TIP_BATCH_KEY);
     batch.resizeTo(index.tips.length, CONE_LEGACY_SLOT_DATA, 1);
     for (const record of index.tips) writeTipInstance(batch, record, 'base');
+  }
+
+  if (index.balls.length > 0) {
+    const batch = requireBatch(batches, CONE_BALL_BATCH_KEY);
+    used.add(CONE_BALL_BATCH_KEY);
+    batch.resizeTo(index.balls.length, CONE_LEGACY_SLOT_DATA, 1);
+    for (const record of index.balls) writeTipInstance(batch, record, 'base');
   }
 
   if (index.disks.length > 0) {
