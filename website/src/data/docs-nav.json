@@ -240,6 +240,10 @@
               "slug": "dev/dom-tests"
             },
             {
+              "label": "App Sandbox",
+              "slug": "dev/app-sandbox"
+            },
+            {
               "label": "Preview Builds and CI Permissions",
               "slug": "dev/preview-builds"
             },
