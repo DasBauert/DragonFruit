@@ -389,7 +389,10 @@ same build rather than reading absolute milliseconds.
 without guessing the camera: hover a grid and read back
 `window.__dragonfruitLastImmediateModelHoverId`.
 
-**Sandbox the instance. Do not drive the user's window.** The app takes a scene
+**Sandbox the instance. Do not drive the user's window.** `npm run sandbox:df`
+does all of the below with a build under its own app identifier, which also
+keeps the log and the recovery folder apart (see [App Sandbox](app-sandbox.md)).
+By hand: the app takes a scene
 path as an argument and hands it to an already-running instance through
 `tauri-plugin-single-instance`, so launching a second copy while the user has one
 open loads the file *into their window* — and, without an isolated profile, the
