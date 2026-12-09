@@ -40,7 +40,7 @@ function sphereProfile(
 ): SupportTipProfile {
   return {
     type: 'sphere',
-    sphereRadiusRatio: 1.5,
+    ballDiameterMm: 0.5,
     contactDiameterMm,
     bodyDiameterMm,
     lengthMm,

@@ -1,9 +1,9 @@
 import { Vec3, LimitationCode, WarningCode } from '../types';
 import type { SupportTipProfile } from '../SupportPrimitives/ContactCone/types';
 import { getSocketPosition } from '../SupportPrimitives/ContactCone';
-import { calculateDiskThickness } from '../SupportPrimitives/ContactDisk/contactDiskUtils';
 import { getSettings } from '../Settings/state';
 import { resolveConeAxisPolicy } from './ConeAxisPolicy';
+import { getTipStandoff } from '../SupportPrimitives/ContactCone/tipGeometry';
 
 export interface TrunkPlacementInput {
     tipPos: Vec3;
@@ -78,10 +78,7 @@ export function calculateStandardPlacement(input: TrunkPlacementInput): TrunkPla
     }
 
     // 1. Calculate Socket Position (where shaft connects to cone)
-    let diskThickness = 0;
-    if (tipProfile.type === 'disk') {
-        diskThickness = calculateDiskThickness(tipNormal, coneAxis, tipProfile);
-    }
+    const diskThickness = getTipStandoff({ normal: coneAxis, surfaceNormal: tipNormal, profile: tipProfile });
 
     const coneStartPos: Vec3 = {
         x: tipPos.x + tipNormal.x * diskThickness,

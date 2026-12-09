@@ -190,7 +190,7 @@ function ConeBodyMesh({
           y: start.y + slot.normal.y * TIP_SEGMENT_EPSILON,
           z: start.z + slot.normal.z * TIP_SEGMENT_EPSILON,
         },
-        radius: slot.contactRadius,
+        radius: slot.ballRadius ?? slot.contactRadius,
       });
 
       if (record.kind === 'disk') {

@@ -68,7 +68,7 @@ function sphereProfile(
 ): SupportTipProfile {
   return {
     type: 'sphere',
-    sphereRadiusRatio: 1.5,
+    ballDiameterMm: 0.5,
     contactDiameterMm,
     bodyDiameterMm,
     lengthMm,
@@ -215,13 +215,13 @@ test('writeAllConeSlots fills one body bucket, the tip batch and the disk batch 
   // primitive it owns.
   assert.deepEqual(new Set(index.slots.map((record) => record.bodyInstance)).size, 3);
   for (const record of index.slots) {
-    const offset = record.slot.kind === 'disk' ? record.slot.diskThickness : 0;
+    const offset = record.slot.kind === 'disk' ? record.slot.diskThickness : (record.slot.ballStandoff ?? 0);
     assertPoint(new THREE.Vector3().setFromMatrixPosition(matrixAt(tips, record.tipInstance)), {
       x: record.slot.pos.x + record.slot.surfaceNormal.x * offset,
       y: record.slot.pos.y + record.slot.surfaceNormal.y * offset,
       z: record.slot.pos.z + record.slot.surfaceNormal.z * offset,
     });
-    assert.ok(closeTo(radialScale(tips, record.tipInstance), record.slot.contactRadius));
+    assert.ok(closeTo(radialScale(tips, record.tipInstance), record.slot.ballRadius ?? record.slot.contactRadius));
   }
 });
 
@@ -233,7 +233,7 @@ test('the body matrix spans start to socket, from the template’s +y to its −
 
   for (const record of index.slots) {
     const { slot } = record;
-    const offset = slot.kind === 'disk' ? slot.diskThickness : 0;
+    const offset = slot.kind === 'disk' ? slot.diskThickness : (slot.ballStandoff ?? 0);
     const start = {
       x: slot.pos.x + slot.surfaceNormal.x * offset,
       y: slot.pos.y + slot.surfaceNormal.y * offset,
@@ -279,7 +279,7 @@ test('the body rotation is exactly the legacy cone quaternion', () => {
   }
 });
 
-test('the tip is the contact point, unrotated, at the contact radius', () => {
+test('the tip sits where the body starts, unrotated, at the tip radius', () => {
   const index = buildConeSlotIndex(groups());
   const batches = batchesFor(index);
   writeAllConeSlots(index, batches, penetrationOf);
@@ -287,7 +287,7 @@ test('the tip is the contact point, unrotated, at the contact radius', () => {
 
   for (const record of index.tips) {
     const { slot } = record;
-    const offset = slot.kind === 'disk' ? slot.diskThickness : 0;
+    const offset = slot.kind === 'disk' ? slot.diskThickness : (slot.ballStandoff ?? 0);
     const matrix = matrixAt(tips, record.tipInstance);
 
     assertPoint(new THREE.Vector3().setFromMatrixPosition(matrix), {
@@ -302,7 +302,7 @@ test('the tip is the contact point, unrotated, at the contact radius', () => {
         1e-6,
       ),
     );
-    assert.ok(closeTo(radialScale(tips, record.tipInstance), slot.contactRadius));
+    assert.ok(closeTo(radialScale(tips, record.tipInstance), slot.ballRadius ?? slot.contactRadius));
     assert.equal(ratioOf(tips, record.tipInstance), 1);
   }
 });

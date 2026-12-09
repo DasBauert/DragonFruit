@@ -1,8 +1,8 @@
 import { Trunk, Segment, Joint, Vec3, Roots, Knot, BezierSegment } from '../../types';
+import { getTipStandoff } from '../ContactCone/tipGeometry';
 import * as THREE from 'three';
 import { v4 as uuidv4 } from 'uuid';
 import { getSocketPosition, getFinalSocketPosition } from '../ContactCone';
-import { calculateDiskThickness } from '../ContactDisk/contactDiskUtils';
 import { getJointDiameter } from '../../constants';
 import { getBezierPointAtT, toVector3, subdivideCubicBezier, toVec3 } from '../../Curves/BezierUtils';
 import { getKnotById } from '../../state';
@@ -387,9 +387,7 @@ export function moveJoint(
                 const coneAxis = { x: currentAxis.x, y: currentAxis.y, z: currentAxis.z };
 
                 // 1. Calculate Thickness using current axis guess
-                const angleThickness = trunk.contactCone.profile.type === 'disk'
-                    ? calculateDiskThickness(surfaceNormal, coneAxis, trunk.contactCone.profile)
-                    : 0;
+                const angleThickness = getTipStandoff({ normal: coneAxis, surfaceNormal, profile: trunk.contactCone.profile });
 
                 let thickness = angleThickness;
 
@@ -495,9 +493,11 @@ export function moveJoint(
             if (finalAxisForCompare.lengthSq() < 0.000001) finalAxisForCompare.set(0, 0, 1);
             finalAxisForCompare.normalize();
 
-            const angleThicknessAtFinal = trunk.contactCone.profile.type === 'disk'
-                ? calculateDiskThickness(surfaceNormal, { x: finalAxisForCompare.x, y: finalAxisForCompare.y, z: finalAxisForCompare.z }, trunk.contactCone.profile)
-                : 0;
+            const angleThicknessAtFinal = getTipStandoff({
+                normal: { x: finalAxisForCompare.x, y: finalAxisForCompare.y, z: finalAxisForCompare.z },
+                surfaceNormal,
+                profile: trunk.contactCone.profile,
+            });
 
             const EPS = 1e-4;
             const shouldOverride = trunk.contactCone.profile.type === 'disk' && finalThickness > angleThicknessAtFinal + EPS;

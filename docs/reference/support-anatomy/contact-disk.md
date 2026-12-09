@@ -44,7 +44,7 @@ Implemented in `calculateDiskThickness` (`src/supports/SupportPrimitives/Contact
 
 ## Profiles
 
-`profile` is a `ContactDiskProfile`, one variant of the shared `SupportTipProfile` union declared in `src/supports/SupportPrimitives/ContactCone/types.ts`. The other variant is `ContactSphereProfile` ("the ball joint"), a spherical buffer. The union is also what a contact cone's tip uses, so "disk" names both this twig terminal element **and** a tip shape a cone can wear — check which one a piece of code means.
+`profile` is a `ContactDiskProfile`, one variant of the shared `SupportTipProfile` union declared in `src/supports/SupportPrimitives/ContactCone/types.ts`. The other variant is `ContactSphereProfile`, the ball tip (see [Contact Cone](contact-cone.md#tip-shapes)). The union is also what a contact cone's tip uses, so "disk" names both this twig terminal element **and** a tip shape a cone can wear — check which one a piece of code means.
 
 ## Constraints
 

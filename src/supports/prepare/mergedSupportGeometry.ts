@@ -7,6 +7,7 @@ import { calculateDiskThickness, getDiskCenter, getDiskRotationInto } from '../S
 import type { InstancedShaft } from '../SupportPrimitives/Shaft/InstancedShaftGroup';
 import type { ProxyModelGeometry } from '../SupportProxyMeshLayer';
 import type { MergedSupportGeometry } from './types';
+import { getTipBallRadius, getTipStandoff } from '../SupportPrimitives/ContactCone/tipGeometry';
 
 /**
  * One model's supports merged into a single world-space geometry.
@@ -346,7 +347,7 @@ export function buildMergedSupportGeometry(
     for (const cone of cones) {
         const contactRadius = Math.max(0.001, cone.profile.contactDiameterMm / 2);
         const effectiveSurfaceNormal = cone.surfaceNormal ?? cone.normal;
-        const thickness = diskThicknessForCone(cone);
+        const thickness = getTipStandoff(cone);
         const startX = cone.pos.x + effectiveSurfaceNormal.x * thickness;
         const startY = cone.pos.y + effectiveSurfaceNormal.y * thickness;
         const startZ = cone.pos.z + effectiveSurfaceNormal.z * thickness;
@@ -423,18 +424,18 @@ export function buildMergedSupportGeometry(
     // Group 2: disc-coloured without the polygon offset (cone tip spheres and
     // root plate disks, as the proxy draws them).
     for (const cone of cones) {
-        const contactRadius = Math.max(0.001, cone.profile.contactDiameterMm / 2);
+        const tipRadius = Math.max(0.001, getTipBallRadius(cone.profile, cone.normal));
         const effectiveSurfaceNormal = cone.surfaceNormal ?? cone.normal;
-        const thickness = diskThicknessForCone(cone);
+        const thickness = getTipStandoff(cone);
         writePlaced(
             UNIT_SPHERE,
             cone.pos.x + effectiveSurfaceNormal.x * thickness,
             cone.pos.y + effectiveSurfaceNormal.y * thickness,
             cone.pos.z + effectiveSurfaceNormal.z * thickness,
             identity,
-            contactRadius,
-            contactRadius,
-            contactRadius,
+            tipRadius,
+            tipRadius,
+            tipRadius,
         );
     }
 

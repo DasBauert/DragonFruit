@@ -10,7 +10,6 @@ import { v4 as uuidv4 } from 'uuid';
 import { Vec3, Roots, Trunk, Segment, Joint } from '../../types';
 import type { ContactCone, SupportTipProfile } from '../../SupportPrimitives/ContactCone/types';
 import { getContactConeLowestZ, getFinalSocketPosition, getSocketPosition } from '../../SupportPrimitives/ContactCone/contactConeUtils';
-import { calculateDiskThickness } from '../../SupportPrimitives/ContactDisk/contactDiskUtils';
 // Direct, not through the barrel: the barrel re-exports renderers and their
 // React hooks, which a server route cannot import.
 import { recomputeContactConeForMovedDisk } from '../../SupportPrimitives/ContactDisk/ContactDiskInteraction';
@@ -26,6 +25,7 @@ import { gridSnappedXYFromKey } from '../../PlacementLogic/Grid/gridMath';
 import { normalizeFirstConstructionJoint, withCentralStraightSupportJoint } from './trunkConstructionJoints';
 import { encodeSupportSettingsHex } from '../../Settings/supportSettingsCodec';
 import { perfMark, perfMeasureWithSpike } from '../../PlacementLogic/Pathfinding/pathfindingPerf';
+import { getTipStandoff, withTipType } from '../../SupportPrimitives/ContactCone/tipGeometry';
 
 const JOINT_CHAIN_Z_EPSILON = 0.0001;
 const BUILD_PLATE_Z_EPSILON_MM = 1e-6;
@@ -103,7 +103,7 @@ function buildTipProfile(
     settings: ReturnType<typeof getSettings>,
     overrides: TrunkBuildInput['overrides'],
 ): SupportTipProfile {
-    return {
+    return withTipType({
         type: 'disk',
         contactDiameterMm: overrides?.tipContactDiameterMm ?? settings.tip.contactDiameterMm,
         bodyDiameterMm: overrides?.tipBodyDiameterMm ?? settings.tip.bodyDiameterMm,
@@ -112,7 +112,7 @@ function buildTipProfile(
         diskThicknessMm: settings.tip.diskThicknessMm ?? 0.1,
         maxStandoffMm: settings.tip.maxStandoffMm ?? 1.5,
         standoffAngleThreshold: settings.tip.standoffAngleThreshold ?? (Math.PI / 4),
-    };
+    }, settings.tip);
 }
 export interface TrunkBuildInput {
     tipPos: Vec3;
@@ -231,9 +231,12 @@ export function buildTrunkDataFromPlacement(input: TrunkBuildInput, placement: T
     const diskHeight = overrides?.rootsDiskHeightMm ?? settings.roots.diskHeightMm;
     const coneHeight = overrides?.rootsConeHeightMm ?? settings.roots.coneHeightMm;
     const effectiveConeAxis = placement.coneAxis ?? tipNormal;
-    const diskThickness = tipProfile.type === 'disk'
-        ? (tipDiskLengthOverrideMm ?? calculateDiskThickness(tipNormal, effectiveConeAxis, tipProfile))
-        : 0;
+    const diskThickness = getTipStandoff({
+        normal: effectiveConeAxis,
+        surfaceNormal: tipNormal,
+        diskLengthOverride: tipDiskLengthOverrideMm,
+        profile: tipProfile,
+    });
 
     const coneStartPos = {
         x: tipPos.x + tipNormal.x * diskThickness,

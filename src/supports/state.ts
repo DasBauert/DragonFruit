@@ -18,8 +18,9 @@ import { migrateLegacySupportPayload } from './importMigrations';
 import type { SupportCollectionKey } from './supportTypeRegistry';
 import type { ContactCone, SupportTipProfile } from './SupportPrimitives/ContactCone/types';
 import { getFinalSocketPosition } from './SupportPrimitives/ContactCone/contactConeUtils';
+import { getTipStandoff } from './SupportPrimitives/ContactCone/tipGeometry';
+import { DEFAULT_TIP_BALL_DIAMETER_MM } from './Settings/defaults';
 import { resolveSegmentEndpoints, type ShaftEntity } from './SupportPrimitives/Knot/segmentEndpoints';
-import { calculateDiskThickness } from './SupportPrimitives/ContactDisk/contactDiskUtils';
 import { emitSupportInteractionReset } from './interaction/supportInteractionReset';
 import { getJointDiameter, JOINT_DIAMETER_OFFSET_MM } from './constants';
 import { mapImportPayloadEntities, mapSupportEntities } from './supportCollections';
@@ -383,9 +384,7 @@ export function recomputeLeafContactConeAxisAndLength(
 
     for (let i = 0; i < 3; i++) {
         const axisVec3 = { x: axis.x, y: axis.y, z: axis.z };
-        const thickness = profile.type === 'disk'
-            ? calculateDiskThickness(surfaceNormal, axisVec3, profile)
-            : 0;
+        const thickness = getTipStandoff({ normal: axisVec3, surfaceNormal, profile });
         finalThickness = thickness;
 
         const start = tip.clone().add(sn.clone().multiplyScalar(thickness));
@@ -3770,6 +3769,7 @@ function inferSettingsFromDescriptor(
         .find(Boolean);
     const coneProfile = cone?.profile;
     const diskConeProfile = coneProfile?.type === 'disk' ? coneProfile : undefined;
+    const ballConeProfile = coneProfile?.type === 'sphere' ? coneProfile : undefined;
 
     const segments = (record.segments as Segment[] | undefined) ?? [];
     const shaftDiameter = (record.baseDiameterMm as number | undefined)
@@ -3792,6 +3792,9 @@ function inferSettingsFromDescriptor(
                 diskThicknessMm: diskConeProfile?.diskThicknessMm ?? merged.tip.diskThicknessMm,
                 maxStandoffMm: diskConeProfile?.maxStandoffMm ?? merged.tip.maxStandoffMm,
                 standoffAngleThreshold: diskConeProfile?.standoffAngleThreshold ?? merged.tip.standoffAngleThreshold,
+                type: ballConeProfile ? 'sphere' : diskConeProfile ? 'disk' : merged.tip.type,
+                ballDiameterMm: ballConeProfile?.ballDiameterMm ?? merged.tip.ballDiameterMm,
+                ballIslandPrevention: ballConeProfile ? ballConeProfile.islandPrevention !== false : merged.tip.ballIslandPrevention,
             }
             : merged.tip,
         shaft: descriptor.hasSegments
@@ -4016,21 +4019,36 @@ function applyTipSettingsToConeProfile(
             penetrationMm: tip.penetrationMm,
         };
 
-    if (profile.type === 'disk') {
+    // The settings' tip type decides between nib and ball. A legacy profile
+    // stays legacy until ball tips are asked for.
+    const kind = tip.type === 'sphere'
+        ? 'sphere'
+        : profile.type === 'sphere' && tip.type === 'disk' ? 'disk' : profile.type;
+    const shared = {
+        contactDiameterMm: baseProfile.contactDiameterMm,
+        bodyDiameterMm: baseProfile.bodyDiameterMm,
+        lengthMm: baseProfile.lengthMm,
+        penetrationMm: baseProfile.penetrationMm,
+    };
+
+    if (kind === 'disk') {
+        const disk = profile.type === 'disk' ? profile : undefined;
         return {
-            ...baseProfile,
+            ...shared,
             type: 'disk',
-            diskThicknessMm: tip.diskThicknessMm ?? profile.diskThicknessMm,
-            maxStandoffMm: tip.maxStandoffMm ?? profile.maxStandoffMm,
-            standoffAngleThreshold: tip.standoffAngleThreshold ?? profile.standoffAngleThreshold,
+            diskThicknessMm: tip.diskThicknessMm ?? disk?.diskThicknessMm ?? 0.1,
+            maxStandoffMm: tip.maxStandoffMm ?? disk?.maxStandoffMm ?? 1.5,
+            standoffAngleThreshold: tip.standoffAngleThreshold ?? disk?.standoffAngleThreshold ?? (Math.PI / 4),
         };
     }
 
-    if (profile.type === 'sphere') {
+    if (kind === 'sphere') {
+        const ball = profile.type === 'sphere' ? profile : undefined;
         return {
-            ...baseProfile,
+            ...shared,
             type: 'sphere',
-            sphereRadiusRatio: tip.sphereRadiusRatio ?? profile.sphereRadiusRatio,
+            ballDiameterMm: tip.ballDiameterMm ?? ball?.ballDiameterMm ?? DEFAULT_TIP_BALL_DIAMETER_MM,
+            islandPrevention: tip.ballIslandPrevention ?? ball?.islandPrevention ?? true,
         };
     }
 

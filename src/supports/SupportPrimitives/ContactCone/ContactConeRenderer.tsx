@@ -12,7 +12,8 @@ import { emitImmediateModelHover, getFrontBlockingModelId } from '../../interact
 import { useJointDragPosition } from '../../interaction/jointDragPosition';
 
 // Primitives
-import { ContactDiskRenderer, calculateDiskThickness } from '../ContactDisk';
+import { ContactDiskRenderer } from '../ContactDisk';
+import { getTipBallRadius, getTipStandoff } from './tipGeometry';
 import { isSupportEditInteractionActive } from '../../interaction/gizmoInteractionLock';
 import { useDraggedSupport, usePrimitiveDragSuppressed } from '../../instanced/dragSuppression';
 import { subscribeToProfileStore, getProfileStoreSnapshot, getProfileStoreServerSnapshot, getActiveMaterialProfile, getActivePrinterProfile } from '@/features/profiles/profileStore';
@@ -135,11 +136,7 @@ export function ContactConeRenderer({
         let renderThickness = 0;
         let renderLength = profile.lengthMm;
 
-        if (profile.type === 'disk') {
-            renderThickness = diskLengthOverride !== undefined
-                ? diskLengthOverride
-                : calculateDiskThickness(effectiveSurfaceNormal, renderNormal, profile);
-        }
+        renderThickness = getTipStandoff({ normal: renderNormal, surfaceNormal: effectiveSurfaceNormal, diskLengthOverride, profile });
 
         // While dragging the socket joint, solve against the *live* joint position so
         // the cone socket stays visually pinned to the joint center in the same frame.
@@ -162,15 +159,12 @@ export function ContactConeRenderer({
             axis.normalize();
 
             for (let i = 0; i < 4; i += 1) {
-                const thickness = profile.type === 'disk'
-                    ? (diskLengthOverride !== undefined
-                        ? diskLengthOverride
-                        : calculateDiskThickness(
-                            { x: surfaceNormalVec.x, y: surfaceNormalVec.y, z: surfaceNormalVec.z },
-                            { x: axis.x, y: axis.y, z: axis.z },
-                            profile,
-                        ))
-                    : 0;
+                const thickness = getTipStandoff({
+                    normal: { x: axis.x, y: axis.y, z: axis.z },
+                    surfaceNormal: { x: surfaceNormalVec.x, y: surfaceNormalVec.y, z: surfaceNormalVec.z },
+                    diskLengthOverride,
+                    profile,
+                });
 
                 const startPos = contactPos.clone().add(surfaceNormalVec.clone().multiplyScalar(thickness));
                 const coneVec = socketPos.clone().sub(startPos);
@@ -366,7 +360,7 @@ export function ContactConeRenderer({
             {/* Renders at coneStartPos, size = contactRadius */}
             <group position={[coneStartPos.x, coneStartPos.y, coneStartPos.z]}>
                 <mesh raycast={raycast} onClick={handleConeClick} onPointerMove={handleConePointerMove} onPointerOut={handleConePointerOut}>
-                    <sphereGeometry args={[contactRadius, sphereSegments, Math.max(6, Math.floor(sphereSegments * 0.75))]} />
+                    <sphereGeometry args={[getTipBallRadius(profile, renderNormal), sphereSegments, Math.max(6, Math.floor(sphereSegments * 0.75))]} />
                     <meshStandardMaterial
                         color={finalBodyColor}
                         emissive={displayEmissive}

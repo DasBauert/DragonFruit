@@ -119,7 +119,7 @@ export function coneSlotData(kind: ConeProfileKind): number {
 export function coneStartPoint(
   slot: ConeBatchSlot,
 ): { x: number; y: number; z: number } {
-  const offset = slot.kind === 'disk' ? slot.diskThickness : 0;
+  const offset = slot.kind === 'disk' ? slot.diskThickness : (slot.ballStandoff ?? 0);
   return {
     x: slot.pos.x + slot.surfaceNormal.x * offset,
     y: slot.pos.y + slot.surfaceNormal.y * offset,
@@ -157,11 +157,12 @@ export function writeConeBodyMatrix(
 }
 
 /**
- * Write one cone's tip ball: the contact point itself, unrotated, radius
- * `contactRadius`.
+ * Write one cone's tip ball: unrotated, radius `ballRadius` for a ball tip and
+ * `contactRadius` otherwise.
  *
- * The ball is centred on the nib's top face for a disk profile and on the
- * contact point otherwise — the same `start` the body grows from.
+ * The ball is centred on the nib's top face for a disk profile, on the ball
+ * centre for a ball tip, and on the contact point otherwise — the same `start`
+ * the body grows from.
  */
 export function writeConeTipMatrix(
   batch: SupportInstanceBatch,
@@ -169,9 +170,10 @@ export function writeConeTipMatrix(
   slot: ConeBatchSlot,
 ): void {
   const start = coneStartPoint(slot);
+  const radius = slot.ballRadius ?? slot.contactRadius;
   scratchPosition.set(start.x, start.y, start.z);
   scratchQuaternion.identity();
-  scratchScale.set(slot.contactRadius, slot.contactRadius, slot.contactRadius);
+  scratchScale.set(radius, radius, radius);
   scratchMatrix.compose(scratchPosition, scratchQuaternion, scratchScale);
   batch.setMatrix(instance, scratchMatrix);
 }

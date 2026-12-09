@@ -3,7 +3,6 @@ import { v4 as uuidv4 } from 'uuid';
 import { Branch, Joint, Knot, Segment, Vec3 } from '../../types';
 import type { ContactCone, SupportTipProfile } from '../../SupportPrimitives/ContactCone/types';
 import { getFinalSocketPosition } from '../../SupportPrimitives/ContactCone/contactConeUtils';
-import { calculateDiskThickness } from '../../SupportPrimitives/ContactDisk/contactDiskUtils';
 // Direct, not through the barrel: the barrel re-exports renderers and their
 // React hooks, which a server route cannot import.
 import { recomputeContactConeForMovedDisk } from '../../SupportPrimitives/ContactDisk/ContactDiskInteraction';
@@ -16,6 +15,7 @@ import { resolveConeAxisPolicy, normalizeVectorOrFallback } from '../../Placemen
 import { encodeSupportSettingsHex } from '../../Settings/supportSettingsCodec';
 import { isCollisionFrustumBlocked } from '../../PlacementLogic/CollisionAvoidance';
 import { perfMark, perfMeasureWithSpike } from '../../PlacementLogic/Pathfinding/pathfindingPerf';
+import { getTipStandoff, withTipType } from '../../SupportPrimitives/ContactCone/tipGeometry';
 
 const BRANCH_CONE_COLLISION_SAFETY_MM = 0.3;
 // Branch socket search: polar angles from surface normal.  Capped at 30°
@@ -46,11 +46,7 @@ function coneLeanFromVerticalDeg(tipPos: Vec3, socketPos: Vec3): number {
 
 function getConeStartPosition(cone: ContactCone): Vec3 {
     const surfaceNormal = cone.surfaceNormal ?? cone.normal;
-    const thickness = cone.diskLengthOverride ?? (
-        cone.profile.type === 'disk'
-            ? calculateDiskThickness(surfaceNormal, cone.normal, cone.profile)
-            : 0
-    );
+    const thickness = cone.diskLengthOverride ?? getTipStandoff(cone);
 
     return {
         x: cone.pos.x + surfaceNormal.x * thickness,
@@ -332,7 +328,7 @@ export function buildBranchData(input: BranchBuildInput): BranchBuildResult {
     });
 
     const effectiveConeAxis = coneAxis ?? tipNormal;
-    const tipProfile: SupportTipProfile = input.tipProfile ?? {
+    const tipProfile: SupportTipProfile = input.tipProfile ?? withTipType({
         type: 'disk',
         contactDiameterMm: input.tipContactDiameterMm ?? settings.tip.contactDiameterMm,
         bodyDiameterMm: settings.tip.bodyDiameterMm,
@@ -341,7 +337,7 @@ export function buildBranchData(input: BranchBuildInput): BranchBuildResult {
         diskThicknessMm: 0.1,
         maxStandoffMm: 1.5,
         standoffAngleThreshold: Math.PI / 4,
-    };
+    }, settings.tip);
 
     const shaftDiameter = input.shaftDiameterMm ?? settings.shaft.diameterMm;
     const jointDiameter = getJointDiameter(shaftDiameter);

@@ -7,6 +7,7 @@ import {
 } from '../SupportPrimitives/ContactCone/InstancedContactConeGroup';
 import type { Vec3 } from '../types';
 import { quantizeToScale } from '@/utils/math';
+import { getTipBallRadius, getTipStandoff } from '../SupportPrimitives/ContactCone/tipGeometry';
 
 /**
  * The contact cones SupportRenderer already resolved, flattened into the records
@@ -37,6 +38,15 @@ import { quantizeToScale } from '@/utils/math';
  */
 
 /** One colour group of resolved cones, as the producer emits it. */
+
+/** A ball tip's drawn radius and centre offset, as the slot carries them. */
+export function ballSlotFields(cone: Pick<InstancedContactCone, 'normal' | 'surfaceNormal' | 'profile'>): { ballRadius: number; ballStandoff: number } {
+  return {
+    ballRadius: Math.max(0.001, getTipBallRadius(cone.profile, cone.normal)),
+    ballStandoff: getTipStandoff(cone),
+  };
+}
+
 export type ConeSlotGroup = {
   color: string;
   cones: readonly InstancedContactCone[];
@@ -73,6 +83,9 @@ export type ConeBatchSlot = {
   contactRadius: number;
   /** Nib thickness along `surfaceNormal`; 0 for non-disk profiles. */
   diskThickness: number;
+  /** Ball tips only: the ball's radius and how far its centre sits off `pos` along `surfaceNormal`. */
+  ballRadius?: number;
+  ballStandoff?: number;
   /**
    * The cone's authored embed depth, which is the fallback a nib is sunk by when
    * the active material does not compute one. The *computed* depth is a writer
@@ -210,6 +223,7 @@ export function buildConeSlotIndex(
         // The same call the legacy group makes, so an override or an angled
         // standoff resolves to the identical thickness.
         diskThickness: getDiskThicknessForCone(cone),
+        ...(kind === 'sphere' ? ballSlotFields(cone) : {}),
         penetrationMm: cone.profile.penetrationMm ?? 0,
         ...(cone.modelId !== undefined ? { modelId: cone.modelId } : {}),
       };

@@ -9,6 +9,7 @@ import { getSettings } from '../../Settings/state';
 import { applySizingOverridesToSettings } from '../../autoSupport/parameterSizing';
 import { encodeSupportSettingsHex } from '../../Settings/supportSettingsCodec';
 import { v4 as uuidv4 } from 'uuid';
+import { withTipType } from '../../SupportPrimitives/ContactCone/tipGeometry';
 
 export interface LeafBuildInput {
     tipPos: Vec3;
@@ -72,7 +73,7 @@ export function buildLeafData(input: LeafBuildInput): LeafBuildResult {
         tipBodyDiameterMm: input.hostDiameterMm,
     }));
 
-    const baseProfile: SupportTipProfile = {
+    const baseProfile: SupportTipProfile = withTipType({
         type: 'disk',
         contactDiameterMm: tipContactDiameterMm,
         bodyDiameterMm: hostDiameterMm,
@@ -81,7 +82,7 @@ export function buildLeafData(input: LeafBuildInput): LeafBuildResult {
         diskThicknessMm: 0.1,
         maxStandoffMm: 1.5,
         standoffAngleThreshold: Math.PI / 4,
-    };
+    }, settings.tip);
 
     const { axis, lengthMm } = computeLeafConeAxisAndLength(
         tipPos,
