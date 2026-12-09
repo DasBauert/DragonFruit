@@ -32,6 +32,12 @@ The tip is one of two shapes, chosen with **Tip Shape** in the support settings
   cone body grows from that centre. The ball is never smaller than the contact
   diameter, where the cone's flat end would stand out of it.
 
+Ball is an experiment: **Ball Tips** in the Experiments settings, off by
+default (`ball-tips`, `src/supports/Settings/ballTipsExperiment.ts`). With it
+off, Tip Shape is hidden and the settings store keeps every tip a disk, whatever
+a preset, a scene or a settings code asks for. Supports are then built, coded and
+printed as they were before ball tips. Ball tips already in a scene stay balls.
+
 The geometry lives in `src/supports/SupportPrimitives/ContactCone/tipGeometry.ts`.
 Every place that needs where the cone starts asks it, through `getTipStandoff`
 (nib thickness or ball centre) and `getTipBallRadius`: the builders, placement,

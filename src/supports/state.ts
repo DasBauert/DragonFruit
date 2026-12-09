@@ -3792,9 +3792,14 @@ function inferSettingsFromDescriptor(
                 diskThicknessMm: diskConeProfile?.diskThicknessMm ?? merged.tip.diskThicknessMm,
                 maxStandoffMm: diskConeProfile?.maxStandoffMm ?? merged.tip.maxStandoffMm,
                 standoffAngleThreshold: diskConeProfile?.standoffAngleThreshold ?? merged.tip.standoffAngleThreshold,
-                type: ballConeProfile ? 'sphere' : diskConeProfile ? 'disk' : merged.tip.type,
-                ballDiameterMm: ballConeProfile?.ballDiameterMm ?? merged.tip.ballDiameterMm,
-                ballIslandPrevention: ballConeProfile ? ballConeProfile.islandPrevention !== false : merged.tip.ballIslandPrevention,
+                // A ball tip names its shape and its ball; a disk tip, its shape.
+                ...(ballConeProfile
+                    ? {
+                        type: 'sphere' as const,
+                        ballDiameterMm: ballConeProfile.ballDiameterMm,
+                        ballIslandPrevention: ballConeProfile.islandPrevention !== false,
+                    }
+                    : diskConeProfile ? { type: 'disk' as const } : {}),
             }
             : merged.tip,
         shaft: descriptor.hasSegments
@@ -4019,11 +4024,19 @@ function applyTipSettingsToConeProfile(
             penetrationMm: tip.penetrationMm,
         };
 
-    // The settings' tip type decides between nib and ball. A legacy profile
-    // stays legacy until ball tips are asked for.
-    const kind = tip.type === 'sphere'
-        ? 'sphere'
-        : profile.type === 'sphere' && tip.type === 'disk' ? 'disk' : profile.type;
+    if (profile.type === 'disk' && tip.type !== 'sphere') {
+        return {
+            ...baseProfile,
+            type: 'disk',
+            diskThicknessMm: tip.diskThicknessMm ?? profile.diskThicknessMm,
+            maxStandoffMm: tip.maxStandoffMm ?? profile.maxStandoffMm,
+            standoffAngleThreshold: tip.standoffAngleThreshold ?? profile.standoffAngleThreshold,
+        };
+    }
+
+    // Ball tips (an experiment): the settings' tip shape turns a disk into a
+    // ball and a ball back into a disk. The settings store only asks for a ball
+    // while the experiment is on; a legacy profile stays legacy until it does.
     const shared = {
         contactDiameterMm: baseProfile.contactDiameterMm,
         bodyDiameterMm: baseProfile.bodyDiameterMm,
@@ -4031,24 +4044,23 @@ function applyTipSettingsToConeProfile(
         penetrationMm: baseProfile.penetrationMm,
     };
 
-    if (kind === 'disk') {
-        const disk = profile.type === 'disk' ? profile : undefined;
-        return {
-            ...shared,
-            type: 'disk',
-            diskThicknessMm: tip.diskThicknessMm ?? disk?.diskThicknessMm ?? 0.1,
-            maxStandoffMm: tip.maxStandoffMm ?? disk?.maxStandoffMm ?? 1.5,
-            standoffAngleThreshold: tip.standoffAngleThreshold ?? disk?.standoffAngleThreshold ?? (Math.PI / 4),
-        };
-    }
-
-    if (kind === 'sphere') {
+    if (tip.type === 'sphere') {
         const ball = profile.type === 'sphere' ? profile : undefined;
         return {
             ...shared,
             type: 'sphere',
             ballDiameterMm: tip.ballDiameterMm ?? ball?.ballDiameterMm ?? DEFAULT_TIP_BALL_DIAMETER_MM,
             islandPrevention: tip.ballIslandPrevention ?? ball?.islandPrevention ?? true,
+        };
+    }
+
+    if (profile.type === 'sphere' && tip.type === 'disk') {
+        return {
+            ...shared,
+            type: 'disk',
+            diskThicknessMm: tip.diskThicknessMm ?? 0.1,
+            maxStandoffMm: tip.maxStandoffMm ?? 1.5,
+            standoffAngleThreshold: tip.standoffAngleThreshold ?? (Math.PI / 4),
         };
     }
 
