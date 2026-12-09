@@ -2544,20 +2544,73 @@ fn normalize_mesh_for_boolean(mesh: IndexedMesh) -> IndexedMesh {
     normalize_mesh_for_boolean_with_weld(mesh, 1e-6)
 }
 
+/// Indices (ascending) of the zero-area triangles with three distinct corners whose
+/// every edge is shared with exactly one other triangle. Such a triangle (its corners
+/// collinear, as decimation can leave behind) seals the surface: removing it opens a
+/// three-edge hole that Manifold refuses, while Manifold itself accepts and collapses
+/// it. Zero-area triangles that seal nothing (isolated, or stacked on a twin) are
+/// not listed and are still dropped.
+fn sealing_zero_area_triangles(
+    triangles: &[[u32; 3]],
+    is_zero_area: &dyn Fn(&[u32; 3]) -> bool,
+) -> Vec<usize> {
+    let candidates: Vec<usize> = triangles
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t[0] != t[1] && t[1] != t[2] && t[0] != t[2] && is_zero_area(t))
+        .map(|(i, _)| i)
+        .collect();
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    let key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
+    let mut edge_uses: ahash::AHashMap<(u32, u32), u32> = ahash::AHashMap::new();
+    for &i in &candidates {
+        let t = triangles[i];
+        for e in 0..3 {
+            edge_uses.insert(key(t[e], t[(e + 1) % 3]), 0);
+        }
+    }
+    for t in triangles {
+        if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
+            continue;
+        }
+        for e in 0..3 {
+            if let Some(uses) = edge_uses.get_mut(&key(t[e], t[(e + 1) % 3])) {
+                *uses += 1;
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter(|&i| {
+            let t = triangles[i];
+            (0..3).all(|e| edge_uses[&key(t[e], t[(e + 1) % 3])] == 2)
+        })
+        .collect()
+}
+
 fn normalize_mesh_for_boolean_with_weld(mesh: IndexedMesh, weld_epsilon: f32) -> IndexedMesh {
     let weld_epsilon = weld_epsilon.clamp(1e-7, 1e-3);
     let mut normalized = IndexedMesh::from_triangle_soup(&mesh.to_triangle_soup(), weld_epsilon);
     let positions = normalized.positions.clone();
-    normalized.triangles.retain(|tri| {
-        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
-            return false;
-        }
-
+    let is_zero_area = |tri: &[u32; 3]| {
         let a = positions[tri[0] as usize];
         let b = positions[tri[1] as usize];
         let c = positions[tri[2] as usize];
-        let area = b.sub(a).cross(c.sub(a)).length() * 0.5;
-        area > 1e-16
+        b.sub(a).cross(c.sub(a)).length() * 0.5 <= 1e-16
+    };
+    let sealing = sealing_zero_area_triangles(&normalized.triangles, &is_zero_area);
+    let mut index = 0usize;
+    normalized.triangles.retain(|tri| {
+        let keep_sealing = sealing.binary_search(&index).is_ok();
+        index += 1;
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+            return false;
+        }
+        keep_sealing || !is_zero_area(tri)
     });
 
     if normalized.triangles.len() != mesh.triangles.len() {
@@ -4438,6 +4491,40 @@ mod tests {
             used.iter().all(|&u| u),
             "normalization left unreferenced vertices behind"
         );
+    }
+
+    /// A decimated preview held one zero-area triangle whose corners were collinear
+    /// and which sealed a T-junction; dropping it left a three-edge hole, so every
+    /// hollow and hole punch on that mesh was refused as not manifold.
+    #[test]
+    fn normalize_keeps_a_zero_area_triangle_that_seals_the_surface() {
+        // Tetrahedron A B C D with face ABC split at M, the midpoint of AB; the
+        // flat triangle A M B closes the T-junction against face ABD.
+        let positions = vec![
+            Vec3::new(0.0, 0.0, 0.0), // A
+            Vec3::new(2.0, 0.0, 0.0), // B
+            Vec3::new(0.0, 2.0, 0.0), // C
+            Vec3::new(0.0, 0.0, 2.0), // D
+            Vec3::new(1.0, 0.0, 0.0), // M
+        ];
+        let triangles = vec![
+            [0u32, 2, 4], // A C M
+            [4, 2, 1],    // M C B
+            [0, 1, 3],    // A B D
+            [0, 3, 2],    // A D C
+            [1, 2, 3],    // B C D
+            [0, 4, 1],    // A M B (zero area)
+        ];
+        let mesh = IndexedMesh {
+            positions,
+            triangles,
+        };
+
+        let normalized = normalize_mesh_for_boolean_with_weld(mesh, 1e-6);
+
+        assert_eq!(normalized.triangles.len(), 6, "the sealing triangle must stay");
+        let analysis = crate::analysis::analyze_lightweight(&normalized);
+        assert_eq!(analysis.boundary_edges, 0, "normalization opened the surface");
     }
 
     /// P0 unit regression test (audit fix #2): a tetrahedron whose corners
