@@ -19,6 +19,7 @@
     "bench:support-drag": "node --import tsx --import ./scripts/test-unit/register.mjs scripts/support-drag-perf.ts",
     "bench:voxl-tick": "node --max-old-space-size=8192 --import tsx --import ./scripts/test-unit/register.mjs scripts/bench-voxl-tick.ts",
     "profile:df": "node scripts/df-cdp.mjs",
+    "sandbox:df": "node scripts/df-sandbox.mjs",
     "build": "next build",
     "build:tauri": "next build && node scripts/prepare-tauri-frontend.mjs",
     "build:thumbnail-providers": "node scripts/build-thumbnail-providers.mjs",
