@@ -10,13 +10,13 @@ import { buildStick } from '@/supports/SupportTypes/Stick/stickBuilder';
 import { buildTwig } from '@/supports/SupportTypes/Twig/twigBuilder';
 import { resolveConeAxisPolicy } from '@/supports/PlacementLogic/ConeAxisPolicy';
 import type { SupportTipProfile } from '@/supports/SupportPrimitives/ContactCone/types';
-import { calculateDiskThickness } from '@/supports/SupportPrimitives/ContactDisk/contactDiskUtils';
 import type { SidebarPanel } from '../../../sidebarPanels';
 import {
     getSupportTypeDescriptor,
     SIDEBAR_PANEL_TYPE_IDS,
     type SupportTypeDescriptor,
 } from '../../../../supportTypeRegistry';
+import { getTipStandoff, withTipType } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
 
 interface TrunkPreviewProps {
     settings: any;
@@ -194,7 +194,7 @@ export function TrunkPreview({
         // 2. Keep the trunk centered at X=0 even when cone-angle mode is Locked/Adaptive.
         // In those modes, PlacementLogic may choose a cone axis different from the surface normal.
         // We compute the same cone axis + disk thickness and place the tip so the resulting socket X remains 0.
-        const tipProfile: SupportTipProfile = {
+        const tipProfile: SupportTipProfile = withTipType({
             type: 'disk',
             contactDiameterMm: liveConfig.tipContactDiameterMm,
             bodyDiameterMm: liveConfig.shaftDiameterMm,
@@ -203,7 +203,7 @@ export function TrunkPreview({
             diskThicknessMm: settings.tip.diskThicknessMm ?? 0.1,
             maxStandoffMm: settings.tip.maxStandoffMm ?? 1.5,
             standoffAngleThreshold: settings.tip.standoffAngleThreshold ?? (Math.PI / 4),
-        };
+        }, settings.tip);
 
         const coneAngleMode = settings.tip.coneAngleMode ?? 'normal';
         const adaptiveConeAngleOffsetDeg = settings.tip.adaptiveConeAngleOffsetDeg ?? 30;
@@ -214,7 +214,7 @@ export function TrunkPreview({
             adaptiveConeAngleOffsetDeg,
         });
 
-        const diskThickness = calculateDiskThickness(tipNormal, coneAxis, tipProfile);
+        const diskThickness = getTipStandoff({ normal: coneAxis, surfaceNormal: tipNormal, profile: tipProfile });
         const tipX = -(tipNormal.x * diskThickness + coneAxis.x * tipProfile.lengthMm);
 
         const tipPos = { x: tipX, y: 0, z: liveConfig.previewHeightMm };

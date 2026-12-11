@@ -60,8 +60,10 @@ export interface TipProfile {
     maxStandoffMm?: number;
     standoffAngleThreshold?: number;
 
-    // Contact Sphere Props
-    sphereRadiusRatio?: number;
+    // Ball Tip Props (the ball-tips experiment). Unset means
+    // DEFAULT_TIP_BALL_DIAMETER_MM and island prevention on.
+    ballDiameterMm?: number;
+    ballIslandPrevention?: boolean;
 }
 
 export interface ShaftProfile {

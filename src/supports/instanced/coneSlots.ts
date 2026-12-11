@@ -7,6 +7,7 @@ import {
 } from '../SupportPrimitives/ContactCone/InstancedContactConeGroup';
 import type { Vec3 } from '../types';
 import { quantizeToScale } from '@/utils/math';
+import { getTipBallRadius, getTipStandoff } from '../SupportPrimitives/ContactCone/tipGeometry';
 
 /**
  * The contact cones SupportRenderer already resolved, flattened into the records
@@ -37,6 +38,15 @@ import { quantizeToScale } from '@/utils/math';
  */
 
 /** One colour group of resolved cones, as the producer emits it. */
+
+/** A ball tip's drawn radius and centre offset, as the slot carries them. */
+export function ballSlotFields(cone: Pick<InstancedContactCone, 'normal' | 'surfaceNormal' | 'profile'>): { ballRadius: number; ballStandoff: number } {
+  return {
+    ballRadius: Math.max(0.001, getTipBallRadius(cone.profile, cone.normal)),
+    ballStandoff: getTipStandoff(cone),
+  };
+}
+
 export type ConeSlotGroup = {
   color: string;
   cones: readonly InstancedContactCone[];
@@ -73,6 +83,9 @@ export type ConeBatchSlot = {
   contactRadius: number;
   /** Nib thickness along `surfaceNormal`; 0 for non-disk profiles. */
   diskThickness: number;
+  /** Ball tips only: the ball's radius and how far its centre sits off `pos` along `surfaceNormal`. */
+  ballRadius?: number;
+  ballStandoff?: number;
   /**
    * The cone's authored embed depth, which is the fallback a nib is sunk by when
    * the active material does not compute one. The *computed* depth is a writer
@@ -104,6 +117,7 @@ export type ConeSlotRecord = {
   /** The bucket's geometry ratio, which is also this instance's `iRatio`. */
   bodyRatio: number;
   bodyInstance: number;
+  /** Its tip ball's instance: in `tips`, or in `balls` for a ball tip. */
   tipInstance: number;
   /** Present only for a `disk` profile, which is the only kind with a nib. */
   diskInstance?: number;
@@ -136,8 +150,13 @@ export type ConeSlotIndex = {
   slots: ConeSlotRecord[];
   /** One entry per distinct quantized ratio, in first-seen order. */
   bodies: ConeBodyBucket[];
-  /** Dense tip balls: `tips[i]` is drawn at tip instance i. Every slot has one. */
+  /** Dense tip balls: `tips[i]` is drawn at tip instance i. Every slot but a ball tip has one. */
   tips: ConeSlotRecord[];
+  /**
+   * Dense ball tips: `balls[i]` is drawn at ball instance i, from a finer sphere
+   * than the tip balls (`BALL_TIP_SEGMENT_FACTOR`). Ball profiles only.
+   */
+  balls: ConeSlotRecord[];
   /** Dense nibs: `disks[i]` is drawn at disk instance i. Disk profiles only. */
   disks: ConeDiskSlotRecord[];
   /** Support id to the global ids of its slots, ascending. A stick has two. */
@@ -149,7 +168,7 @@ export type ConeSlotIndex = {
    * and which optional meshes to mount. `bodies` is one per slot; the number of
    * body *batches* is `bodies.length`.
    */
-  counts: { bodies: number; tips: number; disks: number };
+  counts: { bodies: number; tips: number; balls: number; disks: number };
 };
 
 export function buildConeSlotIndex(
@@ -159,6 +178,7 @@ export function buildConeSlotIndex(
   const bodies: ConeBodyBucket[] = [];
   const bodyByKey = new Map<string, ConeBodyBucket>();
   const tips: ConeSlotRecord[] = [];
+  const balls: ConeSlotRecord[] = [];
   const disks: ConeDiskSlotRecord[] = [];
   const bySupport = new Map<string, number[]>();
   const byPrimitive = new Map<string, number>();
@@ -210,6 +230,7 @@ export function buildConeSlotIndex(
         // The same call the legacy group makes, so an override or an angled
         // standoff resolves to the identical thickness.
         diskThickness: getDiskThicknessForCone(cone),
+        ...(kind === 'sphere' ? ballSlotFields(cone) : {}),
         penetrationMm: cone.profile.penetrationMm ?? 0,
         ...(cone.modelId !== undefined ? { modelId: cone.modelId } : {}),
       };
@@ -225,7 +246,7 @@ export function buildConeSlotIndex(
         // for the cones that created it.
         bodyRatio: bucket.ratio,
         bodyInstance: bucket.records.length,
-        tipInstance: tips.length,
+        tipInstance: kind === 'sphere' ? balls.length : tips.length,
       };
       let record: ConeSlotRecord;
       if (kind === 'disk') {
@@ -237,7 +258,8 @@ export function buildConeSlotIndex(
       }
 
       bucket.records.push(record);
-      tips.push(record);
+      if (kind === 'sphere') balls.push(record);
+      else tips.push(record);
       slots.push(record);
 
       const supportSlots = bySupport.get(supportId);
@@ -252,9 +274,10 @@ export function buildConeSlotIndex(
     slots,
     bodies,
     tips,
+    balls,
     disks,
     bySupport,
     byPrimitive,
-    counts: { bodies: slots.length, tips: tips.length, disks: disks.length },
+    counts: { bodies: slots.length, tips: tips.length, balls: balls.length, disks: disks.length },
   };
 }

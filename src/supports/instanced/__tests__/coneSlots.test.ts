@@ -40,7 +40,7 @@ function sphereProfile(
 ): SupportTipProfile {
   return {
     type: 'sphere',
-    sphereRadiusRatio: 1.5,
+    ballDiameterMm: 0.5,
     contactDiameterMm,
     bodyDiameterMm,
     lengthMm,
@@ -134,7 +134,7 @@ describe('buildConeSlotIndex', () => {
     assert.equal(boundary.slots.length, 0);
   });
 
-  it('numbers the body densely inside its bucket, tips and disks densely across the index', () => {
+  it('numbers the body densely inside its bucket, tips, balls and disks densely across the index', () => {
     const index = buildConeSlotIndex(groups());
 
     assert.deepEqual(
@@ -154,9 +154,14 @@ describe('buildConeSlotIndex', () => {
       [0],
     );
 
+    // A ball tip draws its ball from the finer ball batch, not the tip batch.
     assert.deepEqual(
-      index.tips.map((record) => record.tipInstance),
-      [0, 1, 2, 3],
+      index.tips.map((record) => [record.slot.id, record.tipInstance]),
+      [['cone-1', 0], ['cone-3', 1], ['cone-4', 2]],
+    );
+    assert.deepEqual(
+      index.balls.map((record) => [record.slot.id, record.tipInstance]),
+      [['cone-2', 0]],
     );
     assert.deepEqual(
       index.slots.map((record) => record.diskInstance),
@@ -169,7 +174,7 @@ describe('buildConeSlotIndex', () => {
       ['cone-1', 'cone-4'],
     );
 
-    assert.deepEqual(index.counts, { bodies: 4, tips: 4, disks: 2 });
+    assert.deepEqual(index.counts, { bodies: 4, tips: 3, balls: 1, disks: 2 });
   });
 
   it('keys the body bucket on the quantized ratio but draws it with the first raw ratio', () => {
@@ -224,7 +229,8 @@ describe('buildConeSlotIndex', () => {
       ],
     );
     assert.equal(index.counts.bodies, 3);
-    assert.equal(index.counts.tips, 3);
+    assert.equal(index.counts.tips, 2);
+    assert.equal(index.counts.balls, 1);
     assert.equal(index.counts.disks, 1);
   });
 
@@ -349,10 +355,11 @@ describe('buildConeSlotIndex', () => {
     assert.deepEqual(index.slots, []);
     assert.deepEqual(index.bodies, []);
     assert.deepEqual(index.tips, []);
+    assert.deepEqual(index.balls, []);
     assert.deepEqual(index.disks, []);
     assert.equal(index.bySupport.size, 0);
     assert.equal(index.byPrimitive.size, 0);
-    assert.deepEqual(index.counts, { bodies: 0, tips: 0, disks: 0 });
+    assert.deepEqual(index.counts, { bodies: 0, tips: 0, balls: 0, disks: 0 });
   });
 });
 

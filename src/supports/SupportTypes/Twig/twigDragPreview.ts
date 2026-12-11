@@ -2,8 +2,8 @@ import React from 'react';
 import type { Knot, Leaf, Twig } from '../../types';
 import { subscribeSupportInteractionReset } from '../../interaction/supportInteractionReset';
 import { resolveTwigDiameterAtSegmentT, twigJointDiameterForLocalDiameter } from './twigTaper';
-import { calculateDiskThickness } from '../../SupportPrimitives/ContactDisk/contactDiskUtils';
 import { calculateKnotPositionOnSegmentFromT } from '../../SupportPrimitives/Knot/knotUtils';
+import { getTipStandoff } from '../../SupportPrimitives/ContactCone/tipGeometry';
 
 const EVENT_NAME = 'dragonfruit-twig-drag-preview';
 
@@ -128,8 +128,8 @@ export function computeTwigDragAttachmentUpdates(
             // cone's true length (knot − offset surface) stabilizes.
             let finalLen = Math.max(0.1, len);
             for (let i = 0; i < 3; i++) {
-                const thickness = cone.profile.type === 'disk' && cone.surfaceNormal
-                    ? calculateDiskThickness(cone.surfaceNormal, { x: ax, y: ay, z: az }, cone.profile)
+                const thickness = cone.surfaceNormal
+                    ? getTipStandoff({ normal: { x: ax, y: ay, z: az }, surfaceNormal: cone.surfaceNormal, profile: cone.profile })
                     : 0;
                 const startX = tipX + sn.x * thickness;
                 const startY = tipY + sn.y * thickness;

@@ -3,13 +3,13 @@ import * as THREE from 'three';
 import { Joint, Segment, Stick, Vec3, LimitationCode } from '../../types';
 import type { ContactCone, SupportTipProfile } from '../../SupportPrimitives/ContactCone/types';
 import { getSocketPosition } from '../../SupportPrimitives/ContactCone/contactConeUtils';
-import { calculateDiskThickness } from '../../SupportPrimitives/ContactDisk/contactDiskUtils';
 import { getSettings } from '../../Settings/state';
 import { getJointDiameter } from '../../constants';
 import { isShaftBlocked } from '../../PlacementLogic/CollisionAvoidance';
 import { checkShaftCollision } from '../../PlacementLogic/CollisionUtils';
 import { clampConeAxisDeviationFromSurfaceNormal } from '../../PlacementLogic/ConeAxisPolicy';
 import { v4 as uuidv4 } from 'uuid';
+import { getTipStandoff, withTipType } from '../../SupportPrimitives/ContactCone/tipGeometry';
 
 export interface StickBuildInput {
     modelId: string;
@@ -78,7 +78,7 @@ export function buildStick(input: StickBuildInput): StickBuildResult {
     const tipContactDiameterMm = input.tipContactDiameterMm ?? settings.tip.contactDiameterMm;
     const shaftDiameter = input.shaftDiameterMm ?? settings.shaft.diameterMm;
 
-    const tipProfile: SupportTipProfile = {
+    const tipProfile: SupportTipProfile = withTipType({
         type: 'disk',
         contactDiameterMm: tipContactDiameterMm,
         bodyDiameterMm: settings.tip.bodyDiameterMm,
@@ -87,7 +87,7 @@ export function buildStick(input: StickBuildInput): StickBuildResult {
         diskThicknessMm: settings.tip.diskThicknessMm ?? 0.1,
         maxStandoffMm: settings.tip.maxStandoffMm ?? 1.5,
         standoffAngleThreshold: settings.tip.standoffAngleThreshold ?? Math.PI / 4,
-    };
+    }, settings.tip);
 
     const jointDiameter = getJointDiameter(shaftDiameter);
 
@@ -130,12 +130,8 @@ export function buildStick(input: StickBuildInput): StickBuildResult {
         );
         coneAxisB.set(clampedAxisB.x, clampedAxisB.y, clampedAxisB.z);
 
-        diskThicknessA = tipProfile.type === 'disk'
-            ? calculateDiskThickness(toVec3(surfaceNormalA), toVec3(coneAxisA), tipProfile)
-            : 0;
-        diskThicknessB = tipProfile.type === 'disk'
-            ? calculateDiskThickness(toVec3(surfaceNormalB), toVec3(coneAxisB), tipProfile)
-            : 0;
+        diskThicknessA = getTipStandoff({ normal: toVec3(coneAxisA), surfaceNormal: toVec3(surfaceNormalA), profile: tipProfile });
+        diskThicknessB = getTipStandoff({ normal: toVec3(coneAxisB), surfaceNormal: toVec3(surfaceNormalB), profile: tipProfile });
 
         coneStartA.set(aPos.x, aPos.y, aPos.z).addScaledVector(surfaceNormalA, diskThicknessA);
         coneStartB.set(bPos.x, bPos.y, bPos.z).addScaledVector(surfaceNormalB, diskThicknessB);

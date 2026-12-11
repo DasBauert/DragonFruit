@@ -21,7 +21,7 @@ import {
 } from '../supportTypeRegistry';
 import type { Segment, Vec3 } from '../types';
 import { quantizeToScale } from '@/utils/math';
-import type { ConeBatchSlot, ConeProfileKind } from './coneSlots';
+import { ballSlotFields, type ConeBatchSlot, type ConeProfileKind } from './coneSlots';
 import { SHAFT_STRAIGHT_BATCH_KEY } from './shaftSlotBatch';
 import { shaftTaperRatio } from './shaftSlots';
 
@@ -360,6 +360,14 @@ export function fillConeBatchSlot(
   target.lengthMm = cone.profile.lengthMm;
   target.contactRadius = Math.max(0.001, cone.profile.contactDiameterMm / 2);
   target.diskThickness = getDiskThicknessForCone(cone);
+  if (target.kind === 'sphere') {
+    const ball = ballSlotFields(cone);
+    target.ballRadius = ball.ballRadius;
+    target.ballStandoff = ball.ballStandoff;
+  } else {
+    delete target.ballRadius;
+    delete target.ballStandoff;
+  }
   target.penetrationMm = cone.profile.penetrationMm ?? 0;
   if (modelId !== undefined) target.modelId = modelId;
   else delete target.modelId;

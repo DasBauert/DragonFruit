@@ -32,6 +32,8 @@ import { JOINT_DIAMETER_OFFSET_MM } from '@/supports/constants';
 import { DFIM_HEADER_BYTES, dfimByteLength, mergeIndexedMeshes, writeDfimHeader, type IndexedMeshArrays } from '@/utils/dfim';
 import { indexedMeshFromGeometry, weldExactGeometry } from '@/utils/indexedGeometry';
 import { encodeDfsp, type DfspRecord } from '@/features/slicing/dfsp';
+import { BALL_TIP_SEGMENT_FACTOR, getPrintedBall } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
+import type { ContactCone, ContactSphereProfile, SupportTipProfile } from '@/supports/SupportPrimitives/ContactCone/types';
 
 export type RasterLayerZipExportOptions = {
   models: LoadedModel[];
@@ -782,6 +784,23 @@ function appendContactConePrimitive(
     cone.pos.y - effectiveNormal.y * penetrationMm,
     cone.pos.z - effectiveNormal.z * penetrationMm,
   );
+  if (cone.profile.type === 'sphere') {
+    // A ball tip: the cone grows from the ball's centre, and the ball is what
+    // reaches into the model.
+    const ball = getPrintedBall(cone as ContactCone & { profile: ContactSphereProfile & SupportTipProfile }, penetrationMm, tipScale);
+    start.set(ball.center.x, ball.center.y, ball.center.z);
+    const segments = Math.max(4, Math.floor(radialSegments)) * BALL_TIP_SEGMENT_FACTOR;
+    sink.sphere(ball.center, ball.radius, segments, Math.max(3, Math.floor(segments * 0.75)));
+    if (ball.neck) {
+      sink.frustum(
+        new THREE.Vector3(ball.neck.end.x, ball.neck.end.y, ball.neck.end.z),
+        start,
+        ball.neck.radius,
+        ball.neck.radius,
+        segments,
+      );
+    }
+  }
   const end = new THREE.Vector3(socket.x, socket.y, socket.z);
   sink.frustum(
     start,

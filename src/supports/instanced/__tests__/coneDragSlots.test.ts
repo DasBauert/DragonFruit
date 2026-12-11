@@ -43,7 +43,7 @@ function sphereCone(id: string, pos = at(0, 0, 12)): ContactCone {
       bodyDiameterMm: 1.2,
       lengthMm: 2,
       penetrationMm: 0,
-      sphereRadiusRatio: 1.5,
+      ballDiameterMm: 0.5,
     },
   };
 }

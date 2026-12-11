@@ -7,6 +7,7 @@ import { calculateDiskThickness, getDiskCenter, getDiskRotationInto } from '../S
 import type { InstancedShaft } from '../SupportPrimitives/Shaft/InstancedShaftGroup';
 import type { ProxyModelGeometry } from '../SupportProxyMeshLayer';
 import type { MergedSupportGeometry } from './types';
+import { BALL_TIP_SEGMENT_FACTOR, getTipBallRadius, getTipStandoff } from '../SupportPrimitives/ContactCone/tipGeometry';
 
 /**
  * One model's supports merged into a single world-space geometry.
@@ -56,6 +57,12 @@ const ROOT_ROTATION = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(
 const UNIT_SHAFT = new THREE.CylinderGeometry(0.5, 0.5, 1, SHAFT_RADIAL_SEGMENTS, 1, false);
 const UNIT_CYLINDER = new THREE.CylinderGeometry(1, 1, 1, PRIMITIVE_RADIAL_SEGMENTS);
 const UNIT_SPHERE = new THREE.SphereGeometry(1, SPHERE_WIDTH_SEGMENTS, SPHERE_HEIGHT_SEGMENTS);
+/** Ball tips: one subdivision more than the tip spheres. */
+const UNIT_BALL = new THREE.SphereGeometry(
+    1,
+    SPHERE_WIDTH_SEGMENTS * BALL_TIP_SEGMENT_FACTOR,
+    SPHERE_HEIGHT_SEGMENTS * BALL_TIP_SEGMENT_FACTOR,
+);
 
 /**
  * Frustums whose two radii differ: the taper ratio is the one shape value a
@@ -179,6 +186,8 @@ export function buildMergedSupportGeometry(
     const cylinderIndices = UNIT_CYLINDER.getIndex()!.count;
     const sphereVertices = UNIT_SPHERE.getAttribute('position').count;
     const sphereIndices = UNIT_SPHERE.getIndex()!.count;
+    const ballVertices = UNIT_BALL.getAttribute('position').count;
+    const ballIndices = UNIT_BALL.getIndex()!.count;
 
     // Pass 1: count the exact buffer sizes so the single merged buffer can be
     // allocated once. Filters and geometry kinds decide the counts; no
@@ -197,11 +206,12 @@ export function buildMergedSupportGeometry(
     vertexCount += joints.length * sphereVertices;
     bodyIndexCount += joints.length * sphereIndices;
     for (const cone of cones) {
-        // Body, plus the tip sphere (drawn for every profile) and, for a disk
-        // profile, the contact disk.
-        vertexCount += cylinderVertices + sphereVertices;
+        // Body, plus the tip sphere (drawn for every profile; a ball tip's is
+        // finer) and, for a disk profile, the contact disk.
+        const ball = cone.profile.type === 'sphere';
+        vertexCount += cylinderVertices + (ball ? ballVertices : sphereVertices);
         bodyIndexCount += cylinderIndices;
-        discNoOffsetIndexCount += sphereIndices;
+        discNoOffsetIndexCount += ball ? ballIndices : sphereIndices;
         if (cone.profile.type === 'disk') {
             vertexCount += cylinderVertices;
             discIndexCount += cylinderIndices;
@@ -346,7 +356,7 @@ export function buildMergedSupportGeometry(
     for (const cone of cones) {
         const contactRadius = Math.max(0.001, cone.profile.contactDiameterMm / 2);
         const effectiveSurfaceNormal = cone.surfaceNormal ?? cone.normal;
-        const thickness = diskThicknessForCone(cone);
+        const thickness = getTipStandoff(cone);
         const startX = cone.pos.x + effectiveSurfaceNormal.x * thickness;
         const startY = cone.pos.y + effectiveSurfaceNormal.y * thickness;
         const startZ = cone.pos.z + effectiveSurfaceNormal.z * thickness;
@@ -423,18 +433,18 @@ export function buildMergedSupportGeometry(
     // Group 2: disc-coloured without the polygon offset (cone tip spheres and
     // root plate disks, as the proxy draws them).
     for (const cone of cones) {
-        const contactRadius = Math.max(0.001, cone.profile.contactDiameterMm / 2);
+        const tipRadius = Math.max(0.001, getTipBallRadius(cone.profile, cone.normal));
         const effectiveSurfaceNormal = cone.surfaceNormal ?? cone.normal;
-        const thickness = diskThicknessForCone(cone);
+        const thickness = getTipStandoff(cone);
         writePlaced(
-            UNIT_SPHERE,
+            cone.profile.type === 'sphere' ? UNIT_BALL : UNIT_SPHERE,
             cone.pos.x + effectiveSurfaceNormal.x * thickness,
             cone.pos.y + effectiveSurfaceNormal.y * thickness,
             cone.pos.z + effectiveSurfaceNormal.z * thickness,
             identity,
-            contactRadius,
-            contactRadius,
-            contactRadius,
+            tipRadius,
+            tipRadius,
+            tipRadius,
         );
     }
 

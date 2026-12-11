@@ -24,6 +24,8 @@ import { getBezierPointAtT } from '@/supports/Curves/BezierUtils';
 import { JOINT_DIAMETER_OFFSET_MM } from '@/supports/constants';
 import type { Segment, SupportCollections } from '@/supports/types';
 import { geometryVolumeMm3 } from './modelResinVolume';
+import { getTipBallRadius } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
+import type { SupportTipProfile } from '@/supports/SupportPrimitives/ContactCone/types';
 
 export interface SupportAndRaftResinInput {
   supportState: SupportCollections;
@@ -117,7 +119,14 @@ export function computeSupportAndRaftResinMl({
       diskMm3 = cylinderVolumeMm3(contactRadius, Math.max(0, diskThickness));
     }
 
-    return mm3ToMl(coneMm3 + diskMm3);
+    // A ball tip adds the half of the ball the cone body does not already fill.
+    let ballMm3 = 0;
+    if (cone.profile.type === 'sphere') {
+      const ballRadius = getTipBallRadius(cone.profile as SupportTipProfile, cone.normal);
+      ballMm3 = (2 / 3) * Math.PI * ballRadius ** 3;
+    }
+
+    return mm3ToMl(coneMm3 + diskMm3 + ballMm3);
   };
 
   /**

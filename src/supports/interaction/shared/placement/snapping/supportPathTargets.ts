@@ -3,8 +3,8 @@ import type { Segment, SupportState, Vec3, Brace, Knot } from '../../../../types
 import { getPlacementSurface, knotHostId, spanKnotHostType, SUPPORT_TYPES, typeIdForCollection, type SupportCollectionKey, type SupportTypeId } from '../../../../supportTypeRegistry';
 import { getFinalSocketPosition } from '../../../../SupportPrimitives/ContactCone';
 import type { ContactCone } from '../../../../SupportPrimitives/ContactCone/types';
-import { calculateDiskThickness } from '../../../../SupportPrimitives/ContactDisk/contactDiskUtils';
 import { JOINT_DIAMETER_OFFSET_MM } from '../../../../constants';
+import { getTipStandoff } from '../../../../SupportPrimitives/ContactCone/tipGeometry';
 
 type PlacementSurface = 'interior' | 'exterior';
 
@@ -350,10 +350,7 @@ export function buildLeafConeSnapMeta(leaves: SupportState['leaves']): Map<strin
         const coneAxis = normalizeVec3(cone.normal);
         const surfaceNormal = normalizeVec3(cone.surfaceNormal ?? cone.normal);
 
-        let offset = 0;
-        if (profile.type === 'disk') {
-            offset = cone.diskLengthOverride ?? calculateDiskThickness(cone.surfaceNormal ?? cone.normal, cone.normal, profile);
-        }
+        const offset = getTipStandoff(cone);
 
         const startPos = {
             x: cone.pos.x + surfaceNormal.x * offset,

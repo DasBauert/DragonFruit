@@ -29,6 +29,7 @@ import { buildConeSlotIndex, type ConeSlotGroup, type ConeSlotIndex } from '../c
 import {
   CONE_DISK_BATCH_KEY,
   CONE_DISK_PRIMITIVE_DATA,
+  CONE_BALL_BATCH_KEY,
   CONE_TIP_BATCH_KEY,
   applyConeSlotStateChanges,
   computeConeSlotStates,
@@ -68,7 +69,7 @@ function sphereProfile(
 ): SupportTipProfile {
   return {
     type: 'sphere',
-    sphereRadiusRatio: 1.5,
+    ballDiameterMm: 0.5,
     contactDiameterMm,
     bodyDiameterMm,
     lengthMm,
@@ -123,6 +124,7 @@ function batchesFor(index: ConeSlotIndex, capacity = 1): Map<string, SupportInst
   const batches = new Map<string, SupportInstanceBatch>();
   for (const bucket of index.bodies) batches.set(bucket.key, batchFor(capacity));
   if (index.tips.length > 0) batches.set(CONE_TIP_BATCH_KEY, batchFor(capacity));
+  if (index.balls.length > 0) batches.set(CONE_BALL_BATCH_KEY, batchFor(capacity));
   if (index.disks.length > 0) batches.set(CONE_DISK_BATCH_KEY, batchFor(capacity));
   return batches;
 }
@@ -196,7 +198,7 @@ function lengthScale(batch: SupportInstanceBatch, instance: number): number {
   return new THREE.Vector3().setFromMatrixColumn(matrixAt(batch, instance), 1).length();
 }
 
-test('writeAllConeSlots fills one body bucket, the tip batch and the disk batch in producer order', () => {
+test('writeAllConeSlots fills one body bucket, the tip, ball and disk batches in producer order', () => {
   const index = buildConeSlotIndex(groups());
   const batches = batchesFor(index);
 
@@ -204,10 +206,12 @@ test('writeAllConeSlots fills one body bucket, the tip batch and the disk batch 
 
   const body = batches.get('3.1')!;
   const tips = batches.get(CONE_TIP_BATCH_KEY)!;
+  const balls = batches.get(CONE_BALL_BATCH_KEY)!;
   const disks = batches.get(CONE_DISK_BATCH_KEY)!;
   assert.equal(body.count, 3);
   assert.equal(body.geometry.instanceCount, 3);
-  assert.equal(tips.count, 3);
+  assert.equal(tips.count, 2);
+  assert.equal(balls.count, 1);
   assert.equal(disks.count, 2);
 
   // Body instances are dense inside the bucket, and each record's tip instance
@@ -215,13 +219,14 @@ test('writeAllConeSlots fills one body bucket, the tip batch and the disk batch 
   // primitive it owns.
   assert.deepEqual(new Set(index.slots.map((record) => record.bodyInstance)).size, 3);
   for (const record of index.slots) {
-    const offset = record.slot.kind === 'disk' ? record.slot.diskThickness : 0;
-    assertPoint(new THREE.Vector3().setFromMatrixPosition(matrixAt(tips, record.tipInstance)), {
+    const offset = record.slot.kind === 'disk' ? record.slot.diskThickness : (record.slot.ballStandoff ?? 0);
+    const tipBatch = record.kind === 'sphere' ? balls : tips;
+    assertPoint(new THREE.Vector3().setFromMatrixPosition(matrixAt(tipBatch, record.tipInstance)), {
       x: record.slot.pos.x + record.slot.surfaceNormal.x * offset,
       y: record.slot.pos.y + record.slot.surfaceNormal.y * offset,
       z: record.slot.pos.z + record.slot.surfaceNormal.z * offset,
     });
-    assert.ok(closeTo(radialScale(tips, record.tipInstance), record.slot.contactRadius));
+    assert.ok(closeTo(radialScale(tipBatch, record.tipInstance), record.slot.ballRadius ?? record.slot.contactRadius));
   }
 });
 
@@ -233,7 +238,7 @@ test('the body matrix spans start to socket, from the template’s +y to its −
 
   for (const record of index.slots) {
     const { slot } = record;
-    const offset = slot.kind === 'disk' ? slot.diskThickness : 0;
+    const offset = slot.kind === 'disk' ? slot.diskThickness : (slot.ballStandoff ?? 0);
     const start = {
       x: slot.pos.x + slot.surfaceNormal.x * offset,
       y: slot.pos.y + slot.surfaceNormal.y * offset,
@@ -279,15 +284,18 @@ test('the body rotation is exactly the legacy cone quaternion', () => {
   }
 });
 
-test('the tip is the contact point, unrotated, at the contact radius', () => {
+test('the tip sits where the body starts, unrotated, at the tip radius', () => {
   const index = buildConeSlotIndex(groups());
   const batches = batchesFor(index);
   writeAllConeSlots(index, batches, penetrationOf);
-  const tips = batches.get(CONE_TIP_BATCH_KEY)!;
 
-  for (const record of index.tips) {
+  // A ball tip's ball is written the same way, into the ball batch.
+  for (const [tips, record] of [
+    ...index.tips.map((record) => [batches.get(CONE_TIP_BATCH_KEY)!, record] as const),
+    ...index.balls.map((record) => [batches.get(CONE_BALL_BATCH_KEY)!, record] as const),
+  ]) {
     const { slot } = record;
-    const offset = slot.kind === 'disk' ? slot.diskThickness : 0;
+    const offset = slot.kind === 'disk' ? slot.diskThickness : (slot.ballStandoff ?? 0);
     const matrix = matrixAt(tips, record.tipInstance);
 
     assertPoint(new THREE.Vector3().setFromMatrixPosition(matrix), {
@@ -302,7 +310,7 @@ test('the tip is the contact point, unrotated, at the contact radius', () => {
         1e-6,
       ),
     );
-    assert.ok(closeTo(radialScale(tips, record.tipInstance), slot.contactRadius));
+    assert.ok(closeTo(radialScale(tips, record.tipInstance), slot.ballRadius ?? slot.contactRadius));
     assert.equal(ratioOf(tips, record.tipInstance), 1);
   }
 });
@@ -365,12 +373,13 @@ test('the data words carry the cone type, the profile and the nib’s disk shade
   const tips = batches.get(CONE_TIP_BATCH_KEY)!;
   const disks = batches.get(CONE_DISK_BATCH_KEY)!;
 
+  const balls = batches.get(CONE_BALL_BATCH_KEY)!;
   const profileCode = { disk: INSTANCE_PROFILE_DISK, sphere: INSTANCE_PROFILE_SPHERE, legacy: INSTANCE_PROFILE_LEGACY };
 
   for (const record of index.slots) {
     for (const word of [
       dataOf(body, record.bodyInstance),
-      dataOf(tips, record.tipInstance),
+      dataOf(record.kind === 'sphere' ? balls : tips, record.tipInstance),
     ]) {
       assert.equal(readType(word), INSTANCE_TYPE_CONE);
       assert.equal(readProfile(word), profileCode[record.kind]);
@@ -562,8 +571,8 @@ test('a batch the index no longer names is emptied, never left drawing the old l
   const diskBatch = batches.get(CONE_DISK_BATCH_KEY)!;
   assert.equal(diskBatch.count, 2);
 
-  // An index with no disk-profile cone at all empties the nib batch; the body
-  // bucket and the tips stay.
+  // An index with no disk-profile cone at all empties the nib batch, and one with
+  // only ball tips the tip batch; the body bucket and the balls stay.
   const spheresOnly = buildConeSlotIndex([
     {
       color: '#a1a1a1',
@@ -573,7 +582,8 @@ test('a batch the index no longer names is emptied, never left drawing the old l
   writeAllConeSlots(spheresOnly, batches, penetrationOf);
   assert.equal(diskBatch.count, 0);
   assert.equal(batches.get('3.1')!.count, 1);
-  assert.equal(batches.get(CONE_TIP_BATCH_KEY)!.count, 1);
+  assert.equal(batches.get(CONE_TIP_BATCH_KEY)!.count, 0);
+  assert.equal(batches.get(CONE_BALL_BATCH_KEY)!.count, 1);
 });
 
 test('a batch the index does not name is a loud failure, not a silent skip', () => {

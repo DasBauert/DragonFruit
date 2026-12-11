@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { buildTrunkData } from '@/supports/SupportTypes/Trunk/trunkBuilder';
 import { resolveConeAxisPolicy } from '@/supports/PlacementLogic/ConeAxisPolicy';
 import type { SupportTipProfile } from '@/supports/SupportPrimitives/ContactCone/types';
-import { calculateDiskThickness } from '@/supports/SupportPrimitives/ContactDisk/contactDiskUtils';
+import { getTipStandoff, withTipType } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
 
 interface GridPreviewProps {
     settings: any;
@@ -22,7 +22,7 @@ export function buildGridPreviewSupports({ settings, liveConfig }: GridPreviewPr
     const nz = Math.sin(angleRad);
     const tipNormal = { x: -nx, y: 0, z: -nz };
 
-    const tipProfile: SupportTipProfile = {
+    const tipProfile: SupportTipProfile = withTipType({
         type: 'disk',
         contactDiameterMm: 0.35, // Reduced tip size for sharper look
         bodyDiameterMm: 1.0,     // Standard body size (matches 1.0mm shaft)
@@ -31,7 +31,7 @@ export function buildGridPreviewSupports({ settings, liveConfig }: GridPreviewPr
         diskThicknessMm: 0.1,
         maxStandoffMm: 1.5,
         standoffAngleThreshold: Math.PI / 4,
-    };
+    }, settings.tip);
 
     const coneAngleMode = settings.tip.coneAngleMode ?? 'normal';
     const adaptiveConeAngleOffsetDeg = settings.tip.adaptiveConeAngleOffsetDeg ?? 30;
@@ -42,7 +42,7 @@ export function buildGridPreviewSupports({ settings, liveConfig }: GridPreviewPr
         adaptiveConeAngleOffsetDeg,
     });
 
-    const diskThickness = calculateDiskThickness(tipNormal, coneAxis, tipProfile);
+    const diskThickness = getTipStandoff({ normal: coneAxis, surfaceNormal: tipNormal, profile: tipProfile });
     const tipX = -(tipNormal.x * diskThickness + coneAxis.x * tipProfile.lengthMm);
 
     // We want a fixed "look" for the grid supports, independent of the actual support settings

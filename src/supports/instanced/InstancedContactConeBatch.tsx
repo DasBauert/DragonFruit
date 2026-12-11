@@ -14,6 +14,7 @@ import {
   applyConeSlotStateChanges,
   computeConeSlotStates,
   CONE_DISK_BATCH_KEY,
+  CONE_BALL_BATCH_KEY,
   CONE_TIP_BATCH_KEY,
   coneStartPoint,
   diffConeSlotStates,
@@ -23,6 +24,7 @@ import {
 import { useContactPenetrationResolver } from './contactPenetration';
 import type { ConeBatchSlot, ConeSlotIndex, ConeSlotRecord } from './coneSlots';
 import { getDiskCenter } from '../SupportPrimitives/ContactDisk/contactDiskUtils';
+import { BALL_TIP_SEGMENT_FACTOR } from '../SupportPrimitives/ContactCone/tipGeometry';
 import { createInstancedStandardMaterial, syncInstancedStandardMaterialState } from './instancedStandardMaterial';
 import { SupportInstanceBatch } from './supportInstanceBatch';
 
@@ -33,6 +35,9 @@ const INSTANCED_CONTACT_CONE_PROGRAM_KEY = 'df-instanced-contact-cone';
 const CONE_RADIAL_SEGMENTS = 10;
 const TIP_WIDTH_SEGMENTS = 8;
 const TIP_HEIGHT_SEGMENTS = 6;
+/** Ball tips: one subdivision more than the tip ball (`BALL_TIP_SEGMENT_FACTOR`). */
+const BALL_WIDTH_SEGMENTS = TIP_WIDTH_SEGMENTS * BALL_TIP_SEGMENT_FACTOR;
+const BALL_HEIGHT_SEGMENTS = TIP_HEIGHT_SEGMENTS * BALL_TIP_SEGMENT_FACTOR;
 
 /**
  * Half-length of the segment a tip ball is indexed as. Same trick as the joint
@@ -81,6 +86,7 @@ type ConeBatchResource = {
 
 type ConeBatchStructure = {
   tips: ConeBatchResource;
+  balls: ConeBatchResource;
   disks: ConeBatchResource;
   bodies: ReadonlyMap<string, ConeBatchResource>;
 };
@@ -190,7 +196,7 @@ function ConeBodyMesh({
           y: start.y + slot.normal.y * TIP_SEGMENT_EPSILON,
           z: start.z + slot.normal.z * TIP_SEGMENT_EPSILON,
         },
-        radius: slot.contactRadius,
+        radius: slot.ballRadius ?? slot.contactRadius,
       });
 
       if (record.kind === 'disk') {
@@ -339,6 +345,7 @@ export function InstancedContactConeBatch({
   // The count this batch first saw is only a capacity hint: growth reallocates
   // the attributes in place, so the mesh never depends on it again.
   const initialTipCapacityRef = useRef(index.tips.length);
+  const initialBallCapacityRef = useRef(index.balls.length);
   const initialDiskCapacityRef = useRef(index.disks.length);
 
   /**
@@ -362,6 +369,11 @@ export function InstancedContactConeBatch({
         tips: createConeBatchResource(
           new THREE.SphereGeometry(1, TIP_WIDTH_SEGMENTS, TIP_HEIGHT_SEGMENTS),
           initialTipCapacityRef.current,
+          1,
+        ),
+        balls: createConeBatchResource(
+          new THREE.SphereGeometry(1, BALL_WIDTH_SEGMENTS, BALL_HEIGHT_SEGMENTS),
+          initialBallCapacityRef.current,
           1,
         ),
         disks: createConeBatchResource(
@@ -415,6 +427,7 @@ export function InstancedContactConeBatch({
     const current = structureRef.current;
     if (!current) return;
     disposeConeBatchResource(current.tips);
+    disposeConeBatchResource(current.balls);
     disposeConeBatchResource(current.disks);
     for (const resource of current.bodies.values()) disposeConeBatchResource(resource);
     structureRef.current = null;
@@ -431,6 +444,7 @@ export function InstancedContactConeBatch({
       opacity,
     };
     syncInstancedStandardMaterialState(structure.tips.material, state);
+    syncInstancedStandardMaterialState(structure.balls.material, state);
     syncInstancedStandardMaterialState(structure.disks.material, state);
     for (const resource of structure.bodies.values()) {
       syncInstancedStandardMaterialState(resource.material, state);
@@ -444,6 +458,7 @@ export function InstancedContactConeBatch({
     if (!structure) return null;
     const map = new Map<string, SupportInstanceBatch>();
     map.set(CONE_TIP_BATCH_KEY, structure.tips.batch);
+    map.set(CONE_BALL_BATCH_KEY, structure.balls.batch);
     map.set(CONE_DISK_BATCH_KEY, structure.disks.batch);
     for (const [key, resource] of structure.bodies) map.set(key, resource.batch);
     return map;
@@ -454,7 +469,7 @@ export function InstancedContactConeBatch({
   // may run: a bucket the slot list just gained has no batch yet, and one it just
   // dropped has been disposed.
   const batchesReady = !!batches
-    && batches.size === index.bodies.length + 2
+    && batches.size === index.bodies.length + 3
     && index.bodies.every((bucket) => batches.has(bucket.key));
 
   // A new slot list — or a changed material profile, which moves every nib — is
@@ -505,6 +520,11 @@ export function InstancedContactConeBatch({
       <ConePrimitiveMesh
         resource={structure.tips}
         instanceCount={index.tips.length}
+        renderOrder={renderOrder}
+      />
+      <ConePrimitiveMesh
+        resource={structure.balls}
+        instanceCount={index.balls.length}
         renderOrder={renderOrder}
       />
       <ConePrimitiveMesh

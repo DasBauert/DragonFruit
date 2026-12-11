@@ -8,6 +8,7 @@ import { calculateDiskThickness, getDiskCenter, getDiskRotation } from '@/suppor
 import { RaftSettings } from '@/supports/Rafts/Crenelated/RaftTypes';
 import { JOINT_DIAMETER_OFFSET_MM } from '@/supports/constants';
 import { taperWidthAlong } from '@/supports/SupportPrimitives/Shaft/shaftTaperGeometry';
+import { BALL_TIP_SEGMENT_FACTOR, getPrintedBall } from '@/supports/SupportPrimitives/ContactCone/tipGeometry';
 
 /**
  * SupportGeometryGenerator
@@ -286,7 +287,10 @@ export class SupportGeometryGenerator {
     const primitiveThickness = profile.type === 'disk'
       ? (coneData.diskLengthOverride ?? calculateDiskThickness(effectiveSurfaceNormal, coneData.normal, profile))
       : 0;
-    const coneStartPos = {
+    // A ball tip's cone grows from the ball's centre, and the ball is what
+    // reaches into the model, so the penetration shift below does not apply.
+    const ball = profile.type === 'sphere' ? getPrintedBall({ ...coneData, profile }, penetrationMm) : null;
+    const coneStartPos = ball ? ball.center : {
       x: coneData.pos.x + effectiveSurfaceNormal.x * primitiveThickness - effectiveSurfaceNormal.x * penetrationMm,
       y: coneData.pos.y + effectiveSurfaceNormal.y * primitiveThickness - effectiveSurfaceNormal.y * penetrationMm,
       z: coneData.pos.z + effectiveSurfaceNormal.z * primitiveThickness - effectiveSurfaceNormal.z * penetrationMm,
@@ -308,10 +312,25 @@ export class SupportGeometryGenerator {
     group.add(coneMesh);
 
     // 3. Cone-start sphere (matches the live ContactConeRenderer)
-    const sphereGeom = new THREE.SphereGeometry(contactRadius, 16, 12);
+    const sphereGeom = ball
+        ? new THREE.SphereGeometry(ball.radius, 16 * BALL_TIP_SEGMENT_FACTOR, 12 * BALL_TIP_SEGMENT_FACTOR)
+        : new THREE.SphereGeometry(contactRadius, 16, 12);
     const sphereMesh = new THREE.Mesh(sphereGeom);
     sphereMesh.position.set(coneStartPos.x, coneStartPos.y, coneStartPos.z);
     group.add(sphereMesh);
+
+    // A ball that does not reach the tip offset gets a neck into the model.
+    if (ball?.neck) {
+      const neckEnd = new THREE.Vector3(ball.neck.end.x, ball.neck.end.y, ball.neck.end.z);
+      const neckStart = new THREE.Vector3(coneStartPos.x, coneStartPos.y, coneStartPos.z);
+      const neckLength = neckStart.distanceTo(neckEnd);
+      if (neckLength > 1e-6) {
+        const neckMesh = new THREE.Mesh(new THREE.CylinderGeometry(ball.neck.radius, ball.neck.radius, neckLength, 16));
+        neckMesh.position.copy(neckStart).add(neckEnd).multiplyScalar(0.5);
+        neckMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), neckEnd.clone().sub(neckStart).normalize());
+        group.add(neckMesh);
+      }
+    }
 
     return group;
   }
