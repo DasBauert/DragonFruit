@@ -3,6 +3,7 @@
 mod cancel_tokens;
 mod file_writer;
 mod file_writer_ipc;
+mod full_resolution_source;
 mod mesh_export;
 mod mesh_minima;
 mod mesh_repair;
@@ -3983,6 +3984,7 @@ fn main() {
             mesh_resident::mesh_store_transform,
             mesh_resident::mesh_store_reweld_exact,
             mesh_resident::mesh_scene_finalize,
+            full_resolution_source::mesh_load_full_resolution,
             mesh_resident::mesh_store_bbox,
             mesh_resident::mesh_store_hash,
             mesh_resident::mesh_slice_assembly_max_z,

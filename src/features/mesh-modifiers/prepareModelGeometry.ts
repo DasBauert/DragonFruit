@@ -25,6 +25,7 @@ import {
   openNativeMeshClient,
 } from '@/utils/nativeMeshStore';
 import { ensureResidentMesh, forgetResidentMesh } from '@/utils/residentMesh';
+import { fullResolutionMeshForOutput } from './fullResolutionSource';
 import { loadTauriCore, type TauriCoreModule } from '@/utils/tauriMeshBridge';
 
 /**
@@ -392,6 +393,39 @@ export async function prepareResidentModelsForOutput(
     return uploaded;
   };
 
+  /**
+   * The model's source file at full resolution in place of its reduced preview (the
+   * full-resolution-output experiment), hollowing still to bake included through the
+   * preview's cavity. `null` keeps the preview.
+   */
+  const fullResolutionPart = async (model: LoadedModel, previewId: string): Promise<ResidentOutputPart | null> => {
+    // Per-body tanks slice the preview's bodies, which the source file does not split.
+    if ((model.splitBodies?.length ?? 0) > 1) return null;
+    const hollowing = modifiersToBake(model)?.hollowing ?? null;
+    const cavityToBake = hollowing
+      ? async () => {
+        // An open face cuts the shell, which the source file would not show.
+        if (hollowing.mode === 'shell_open_face') return null;
+        const hollowed = await hollowStoredMesh(core, previewId, buildSliceHollowOptions(model, hollowing), { cavity: true });
+        await dropNativeMeshes(core, [hollowed.meshId]).catch(() => undefined);
+        return hollowed.cavity ?? null;
+      }
+      : undefined;
+    const full = await fullResolutionMeshForOutput(core, model, cavityToBake);
+    if (!full) return null;
+    temporary.push(full.meshId);
+    await leaseOrThrow([full.meshId]);
+    // All of it is model: the preview's classification counts the preview's triangles.
+    const meshDefects = model.geometry.meshDefects
+      ? { ...model.geometry.meshDefects, nativeRepairReport: undefined }
+      : undefined;
+    return {
+      model: { ...model, isSupportGeometry: false, polygonCount: full.triangleCount, geometry: { ...model.geometry, meshDefects } },
+      meshId: full.meshId,
+      triangleCount: full.triangleCount,
+    };
+  };
+
   const bakedPart = async (part: ResidentOutputPart): Promise<ResidentOutputPart | null> => {
     const bake = modifiersToBake(part.model);
     if (!bake) return null;
@@ -411,6 +445,12 @@ export async function prepareResidentModelsForOutput(
       const triangleCount = geometryTriangleCount(geometry);
       const meshId = await leasedModelMesh(geometry);
       const splitAt = classifiedSplitAt(model, triangleCount);
+      const full = splitAt === 0 ? await fullResolutionPart(model, meshId) : null;
+      if (full) {
+        if (modifiersToBake(model)) modifiedModelCount += 1;
+        parts.push(full);
+        continue;
+      }
       let pieces: ResidentOutputPart[] = [{ model, meshId, triangleCount }];
       if (splitAt > 0) {
         const sections = await extractResidentSections(core, meshId, splitAt, triangleCount);

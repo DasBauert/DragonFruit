@@ -189,6 +189,19 @@ part's world vertices: STL facet by facet, 3MF with each vertex once.
 | --- | --- | --- |
 | `export_mesh_file(partsJson, destPath, format)` | the parts' ids; any missing ones fail with `mesh-store/missing` | `destPath` |
 
+**Full-resolution output** (the `full-resolution-output` experiment, off by default) writes and
+slices an oversized STL from its source file. Such a file keeps only its decimated preview
+resident (`stl_preview`), so an export or a slice that wants the full mesh asks for it and drops
+it once it has read it: the full mesh is never kept between outputs. In the slice it is leased
+like the other parts, and it is all model section.
+`src/features/mesh-modifiers/fullResolutionSource.ts` decides whether a model still traces to its
+file (a geometry changed only by hollowing and hole punching), and otherwise the preview is
+output as before, as it is when the file cannot be used.
+
+| Command | Input | Result |
+| --- | --- | --- |
+| `mesh_load_full_resolution({ request: { path, triangleCount, translation, cavityMeshId, punches, clientId } })` | the binary STL at `path`, refused unless it still holds the `triangleCount` triangles it had at import; `cavityMeshId`, left as it was | `{ meshId, triangleCount }`: the file moved by `translation` (the import's centring, so it sits where the preview does), the cavity added after it, and the `punches` cut with `punch_cylinders`, each hole's `start` normalised to the full mesh's bounds. Fails rather than return a hole uncut. |
+
 **Import and the AO bake** run on resident meshes. The native loader keeps each body it
 parses as an `Indexed` entry of the caller's client and reports the ids; prep (classify,
 repair, centring) runs on those ids, and the frontend reads only the final mesh back, with

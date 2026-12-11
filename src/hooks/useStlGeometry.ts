@@ -17,6 +17,7 @@ import { dropNativeMeshes, openNativeMeshClient } from '@/utils/nativeMeshStore'
 import { geometryFromResident, withResidentMesh } from '@/utils/residentMesh';
 import { accelerateGeometry } from '@/utils/bvh';
 import { logToNativeFile } from '@/utils/nativeLog';
+import type { MeshSourcePunch } from '@/features/mesh-modifiers/fullResolutionSource';
 import {
   extractTriangleRange,
   geometryFromIndexedMesh,
@@ -92,6 +93,22 @@ export type GeometryWithBounds = {
   nativePreview?: {
     originalTriangleCount: number;
     previewTriangleCount: number;
+    /**
+     * The translation the import's centring gave the preview (`mesh_scene_finalize`), so
+     * full-resolution output places the source file's triangles exactly where the preview
+     * sits. Set only by a fresh STL import of a model-only file.
+     */
+    sourceOffset?: [number, number, number];
+    /** The geometry (and its `position.version`) this link was stamped for: a
+     *  swapped or edited geometry no longer stands for the source file. */
+    sourceGeometryUuid?: string;
+    sourcePositionVersion?: number;
+    /** The geometry is the preview hollowed: outer shell plus an applied cavity. */
+    withCavity?: boolean;
+    /** The bbox centre the applied cavity was persisted around (see the hollow apply). */
+    cavityCenter?: [number, number, number];
+    /** Holes baked into the geometry, to replay on the full-resolution mesh. */
+    punches?: MeshSourcePunch[];
   };
 };
 
@@ -179,6 +196,8 @@ export interface ProcessGeometryOptions {
   _isNativePreview?: boolean;
   /** Model section boundary the native loader reported for a preview. @internal */
   _nativeModelTriangleCount?: number;
+  /** Hears the translation the native centring applied (`mesh_scene_finalize`). @internal */
+  _onSceneTranslation?: (translation: [number, number, number]) => void;
   /** Skip classification/repair in Tauri when loading a pre-repaired mesh */
   skipClassification?: boolean;
   /**
@@ -633,6 +652,7 @@ async function prepareResident(
       { meshId: current, center: Boolean(options.center) },
     );
     advance(finalized.meshId);
+    options._onSceneTranslation?.(finalized.translation);
     geometry = await geometryFromResident(core, current);
   } catch (error) {
     if (ownsCurrent) dropResident(core, [current]);
@@ -1209,17 +1229,30 @@ export async function loadStlGeometry(fileUrl: string, options: ProcessGeometryO
     // than running the same pass again.
     const load = await loadStlViaTauri(core, options.filePath, wantsLoaderClassification(options));
     const triangles = residentTriangleCount(load);
+    let sceneTranslation: [number, number, number] | null = null;
     const processed = await processResidentMesh(core, load.bodies.map((body) => body.meshId), residentPrepSource(load), {
       ...options,
       _isNativePreview: load.isPreview,
       _nativeModelTriangleCount: load.modelTriangleCount ?? undefined,
+      _onSceneTranslation: (translation) => { sceneTranslation = translation; },
       bakedClassification: load.report ?? undefined,
       ...(load.isPreview ? { nativeProcessingMode: 'none' as const } : {}),
     });
     if (load.isPreview) {
+      // A preview with a support section would need that split redone on the full
+      // mesh, so only a model-only source is linked to its file.
+      const linksSourceFile = sceneTranslation !== null
+        && (load.modelTriangleCount == null || load.modelTriangleCount >= triangles);
       processed.nativePreview = {
         originalTriangleCount: load.originalTriangleCount,
         previewTriangleCount: triangles,
+        ...(linksSourceFile && sceneTranslation
+          ? {
+              sourceOffset: sceneTranslation,
+              sourceGeometryUuid: processed.geometry.uuid,
+              sourcePositionVersion: (processed.geometry.getAttribute('position') as THREE.BufferAttribute).version,
+            }
+          : {}),
       };
     }
     return processed;

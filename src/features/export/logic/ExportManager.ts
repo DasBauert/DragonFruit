@@ -5,6 +5,7 @@ import type { ModelMeshModifiers } from '@/features/mesh-modifiers/types';
 import type { MeshHealthReport } from '@/utils/meshRepair';
 import { reportAddressesTriangleSoup } from '@/features/scene/voxl/classification';
 import { resolveModelMeshModifiers } from '@/features/mesh-modifiers/meshModifierStore';
+import { describeFullResolutionLink, fullResolutionMeshForOutput, isFullResolutionOutputEnabled, logFullResolution, resolveFullResolutionSource } from '@/features/mesh-modifiers/fullResolutionSource';
 import { KNOWN_SOURCE_EXTENSION_STRIP_RE } from '@/features/plugins/pluginFileTypeExtensions';
 import { getProfileStoreSnapshot } from '@/features/profiles/profileStore';
 import { buildSupportExportFromStores, serializeVoxlDocumentV2, serializeVoxlDocumentV2Streaming, VoxlSizeLimitError, VoxlSourceChangedError, VoxlUnchangedError, type PrecompressedChunk, type VoxlChunkCache, type VoxlChunkReportEntry, type VoxlFileRange, type VoxlPrinterBundle } from '@/features/scene/voxl';
@@ -41,9 +42,18 @@ export interface ExportOptions {
   embedOriginalMesh?: boolean;
 }
 
-/** A part of the scene for the native exporter, before its upload. */
+/**
+ * `userData` key on an export mesh whose model is the reduced preview of an on-disk STL
+ * (see `ExportManager.tagFullResolutionSource`).
+ */
+const FULL_RESOLUTION_MODEL_KEY = 'dfFullResolutionModel';
+
+/**
+ * A part of the scene for the native exporter, before its upload. A resident part with
+ * `fullResolutionOf` is written from that model's source file when it can be.
+ */
 export type NativeExportScenePart =
-  | { kind: 'resident'; geometry: THREE.BufferGeometry; matrix: number[] }
+  | { kind: 'resident'; geometry: THREE.BufferGeometry; matrix: number[]; fullResolutionOf?: LoadedModel }
   | { kind: 'inline'; dfim: Uint8Array };
 
 export interface ExportSceneContext {
@@ -494,7 +504,13 @@ export class ExportManager {
         if (!(node instanceof THREE.Mesh) || node instanceof THREE.InstancedMesh) return;
         if (!(node.geometry instanceof THREE.BufferGeometry) || !node.geometry.getAttribute('position')) return;
         if (this.isMaterialHitbox(node.material)) return;
-        parts.push({ kind: 'resident', geometry: node.geometry, matrix: node.matrixWorld.toArray() });
+        const fullResolutionOf = node.userData[FULL_RESOLUTION_MODEL_KEY] as LoadedModel | undefined;
+        parts.push({
+          kind: 'resident',
+          geometry: node.geometry,
+          matrix: node.matrixWorld.toArray(),
+          ...(fullResolutionOf ? { fullResolutionOf } : {}),
+        });
       });
     }
     flush();
@@ -502,7 +518,26 @@ export class ExportManager {
     return parts;
   }
 
-  /** Writes the scene with the native exporter: models by their resident ids, the rest uploaded. */
+  /**
+   * Marks `mesh` for the native exporter to write from the model's source file, when the
+   * model is the reduced preview of an oversized STL import changed only by hollowing and
+   * hole punching. A model edited any other way keeps exporting what is on screen, and so
+   * does every model while the `full-resolution-output` experiment is off.
+   */
+  public static tagFullResolutionSource(mesh: THREE.Mesh, model: LoadedModel): void {
+    if (!isFullResolutionOutputEnabled()) return;
+    if (model.geometry.nativePreview) {
+      logFullResolution(`export "${model.name}": ${describeFullResolutionLink(model)}`);
+    }
+    if (resolveFullResolutionSource(model)) mesh.userData[FULL_RESOLUTION_MODEL_KEY] = model;
+  }
+
+  /**
+   * Writes the scene with the native exporter: models by their resident ids, the rest
+   * uploaded. A model tagged by `tagFullResolutionSource` is written from its source file
+   * at full resolution, built for this export and dropped after it; where that fails, its
+   * preview is written as before.
+   */
   private static async exportNativeMeshFile(
     objects: THREE.Object3D[],
     modelObject: THREE.Object3D | null,
@@ -515,12 +550,16 @@ export class ExportManager {
     const models = parts.flatMap((part) => (part.kind === 'resident' ? [part.geometry] : []));
     await withResidentMeshes(core, models, async (meshIds) => {
       const inlineIds: string[] = [];
+      const fullResolutionIds: string[] = [];
       try {
         const sent: NativeExportPart[] = [];
         let model = 0;
         for (const part of parts) {
           if (part.kind === 'resident') {
-            sent.push({ kind: 'resident', meshId: meshIds[model++], matrix: part.matrix });
+            const previewId = meshIds[model++];
+            const full = part.fullResolutionOf ? await fullResolutionMeshForOutput(core, part.fullResolutionOf) : null;
+            if (full) fullResolutionIds.push(full.meshId);
+            sent.push({ kind: 'resident', meshId: full?.meshId ?? previewId, matrix: part.matrix });
           } else {
             const meshId = await putNativeDfim(core, part.dfim);
             inlineIds.push(meshId);
@@ -531,6 +570,7 @@ export class ExportManager {
       } finally {
         // The export drops the inline parts it read; this lets go of any a failure left.
         await dropNativeMeshes(core, inlineIds).catch(() => undefined);
+        await dropNativeMeshes(core, fullResolutionIds).catch(() => undefined);
       }
     });
   }

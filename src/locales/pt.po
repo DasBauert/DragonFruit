@@ -1349,7 +1349,7 @@ msgstr "Automático"
 msgid "Automatic backups"
 msgstr "Backups automáticos"
 
-#: src/features/experiments/experimentMessages.ts:27
+#: src/features/experiments/experimentMessages.ts:28
 msgid "Automatic support generation from model analysis. Early access."
 msgstr "Geração automática de suportes a partir da análise do modelo. Acesso antecipado."
 
@@ -2806,7 +2806,7 @@ msgstr "Não foi possível ler os dados da impressora."
 msgid "Could not reopen this file from cache."
 msgstr "Não foi possível reabrir este arquivo do cache."
 
-#: src/features/scene/useSceneCollectionManager.ts:8434
+#: src/features/scene/useSceneCollectionManager.ts:8440
 msgid "Could not restore the model."
 msgstr "Não foi possível restaurar o modelo."
 
@@ -3770,7 +3770,7 @@ msgstr "Ative-os e use-os por sua conta e risco."
 msgid "Enable automatic backups"
 msgstr "Ativar backups automáticos"
 
-#: src/features/experiments/experimentMessages.ts:25
+#: src/features/experiments/experimentMessages.ts:26
 msgid "Enable importing .chitubox project files. Lacks comprehensive testing and may not work with all files."
 msgstr "Ativar importação de arquivos de projeto .chitubox. Não foi testado minuciosamente e pode não funcionar com todos os arquivos."
 
@@ -3941,8 +3941,8 @@ msgstr "Especialista"
 #: src/components/controls/autoSupport/AutoSupportPresets.tsx:411
 #: src/components/layout/TopBar.tsx:647
 #: src/components/settings/UISettingsTab.tsx:392
-#: src/features/export/components/ExportPanel.tsx:540
-#: src/features/export/components/ExportPanel.tsx:562
+#: src/features/export/components/ExportPanel.tsx:541
+#: src/features/export/components/ExportPanel.tsx:563
 #: src/features/slicing/components/LutCurveEditor.tsx:1332
 msgid "Export"
 msgstr "Exportar"
@@ -3964,20 +3964,20 @@ msgstr "Exportar como arquivo"
 msgid "Export as STL"
 msgstr "Exportar como STL"
 
-#: src/features/export/components/ExportPanel.tsx:403
-#: src/features/export/components/ExportPanel.tsx:493
+#: src/features/export/components/ExportPanel.tsx:404
+#: src/features/export/components/ExportPanel.tsx:494
 msgid "Export failed. Check console for details."
 msgstr "Falha na exportação. Verifique o console para mais detalhes."
 
-#: src/features/export/components/ExportPanel.tsx:664
+#: src/features/export/components/ExportPanel.tsx:665
 msgid "Export format"
 msgstr "Formato de exportação"
 
-#: src/features/export/components/ExportPanel.tsx:706
+#: src/features/export/components/ExportPanel.tsx:707
 msgid "Export layout"
 msgstr "Layout de exportação"
 
-#: src/features/export/components/ExportPanel.tsx:631
+#: src/features/export/components/ExportPanel.tsx:632
 msgid "Export plates"
 msgstr "Exportar placas"
 
@@ -3985,7 +3985,7 @@ msgstr "Exportar placas"
 msgid "Export Scene File"
 msgstr "Exportar arquivo de cena"
 
-#: src/features/export/components/ExportPanel.tsx:589
+#: src/features/export/components/ExportPanel.tsx:590
 msgid "Export scope"
 msgstr "Escopo da exportação"
 
@@ -3998,7 +3998,7 @@ msgid "Export the selected preset as a JSON file"
 msgstr "Exportar a predefinição selecionada como um arquivo JSON"
 
 #: src/app/page.tsx:11408
-#: src/features/export/components/ExportPanel.tsx:769
+#: src/features/export/components/ExportPanel.tsx:770
 msgid "Exporting…"
 msgstr "Exportando…"
 
@@ -4340,6 +4340,10 @@ msgstr "Frente direita"
 #: src/features/organicCut/OrganicCutPanel.tsx:583
 msgid "Frustum"
 msgstr "Frusto"
+
+#: src/features/experiments/experimentMessages.ts:22
+msgid "Full-Resolution Output for Large STLs"
+msgstr ""
 
 #: src/components/controls/ArrangePanel.tsx:267
 msgctxt "Arrange array spacing"
@@ -4930,15 +4934,15 @@ msgstr "Importando seu arquivo…"
 msgid "In space, no one can hear you slice."
 msgstr "No espaço, ninguém pode ouvir você fatiar."
 
-#: src/features/export/components/ExportPanel.tsx:729
+#: src/features/export/components/ExportPanel.tsx:730
 msgid "Include Model Mesh"
 msgstr "Incluir Malha do Modelo"
 
-#: src/features/export/components/ExportPanel.tsx:743
+#: src/features/export/components/ExportPanel.tsx:744
 msgid "Include Raft"
 msgstr "Incluir Raft"
 
-#: src/features/export/components/ExportPanel.tsx:736
+#: src/features/export/components/ExportPanel.tsx:737
 msgid "Include Supports"
 msgstr "Incluir Suportes"
 
@@ -6048,7 +6052,7 @@ msgid "Mesh Smoothing"
 msgstr "Suavização da Malha"
 
 #. Badge label next to the number of meshes this export writes. Rendered uppercase; keep it to one short word.
-#: src/features/export/components/ExportPanel.tsx:576
+#: src/features/export/components/ExportPanel.tsx:577
 msgid "Meshes"
 msgstr "Malhas"
 
@@ -6186,7 +6190,7 @@ msgstr "Limite de tamanho do modelo"
 msgid "Model Supports"
 msgstr "Suportes do modelo"
 
-#: src/features/export/components/ExportPanel.tsx:611
+#: src/features/export/components/ExportPanel.tsx:612
 msgid "Model to export"
 msgstr "Modelo a exportar"
 
@@ -6540,7 +6544,7 @@ msgstr "Nenhum material selecionado"
 msgid "No materials linked to this printer."
 msgstr "Nenhum material vinculado a esta impressora."
 
-#: src/features/export/components/ExportPanel.tsx:546
+#: src/features/export/components/ExportPanel.tsx:547
 msgid "No meshes loaded yet. Import a model first, then hop back to Export."
 msgstr "Nenhuma malha carregada ainda. Importe um modelo primeiro e volte para Exportar."
 
@@ -6630,7 +6634,7 @@ msgstr "Nenhuma resina selecionada"
 msgid "No snapshots yet. Run \"Backup Now\" to create your first local snapshot."
 msgstr "Nenhum instantâneo ainda. Execute \"Fazer backup agora\" para criar seu primeiro instantâneo local."
 
-#: src/features/scene/useSceneCollectionManager.ts:8403
+#: src/features/scene/useSceneCollectionManager.ts:8409
 msgid "No source file to restore this model from."
 msgstr "Nenhum arquivo de origem para restaurar este modelo."
 
@@ -6786,7 +6790,7 @@ msgstr "NÃO"
 msgid "OFF makes imported root diameter match trunk diameter."
 msgstr "DESATIVADO faz o diâmetro da raiz importada coincidir com o diâmetro do tronco."
 
-#: src/features/experiments/experimentMessages.ts:26
+#: src/features/experiments/experimentMessages.ts:27
 msgid "Offers Ball next to Disk as the tip shape of supports, with optional island prevention. Off, every support gets the disk tip as before."
 msgstr ""
 
@@ -7272,7 +7276,7 @@ msgstr "Pendente"
 msgid "Persist dragged panel positions in local storage."
 msgstr "Persistir posições de painéis arrastados no armazenamento local."
 
-#: src/features/export/components/ExportPanel.tsx:659
+#: src/features/export/components/ExportPanel.tsx:660
 msgid "Pick a model to export."
 msgstr "Escolha um modelo para exportar."
 
@@ -8117,7 +8121,7 @@ msgstr "Remalhar {modelName}"
 msgid "Remesh failed: {message}"
 msgstr "Falha ao remalhar: {message}"
 
-#: src/features/scene/useSceneCollectionManager.ts:8576
+#: src/features/scene/useSceneCollectionManager.ts:8582
 msgid "Remesh needs the desktop app."
 msgstr "O remalhamento requer o aplicativo para desktop."
 
@@ -9196,7 +9200,7 @@ msgstr "Selecione um perfil de material compatível antes de enviar."
 msgid "Select a material profile first."
 msgstr "Selecione um perfil de material primeiro."
 
-#: src/features/export/components/ExportPanel.tsx:613
+#: src/features/export/components/ExportPanel.tsx:614
 msgid "Select a model"
 msgstr "Selecione um modelo"
 
@@ -9646,7 +9650,7 @@ msgstr "Envolver {modelName}"
 msgid "Shrink-Wrap failed: {message}"
 msgstr "Falha no envoltório: {message}"
 
-#: src/features/scene/useSceneCollectionManager.ts:8631
+#: src/features/scene/useSceneCollectionManager.ts:8637
 msgid "Shrink-Wrap needs the desktop app."
 msgstr "O recurso Envolver requer o aplicativo para desktop."
 
@@ -10052,7 +10056,7 @@ msgstr "Passo 2: Ativar visuais de depuração (IDs + Voxels)"
 msgid "STL"
 msgstr "STL"
 
-#: src/features/export/components/ExportPanel.tsx:682
+#: src/features/export/components/ExportPanel.tsx:683
 msgid "STL encoding"
 msgstr "Codificação STL"
 
@@ -10063,6 +10067,10 @@ msgstr "Malha STL (.stl)"
 #: src/components/controls/ModelStatsCard.tsx:469
 msgid "STL size:"
 msgstr "Tamanho do STL:"
+
+#: src/features/experiments/experimentMessages.ts:29
+msgid "STLs too large to display are shown as a reduced preview. With this on, export and slicing read the original file instead, and replay hollowing and hole punches on it. Slower, and needs a lot of memory."
+msgstr ""
 
 #: src/components/organisms/modals/MeshRepairModals.tsx:372
 msgid "Stop"

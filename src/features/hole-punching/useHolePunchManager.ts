@@ -1,5 +1,6 @@
 import React from 'react';
 import { useLingui } from '@lingui/react';
+import { currentNativePreviewLink, describeFullResolutionLink, logFullResolution, rememberSnapshotLink, restoredSnapshotLink, snapshotLink, stampNativePreviewFor, type MeshSourcePunch } from '@/features/mesh-modifiers/fullResolutionSource';
 import * as THREE from 'three';
 import {
   holePunchDesktopOnlyMessage,
@@ -872,6 +873,7 @@ export function useHolePunchManager({
       if (restored) {
         const restoredGeometry = cloneResidentGeometry(restored);
         replaced = replaceModelGeometry(activeModel.id, restoredGeometry, REMOVE_HOLE_PUNCHING_LABEL, {
+          nativePreview: restoredSnapshotLink(restoredGeometry, activeModel.id, 'punch-source'),
           meshModifiersAfter: clearedModifiers,
         });
         if (!replaced) {
@@ -980,6 +982,7 @@ export function useHolePunchManager({
     if (restored) {
       const restoredGeometry = cloneResidentGeometry(restored);
       replaced = replaceModelGeometry(activeModel.id, restoredGeometry, RESET_HOLE_PUNCHING_LABEL, {
+        nativePreview: restoredSnapshotLink(restoredGeometry, activeModel.id, 'punch-source'),
         meshModifiersAfter: resetModifiers,
       });
       if (!replaced) {
@@ -1090,6 +1093,7 @@ export function useHolePunchManager({
         if (restored) {
           const restoredGeometry = cloneResidentGeometry(restored);
           replaced = replaceModelGeometry(activeModel.id, restoredGeometry, REMOVE_HOLE_PUNCHING_LABEL, {
+            nativePreview: restoredSnapshotLink(restoredGeometry, activeModel.id, 'punch-source'),
             meshModifiersAfter: removedModifiers,
           });
           if (!replaced) {
@@ -1146,6 +1150,7 @@ export function useHolePunchManager({
             sourceGeometry = cloneResidentGeometry(activeModel.geometry.geometry);
             ownsSourceGeometry = true;
             sourceSnapshot = snapshotGeometryPositions(sourceGeometry);
+            rememberSnapshotLink(activeModel, 'punch-source');
           }
 
           const sourceBbox = sourceGeometry.boundingBox
@@ -1225,6 +1230,39 @@ export function useHolePunchManager({
             }),
           };
 
+          // Keep an oversized import's link to its source file: output replays these
+          // holes, in absolute geometry-frame coordinates, on the full-resolution mesh.
+          // The geometry this punch cuts is the current one (append, or a first punch,
+          // whose snapshot was taken of it) or the pre-punch snapshot, so its link is
+          // the base; the holes already baked into that base stay.
+          const punchesOnCurrentGeometry = useAppendOnlyFastPath || !hasStoredPunchSource;
+          const punchBaseLink = punchesOnCurrentGeometry
+            ? currentNativePreviewLink(activeModel)
+            : snapshotLink(activeModel.id, 'punch-source');
+          if (activeModel.geometry.nativePreview) {
+            logFullResolution(
+              `punch "${activeModel.name}": model ${describeFullResolutionLink(activeModel)}; `
+              + `${useAppendOnlyFastPath ? 'append' : hasStoredPunchSource ? 'from pre-punch snapshot' : 'first punch'}, `
+              + `base link=${punchBaseLink ? 'yes' : 'no'}`,
+            );
+          }
+          const fullResolutionPunches: MeshSourcePunch[] | null = punchBaseLink
+            ? [
+              ...(punchBaseLink.punches ?? []),
+              ...punchOptions.punches.map((punch) => ({
+                start: [
+                  toMm(punch.centerNorm[0], sourceBbox.min.x, sourceSize.x),
+                  toMm(punch.centerNorm[1], sourceBbox.min.y, sourceSize.y),
+                  toMm(punch.centerNorm[2], sourceBbox.min.z, sourceSize.z),
+                ] as [number, number, number],
+                radiusMm: punch.radiusMm,
+                ...(punch.radiusYMm != null ? { radiusYMm: punch.radiusYMm } : {}),
+                ...(punch.direction ? { direction: punch.direction } : {}),
+                ...(punch.lengthMm != null ? { lengthMm: punch.lengthMm } : {}),
+              })),
+            ]
+            : null;
+
           const result = await punchFromGeometry(sourceGeometry, punchOptions);
           if (!result) {
             if (ownsSourceGeometry) {
@@ -1273,6 +1311,15 @@ export function useHolePunchManager({
                 holePunchSourcePositionsRange: sourceSnapshot.sourcePositionsRange,
                 holePunchSourcePositionCount: sourceSnapshot.sourcePositionCount,
               },
+              ...(fullResolutionPunches && punchBaseLink
+                ? {
+                  nativePreview: stampNativePreviewFor(
+                    nextGeometry,
+                    punchBaseLink,
+                    { punches: fullResolutionPunches },
+                  ),
+                }
+                : {}),
             },
           );
           if (!replaced) {
